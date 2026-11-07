@@ -32,12 +32,9 @@
 
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
-#include "core/io/atomic_file_writer.h"
 #include "core/io/content_hash.h"
 #include "core/io/dir_access.h"
-#include "core/io/marshalls.h"
 #include "core/string/string_builder.h"
-#include "core/templates/hash_set.h"
 #include "core/version.h"
 #include "editor/editor_node.h"
 #include "scene/3d/label_3d.h"
@@ -109,7 +106,6 @@ bool ShaderBakerExportPlugin::_initialize_container_format(const Ref<EditorExpor
 		if (platform->matches_driver(shader_container_driver)) {
 			shader_container_format = platform->create_shader_container_format(p_platform, p_preset, shader_hash_algorithm);
 			ERR_FAIL_NULL_V_MSG(shader_container_format, false, "Unable to create shader container format for the export platform.");
-			shader_container_platform = platform;
 			Ref<RenderingShaderContainer> container = shader_container_format->create_container();
 			if (container.is_null()) {
 				_cleanup_container_format();
@@ -128,34 +124,14 @@ void ShaderBakerExportPlugin::_cleanup_container_format() {
 		memdelete(shader_container_format);
 		shader_container_format = nullptr;
 	}
-	shader_container_platform.unref();
 }
 
 bool ShaderBakerExportPlugin::_initialize_cache_directory() {
-	shader_cache_legacy_export_path = get_export_base_path().path_join("shader_baker").path_join(shader_cache_platform_name).path_join(shader_container_driver);
-	shader_cache_export_path = shader_cache_legacy_export_path.path_join(ContentHash::get_algorithm_name(shader_hash_algorithm)).path_join("container_" + itos(shader_container_format_version));
+	shader_cache_export_path = get_export_base_path().path_join("shader_baker").path_join(shader_cache_platform_name).path_join(shader_container_driver).path_join(ContentHash::get_algorithm_name(shader_hash_algorithm)).path_join("container_" + itos(shader_container_format_version));
 
 	if (!DirAccess::dir_exists_absolute(shader_cache_export_path)) {
 		Error err = DirAccess::make_dir_recursive_absolute(shader_cache_export_path);
 		ERR_FAIL_COND_V_MSG(err != OK, false, "Can't create shader cache folder for exporting.");
-	}
-	shader_cache_previous_export_paths.clear();
-	// Customization configuration changes move the export root. Exact shader keys and
-	// platform/container validation still allow compatible groups from older roots.
-	const String exports_dir = get_export_base_path().get_base_dir();
-	Ref<DirAccess> exports = DirAccess::open(exports_dir);
-	if (exports.is_valid()) {
-		exports->list_dir_begin();
-		for (String entry = exports->get_next(); !entry.is_empty(); entry = exports->get_next()) {
-			if (!exports->current_is_dir() || entry.begins_with(".")) {
-				continue;
-			}
-			String previous = exports_dir.path_join(entry).path_join("shader_baker").path_join(shader_cache_platform_name).path_join(shader_container_driver);
-			if (previous != shader_cache_legacy_export_path && DirAccess::dir_exists_absolute(previous)) {
-				shader_cache_previous_export_paths.push_back(previous);
-			}
-		}
-		exports->list_dir_end();
 	}
 
 	return true;
@@ -246,147 +222,15 @@ bool ShaderBakerExportPlugin::_begin_customize_scenes(const Ref<EditorExportPlat
 	return true;
 }
 
-bool ShaderBakerExportPlugin::_decode_cached_group(const PackedByteArray &p_bytes, const ShaderGroupItem &p_group, WorkResult &r_result) const {
-	// The outer GDSC format is shared with ShaderRD; native container formats remain driver-specific.
-	if (p_bytes.size() < 12 || memcmp(p_bytes.ptr(), "GDSC", 4) != 0 || decode_uint32(p_bytes.ptr() + 4) != 4 || decode_uint32(p_bytes.ptr() + 8) != p_group.variants.size()) {
-		return false;
-	}
-	HashSet<int> required_variants;
-	for (const WorkItem &item : p_group.work_items) {
-		required_variants.insert(item.variant);
-	}
-	int64_t offset = 12;
-	for (int variant : p_group.variants) {
-		if (offset > p_bytes.size() - 4) {
-			return false;
-		}
-		uint32_t size = decode_uint32(p_bytes.ptr() + offset);
-		offset += 4;
-		if (size > uint64_t(p_bytes.size() - offset)) {
-			return false;
-		}
-		if (size == 0) {
-			if (required_variants.has(variant)) {
-				return false;
-			}
-			continue;
-		}
-		PackedByteArray native_bytes;
-		native_bytes.resize(size);
-		memcpy(native_bytes.ptrw(), p_bytes.ptr() + offset, size);
-		offset += size;
-		Ref<RenderingShaderContainer> container = shader_container_format->create_container();
-		if (container.is_null() || !container->from_bytes(native_bytes) || container->shaders.is_empty() || !shader_container_platform->is_compatible_container(shader_container_format, container) || container->rehash_content(shader_hash_algorithm) != OK) {
-			return false;
-		}
-		r_result.variant_data.write[variant] = container->to_bytes();
-		if (r_result.variant_data[variant].is_empty()) {
-			return false;
-		}
-	}
-	return offset == p_bytes.size();
-}
-
-bool ShaderBakerExportPlugin::_load_cached_group(const ShaderGroupItem &p_group) {
-	Vector<String> candidates;
-	candidates.push_back(shader_cache_export_path.path_join(p_group.cache_path));
-	const String &user_dir = ShaderRD::get_shader_cache_user_dir();
-	const String &res_dir = ShaderRD::get_shader_cache_res_dir();
-	if (!user_dir.is_empty()) {
-		candidates.push_back(user_dir.path_join(p_group.cache_path));
-	}
-	if (!res_dir.is_empty()) {
-		candidates.push_back(res_dir.path_join(p_group.cache_path));
-	}
-	for (const String &previous : shader_cache_previous_export_paths) {
-		candidates.push_back(previous.path_join(ContentHash::get_algorithm_name(shader_hash_algorithm)).path_join("container_" + itos(shader_container_format_version)).path_join(p_group.cache_path));
-	}
-	bool legacy_appended = false;
-	for (int i = 0;; i++) {
-		if (i == candidates.size() && !legacy_appended) {
-			// Reconstruct the exact nested SHA256 key only after every selected-cache miss.
-			const String legacy_path = shader_hash_algorithm == HashingContext::HASH_SHA256 ? p_group.cache_path : p_group.key_snapshot.get_relative_path(HashingContext::HASH_SHA256);
-			if (!legacy_path.is_empty()) {
-				candidates.push_back(shader_cache_legacy_export_path.path_join(legacy_path));
-				if (!user_dir.is_empty() && legacy_path != p_group.cache_path) {
-					candidates.push_back(user_dir.path_join(legacy_path));
-				}
-				if (!res_dir.is_empty() && legacy_path != p_group.cache_path) {
-					candidates.push_back(res_dir.path_join(legacy_path));
-				}
-				for (const String &previous : shader_cache_previous_export_paths) {
-					candidates.push_back(previous.path_join(legacy_path));
-				}
-			}
-			legacy_appended = true;
-		}
-		if (i == candidates.size()) {
-			break;
-		}
-		const String &path = candidates[i];
-		Ref<FileAccess> file = FileAccess::open(path, FileAccess::READ);
-		if (file.is_null()) {
-			continue;
-		}
-		PackedByteArray bytes = file->get_buffer(file->get_length());
-		if (uint64_t(bytes.size()) != file->get_length()) {
-			continue;
-		}
-		WorkResult result;
-		{
-			MutexLock lock(shader_work_results_mutex);
-			result.variant_data.resize(shader_work_results[p_group.cache_path].variant_data.size());
-		}
-		if (!_decode_cached_group(bytes, p_group, result)) {
-			continue;
-		}
-		{
-			MutexLock lock(shader_work_results_mutex);
-			shader_work_results[p_group.cache_path] = result;
-		}
-		return true;
-	}
-	return false;
-}
-
 void ShaderBakerExportPlugin::_end_customize_resources() {
 	if (!_initialize_cache_directory()) {
-		shader_paths_processed.clear();
-		shader_work_results.clear();
-		shader_group_items.clear();
-		_cleanup_container_format();
 		return;
 	}
 
-	// The export cache root is assigned after _begin_customize_resources(). Defer work until
-	// now so a valid persisted group can be reused before any compiler work is submitted.
-	for (const ShaderGroupItem &group : shader_group_items) {
-		tasks_total += group.work_items.size();
-	}
-	EditorProgress editor_progress("baking_shaders", TTR("Baking shaders"), MAX(1u, tasks_total));
-	for (ShaderGroupItem &group : shader_group_items) {
-		if (_load_cached_group(group)) {
-			MutexLock lock(tasks_mutex);
-			tasks_processed += group.work_items.size();
-		} else {
-			for (const WorkItem &item : group.work_items) {
-				WorkerThreadPool::TaskID task_id = WorkerThreadPool::get_singleton()->add_template_task(this, &ShaderBakerExportPlugin::_process_work_item, item);
-				group.variant_tasks.push_back(task_id);
-			}
-		}
-		uint32_t completed;
-		{
-			MutexLock lock(tasks_mutex);
-			completed = tasks_processed;
-		}
-		if (editor_progress.step(TTR("Checking shader cache..."), completed)) {
-			tasks_cancelled = true;
-			break;
-		}
-	}
-
 	// Run a progress bar that waits for all shader baking tasks to finish.
-	bool progress_active = !tasks_cancelled;
+	bool progress_active = true;
+	EditorProgress editor_progress("baking_shaders", TTR("Baking shaders"), tasks_total);
+	editor_progress.step("Baking...", 0);
 	while (progress_active) {
 		uint32_t tasks_for_progress = 0;
 		{
@@ -419,10 +263,6 @@ void ShaderBakerExportPlugin::_end_customize_resources() {
 				MutexLock lock(shader_work_results_mutex);
 				work_result = shader_work_results[group_item.cache_path];
 			}
-			if (work_result.failed) {
-				shader_paths_processed.erase(group_item.cache_path);
-				continue;
-			}
 
 			PackedByteArray cache_file_bytes = ShaderRD::save_shader_cache_bytes(group_item.variants, work_result.variant_data);
 			add_file(shader_cache_user_dir.path_join(group_item.cache_path), cache_file_bytes, false);
@@ -432,47 +272,45 @@ void ShaderBakerExportPlugin::_end_customize_resources() {
 				DirAccess::make_dir_recursive_absolute(cache_file_path.get_base_dir());
 			}
 
-			if (AtomicFileWriter::write(cache_file_path, cache_file_bytes) != OK) {
-				WARN_PRINT(vformat("Unable to save baked shader cache '%s'.", cache_file_path));
+			Ref<FileAccess> cache_file_access = FileAccess::open(cache_file_path, FileAccess::WRITE);
+			if (cache_file_access.is_valid()) {
+				cache_file_access->store_buffer(cache_file_bytes);
 			}
 		}
 	}
 
 	if (!tasks_cancelled) {
 		String file_cache_path = shader_cache_export_path.path_join("file_cache");
-		Ref<FileAccess> cache_list_access = FileAccess::open(file_cache_path, FileAccess::READ);
-		RBSet<String> cache_paths(shader_paths_processed);
+		Ref<FileAccess> cache_list_access = FileAccess::open(file_cache_path, FileAccess::READ_WRITE);
+		if (cache_list_access.is_null()) {
+			cache_list_access = FileAccess::open(file_cache_path, FileAccess::WRITE);
+		}
+
 		if (cache_list_access.is_valid()) {
 			String cache_list_line;
 			while (cache_list_line = cache_list_access->get_line(), !cache_list_line.is_empty()) {
-				if (cache_list_line.is_absolute_path() || cache_list_line.simplify_path() != cache_list_line || cache_list_line.begins_with("..")) {
-					continue;
-				}
 				// Only add if it wasn't already added.
 				if (!shader_paths_processed.has(cache_list_line)) {
 					PackedByteArray cache_file_bytes = FileAccess::get_file_as_bytes(shader_cache_export_path.path_join(cache_list_line));
 					if (!cache_file_bytes.is_empty()) {
 						add_file(shader_cache_user_dir.path_join(cache_list_line), cache_file_bytes, false);
-						cache_paths.insert(cache_list_line);
 					}
 				}
+
+				shader_paths_processed.erase(cache_list_line);
 			}
+
+			for (const String &shader_path : shader_paths_processed) {
+				cache_list_access->store_line(shader_path);
+			}
+
 			cache_list_access->close();
-		}
-		StringBuilder cache_list;
-		for (const String &shader_path : cache_paths) {
-			cache_list.append(shader_path);
-			cache_list.append("\n");
-		}
-		if (AtomicFileWriter::write(file_cache_path, cache_list.as_string().to_utf8_buffer()) != OK) {
-			WARN_PRINT(vformat("Unable to save baked shader cache list '%s'.", file_cache_path));
 		}
 	}
 
 	shader_paths_processed.clear();
 	shader_work_results.clear();
 	shader_group_items.clear();
-	shader_cache_previous_export_paths.clear();
 
 	_cleanup_container_format();
 }
@@ -594,7 +432,6 @@ void ShaderBakerExportPlugin::_customize_shader_version(ShaderRD *p_shader, RID 
 		groups_to_compile.insert(i);
 
 		group_items[i].cache_path = cache_path;
-		group_items[i].key_snapshot = p_shader->version_get_cache_key_snapshot(p_version, i, shader_container_driver);
 		group_items[i].variants = p_shader->get_group_to_variants(i);
 
 		{
@@ -615,9 +452,10 @@ void ShaderBakerExportPlugin::_customize_shader_version(ShaderRD *p_shader, RID 
 		work_item.stage_sources = p_shader->version_build_variant_stage_sources(p_version, i);
 		work_item.dynamic_buffers = p_shader->get_dynamic_buffers();
 		work_item.variant = i;
-		work_item.hash_algorithm = shader_hash_algorithm;
 
-		group_items[group].work_items.push_back(work_item);
+		WorkerThreadPool::TaskID task_id = WorkerThreadPool::get_singleton()->add_template_task(this, &ShaderBakerExportPlugin::_process_work_item, work_item);
+		group_items[group].variant_tasks.push_back(task_id);
+		tasks_total++;
 	}
 
 	for (uint32_t i : groups_to_compile) {
@@ -626,34 +464,26 @@ void ShaderBakerExportPlugin::_customize_shader_version(ShaderRD *p_shader, RID 
 }
 
 void ShaderBakerExportPlugin::_process_work_item(WorkItem p_work_item) {
-	bool failed = false;
 	if (!tasks_cancelled) {
 		// Only process the item if the tasks haven't been cancelled by the user yet.
 		Vector<RD::ShaderStageSPIRVData> spirv_data = ShaderRD::compile_stages(p_work_item.stage_sources, p_work_item.dynamic_buffers);
 		if (unlikely(spirv_data.is_empty())) {
 			ERR_PRINT("Unable to retrieve SPIR-V data for shader.");
-			failed = true;
 		} else {
 			Ref<RenderingShaderContainer> shader_container = shader_container_format->create_container();
 
 			// Compile shader binary from SPIR-V.
 			bool code_compiled = shader_container->set_code_from_spirv(p_work_item.shader_name, spirv_data);
-			if (unlikely(!code_compiled || shader_container->rehash_content(p_work_item.hash_algorithm) != OK)) {
+			if (unlikely(!code_compiled)) {
 				ERR_PRINT("Failed to compile code to native for SPIR-V.");
-				failed = true;
 			} else {
 				PackedByteArray shader_bytes = shader_container->to_bytes();
-				failed = shader_bytes.is_empty();
 				{
 					MutexLock lock(shader_work_results_mutex);
 					shader_work_results[p_work_item.cache_path].variant_data.ptrw()[p_work_item.variant] = shader_bytes;
 				}
 			}
 		}
-	}
-	if (failed) {
-		MutexLock lock(shader_work_results_mutex);
-		shader_work_results[p_work_item.cache_path].failed = true;
 	}
 
 	{

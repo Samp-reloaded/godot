@@ -131,7 +131,8 @@ TEST_CASE("[Metal][ShaderContentDigest] Legacy stage layout and current codec") 
 
 class TestMetalContainer : public RenderingShaderContainerMetal {
 public:
-	void set_fixture() {
+	void set_fixture(HashingContext::HashType p_algorithm) {
+		set_hash_algorithm(p_algorithm);
 		reflection_data.stage_count = 1;
 		reflection_data.pipeline_type = RenderingDeviceCommons::PIPELINE_TYPE_COMPUTE;
 		reflection_shader_stages.push_back(RenderingDeviceCommons::SHADER_STAGE_COMPUTE);
@@ -143,36 +144,39 @@ public:
 		StageData stage;
 		stage.source_size = 14;
 		stage.library_size = uint32_t(shader.code_compressed_bytes.size()) - stage.source_size;
-		REQUIRE(stage.hash.compute(shader.code_compressed_bytes.ptr(), stage.source_size, HashingContext::HASH_SHA256) == OK);
+		REQUIRE(stage.hash.compute(shader.code_compressed_bytes.ptr(), stage.source_size, p_algorithm) == OK);
 		mtl_shaders.push_back(stage);
 	}
 };
 
-TEST_CASE("[Metal][ShaderContentDigest] Container promotion preserves source and metallib") {
-	Ref<TestMetalContainer> original;
-	original.instantiate();
-	original->set_fixture();
-	PackedByteArray legacy = original->to_bytes();
-	CHECK(decode_uint32(legacy.ptr() + 12) == 3);
-	Ref<TestMetalContainer> promoted;
-	promoted.instantiate();
-	REQUIRE(promoted->from_bytes(legacy));
-	PackedByteArray payload = promoted->shaders[0].code_compressed_bytes;
-	REQUIRE(promoted->rehash_content(HashingContext::HASH_XXH128) == OK);
-	CHECK(promoted->shaders[0].code_compressed_bytes == payload);
-	CHECK(promoted->mtl_shaders[0].library_size == original->mtl_shaders[0].library_size);
-	CHECK(promoted->mtl_shaders[0].hash.algorithm == HashingContext::HASH_XXH128);
-	PackedByteArray current = promoted->to_bytes();
-	CHECK(decode_uint32(current.ptr() + 12) == 4);
-	Ref<TestMetalContainer> decoded;
-	decoded.instantiate();
-	REQUIRE(decoded->from_bytes(current));
-	CHECK(decoded->shaders[0].code_compressed_bytes == payload);
-	CHECK(decoded->mtl_shaders[0].hash == promoted->mtl_shaders[0].hash);
-	REQUIRE(decoded->rehash_content(HashingContext::HASH_SHA256) == OK);
-	CHECK(decode_uint32(decoded->to_bytes().ptr() + 12) == 3);
-	CHECK(decoded->mtl_shaders[0].hash == original->mtl_shaders[0].hash);
-	CHECK(decoded->shaders[0].code_compressed_bytes == payload);
+TEST_CASE("[Metal][ShaderContentDigest] Container versions and payload round-trip") {
+	const HashingContext::HashType algorithms[] = { HashingContext::HASH_SHA256, HashingContext::HASH_XXH128 };
+	for (HashingContext::HashType algorithm : algorithms) {
+		Ref<TestMetalContainer> original;
+		original.instantiate();
+		original->set_fixture(algorithm);
+		PackedByteArray bytes = original->to_bytes();
+		uint32_t version = algorithm == HashingContext::HASH_SHA256 ? 3 : 4;
+		CHECK(decode_uint32(bytes.ptr() + 12) == version);
+		Ref<TestMetalContainer> decoded;
+		decoded.instantiate();
+		decoded->set_hash_algorithm(algorithm == HashingContext::HASH_SHA256 ? HashingContext::HASH_XXH128 : HashingContext::HASH_SHA256);
+		REQUIRE(decoded->from_bytes(bytes));
+		CHECK(decoded->mtl_shaders[0].hash == original->mtl_shaders[0].hash);
+		CHECK(decoded->mtl_shaders[0].hash.algorithm == algorithm);
+		CHECK(decoded->shaders[0].code_compressed_bytes == original->shaders[0].code_compressed_bytes);
+		CHECK(decoded->mtl_shaders[0].library_size == original->mtl_shaders[0].library_size);
+		CHECK(decode_uint32(decoded->to_bytes().ptr() + 12) == version);
+		if (version == 3) {
+			encode_uint32(2, bytes.ptrw() + 12);
+			REQUIRE(decoded->from_bytes(bytes));
+			CHECK(decoded->mtl_shaders[0].hash.algorithm == HashingContext::HASH_SHA256);
+		}
+		encode_uint32(UINT32_MAX, bytes.ptrw() + bytes.size() - 4);
+		ERR_PRINT_OFF;
+		CHECK_FALSE(decoded->from_bytes(bytes));
+		ERR_PRINT_ON;
+	}
 }
 
 #endif

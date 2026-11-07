@@ -1,5 +1,5 @@
 /**************************************************************************/
-/*  test_import_hash_migration.cpp                                         */
+/*  test_import_hash_manifest.cpp                                         */
 /**************************************************************************/
 /*                         This file is part of:                          */
 /*                             GODOT ENGINE                               */
@@ -30,7 +30,7 @@
 
 #include "tests/test_macros.h"
 
-TEST_FORCE_LINK(test_import_hash_migration)
+TEST_FORCE_LINK(test_import_hash_manifest)
 
 #ifdef TOOLS_ENABLED
 
@@ -40,7 +40,7 @@ TEST_FORCE_LINK(test_import_hash_migration)
 #include "editor/file_system/import_hash_manifest.h"
 #include "tests/test_utils.h"
 
-namespace TestImportHashMigration {
+namespace TestImportHashManifest {
 
 static Error write_text(const String &p_path, const String &p_text) {
 	Error err = OK;
@@ -63,7 +63,7 @@ struct Fixture {
 	bool ready = false;
 
 	Fixture() {
-		root = TestUtils::get_temp_path("import_hash_migration_" + uitos(OS::get_singleton()->get_ticks_usec()));
+		root = TestUtils::get_temp_path("import_hash_manifest_" + uitos(OS::get_singleton()->get_ticks_usec()));
 		if (DirAccess::make_dir_recursive_absolute(root) != OK) {
 			return;
 		}
@@ -91,8 +91,12 @@ struct Fixture {
 		return write_text(base + ".md5", "source_md5=\"" + FileAccess::get_md5(source) + "\"\ndest_md5=\"" + FileAccess::get_multiple_md5(destinations) + "\"\n");
 	}
 
-	Error migrate(const ContentHashPolicy &p_policy, bool &r_changed) const {
-		return ImportHashManifest::verify_and_migrate(source, destinations, base, p_policy, root, r_changed);
+	Error check(const ContentHashPolicy &p_policy, bool &r_up_to_date) const {
+		return ImportHashManifest::is_up_to_date(source, destinations, base, p_policy, r_up_to_date);
+	}
+
+	Error write(const ContentHashPolicy &p_policy) const {
+		return ImportHashManifest::write(source, destinations, base, p_policy, root);
 	}
 };
 
@@ -103,61 +107,65 @@ static ContentHashPolicy xxh128_policy(bool p_legacy_md5 = true) {
 	return policy;
 }
 
-TEST_CASE("[Editor][ImportHashMigration] Legacy hashes migrate without changing imported assets or UID metadata") {
+TEST_CASE("[Editor][ImportHashManifest] Legacy MD5 remains valid until the selected algorithm changes") {
 	Fixture fixture;
 	REQUIRE(fixture.ready);
 	REQUIRE(fixture.write_legacy() == OK);
-	REQUIRE(write_text(fixture.root.path_join("filesystem_cache10"), "stale import metadata hash") == OK);
-	REQUIRE(write_text(fixture.root.path_join("filesystem_cache11"), "current typed filesystem cache") == OK);
-	const PackedByteArray source_bytes = FileAccess::get_file_as_bytes(fixture.source);
-	const PackedByteArray import_bytes = FileAccess::get_file_as_bytes(fixture.source + ".import");
-	const PackedByteArray first_output = FileAccess::get_file_as_bytes(fixture.destinations[0]);
-	const PackedByteArray second_output = FileAccess::get_file_as_bytes(fixture.destinations[1]);
+	REQUIRE(write_text(fixture.root.path_join("filesystem_cache10"), "existing filesystem cache") == OK);
 	const String legacy_bytes = FileAccess::get_file_as_string(fixture.base + ".md5");
 
 	ImportHashManifest::Record record;
 	REQUIRE(ImportHashManifest::load(fixture.base, record) == OK);
 	CHECK(record.legacy);
 	CHECK(record.algorithm == HashingContext::HASH_MD5);
+	ContentHashPolicy md5_policy;
+	bool up_to_date = false;
+	REQUIRE(fixture.check(md5_policy, up_to_date) == OK);
+	CHECK(up_to_date);
 
-	bool changed = true;
-	REQUIRE(fixture.migrate(xxh128_policy(), changed) == OK);
-	CHECK_FALSE(changed);
+	up_to_date = true;
+	REQUIRE(fixture.check(xxh128_policy(), up_to_date) == OK);
+	CHECK_FALSE(up_to_date);
+	CHECK_FALSE(FileAccess::exists(fixture.base + ".hash"));
+	CHECK(FileAccess::get_file_as_string(fixture.base + ".md5") == legacy_bytes);
+	CHECK(FileAccess::get_file_as_string(fixture.root.path_join("filesystem_cache10")) == "existing filesystem cache");
+}
+
+TEST_CASE("[Editor][ImportHashManifest] An ordinary import writes the selected primary and optional MD5") {
+	Fixture fixture;
+	REQUIRE(fixture.ready);
+	REQUIRE(fixture.write(xxh128_policy()) == OK);
+	ImportHashManifest::Record record;
 	REQUIRE(ImportHashManifest::load(fixture.base, record) == OK);
 	CHECK_FALSE(record.legacy);
 	CHECK(record.algorithm == HashingContext::HASH_XXH128);
 	CHECK(record.source_hash.length() == 32);
 	CHECK(record.dest_hash.length() == 32);
 	CHECK(record.import_hash.length() == 32);
-	CHECK(FileAccess::get_file_as_bytes(fixture.source) == source_bytes);
-	CHECK(FileAccess::get_file_as_bytes(fixture.source + ".import") == import_bytes);
-	CHECK(FileAccess::get_file_as_bytes(fixture.destinations[0]) == first_output);
-	CHECK(FileAccess::get_file_as_bytes(fixture.destinations[1]) == second_output);
-	CHECK(FileAccess::get_file_as_string(fixture.base + ".md5") == legacy_bytes);
-	CHECK_FALSE(FileAccess::exists(fixture.root.path_join("filesystem_cache10")));
-	CHECK(FileAccess::get_file_as_string(fixture.root.path_join("filesystem_cache11")) == "current typed filesystem cache");
+	CHECK(FileAccess::exists(fixture.base + ".md5"));
 
-	const String promoted_bytes = FileAccess::get_file_as_string(fixture.base + ".hash");
-	changed = true;
-	REQUIRE(fixture.migrate(xxh128_policy(), changed) == OK);
-	CHECK_FALSE(changed);
-	CHECK(FileAccess::get_file_as_string(fixture.base + ".hash") == promoted_bytes);
+	const String manifest_bytes = FileAccess::get_file_as_string(fixture.base + ".hash");
+	const String legacy_bytes = FileAccess::get_file_as_string(fixture.base + ".md5");
+	bool up_to_date = false;
+	REQUIRE(fixture.check(xxh128_policy(), up_to_date) == OK);
+	CHECK(up_to_date);
+	CHECK(FileAccess::get_file_as_string(fixture.base + ".hash") == manifest_bytes);
+	CHECK(FileAccess::get_file_as_string(fixture.base + ".md5") == legacy_bytes);
 }
 
-TEST_CASE("[Editor][ImportHashMigration] Changed legacy content is never accepted as a new baseline") {
+TEST_CASE("[Editor][ImportHashManifest] Changed contents invalidate the import without rewriting metadata") {
 	Fixture fixture;
 	REQUIRE(fixture.ready);
-	REQUIRE(fixture.write_legacy() == OK);
+	REQUIRE(fixture.write(xxh128_policy()) == OK);
+	const String manifest_bytes = FileAccess::get_file_as_string(fixture.base + ".hash");
 	const String legacy_bytes = FileAccess::get_file_as_string(fixture.base + ".md5");
-	REQUIRE(write_text(fixture.root.path_join("filesystem_cache10"), "valid old cache") == OK);
-
 	SUBCASE("Source changed") {
 		REQUIRE(write_text(fixture.source, "modified source content\n") == OK);
 	}
-	SUBCASE("First imported output changed") {
+	SUBCASE("First generated output changed") {
 		REQUIRE(write_text(fixture.destinations[0], "modified generated content\n") == OK);
 	}
-	SUBCASE("Second imported output changed") {
+	SUBCASE("Second generated output changed") {
 		REQUIRE(write_text(fixture.destinations[1], "modified generated content\n") == OK);
 	}
 	SUBCASE("Destination order changed") {
@@ -165,66 +173,82 @@ TEST_CASE("[Editor][ImportHashMigration] Changed legacy content is never accepte
 		fixture.destinations.write[0] = fixture.destinations[1];
 		fixture.destinations.write[1] = first_destination;
 	}
-
-	bool changed = false;
-	REQUIRE(fixture.migrate(xxh128_policy(), changed) == OK);
-	CHECK(changed);
-	CHECK_FALSE(FileAccess::exists(fixture.base + ".hash"));
-	CHECK(FileAccess::get_file_as_string(fixture.base + ".md5") == legacy_bytes);
-	CHECK(FileAccess::exists(fixture.root.path_join("filesystem_cache10")));
-}
-
-TEST_CASE("[Editor][ImportHashMigration] Primary metadata binds import options to generated contents") {
-	Fixture fixture;
-	REQUIRE(fixture.ready);
-	REQUIRE(ImportHashManifest::write(fixture.source, fixture.destinations, fixture.base, xxh128_policy(), fixture.root) == OK);
-	const String manifest_bytes = FileAccess::get_file_as_string(fixture.base + ".hash");
-	const String legacy_bytes = FileAccess::get_file_as_string(fixture.base + ".md5");
-	REQUIRE(write_text(fixture.source + ".import", "[remap]\nuid=\"uid://stable_asset_identity\"\n\n[params]\ncompress/mode=0\n") == OK);
-
-	bool changed = false;
-	REQUIRE(fixture.migrate(xxh128_policy(), changed) == OK);
-	CHECK(changed);
+	SUBCASE("Import options changed") {
+		REQUIRE(write_text(fixture.source + ".import", "[params]\ncompress/mode=0\n") == OK);
+	}
+	bool up_to_date = true;
+	REQUIRE(fixture.check(xxh128_policy(), up_to_date) == OK);
+	CHECK_FALSE(up_to_date);
 	CHECK(FileAccess::get_file_as_string(fixture.base + ".hash") == manifest_bytes);
 	CHECK(FileAccess::get_file_as_string(fixture.base + ".md5") == legacy_bytes);
 }
 
-TEST_CASE("[Editor][ImportHashMigration] A primary mismatch cannot be bypassed through a newer legacy sidecar") {
-	Fixture fixture;
-	REQUIRE(fixture.ready);
-	REQUIRE(ImportHashManifest::write(fixture.source, fixture.destinations, fixture.base, xxh128_policy(), fixture.root) == OK);
-	const String manifest_bytes = FileAccess::get_file_as_string(fixture.base + ".hash");
-	REQUIRE(write_text(fixture.source, "source changed after primary metadata was written") == OK);
-	REQUIRE(fixture.write_legacy() == OK);
-	bool changed = false;
-	REQUIRE(fixture.migrate(xxh128_policy(), changed) == OK);
-	CHECK(changed);
-	CHECK(FileAccess::get_file_as_string(fixture.base + ".hash") == manifest_bytes);
-}
-
-TEST_CASE("[Editor][ImportHashMigration] SHA256 records migrate through their recorded algorithm") {
+TEST_CASE("[Editor][ImportHashManifest] A changed algorithm requires an ordinary import") {
 	Fixture fixture;
 	REQUIRE(fixture.ready);
 	ContentHashPolicy sha256_policy;
 	sha256_policy.content_algorithm = HashingContext::HASH_SHA256;
 	sha256_policy.generate_legacy_md5 = false;
-	REQUIRE(ImportHashManifest::write(fixture.source, fixture.destinations, fixture.base, sha256_policy, fixture.root) == OK);
+	REQUIRE(fixture.write(sha256_policy) == OK);
+	const String manifest_bytes = FileAccess::get_file_as_string(fixture.base + ".hash");
+	bool up_to_date = false;
+	REQUIRE(fixture.check(sha256_policy, up_to_date) == OK);
+	CHECK(up_to_date);
+	REQUIRE(fixture.check(xxh128_policy(false), up_to_date) == OK);
+	CHECK_FALSE(up_to_date);
+	CHECK(FileAccess::get_file_as_string(fixture.base + ".hash") == manifest_bytes);
+
+	REQUIRE(fixture.write(xxh128_policy(false)) == OK);
+	REQUIRE(fixture.check(xxh128_policy(false), up_to_date) == OK);
+	CHECK(up_to_date);
 	ImportHashManifest::Record record;
 	REQUIRE(ImportHashManifest::load(fixture.base, record) == OK);
-	CHECK(record.algorithm == HashingContext::HASH_SHA256);
-	CHECK(record.source_hash.length() == 64);
-	const PackedByteArray import_bytes = FileAccess::get_file_as_bytes(fixture.source + ".import");
-	bool changed = true;
-	REQUIRE(fixture.migrate(xxh128_policy(false), changed) == OK);
-	CHECK_FALSE(changed);
-	REQUIRE(ImportHashManifest::load(fixture.base, record) == OK);
 	CHECK(record.algorithm == HashingContext::HASH_XXH128);
-	CHECK(record.source_hash.length() == 32);
-	CHECK(FileAccess::get_file_as_bytes(fixture.source + ".import") == import_bytes);
-	CHECK_FALSE(FileAccess::exists(fixture.base + ".md5"));
 }
 
-TEST_CASE("[Editor][ImportHashMigration] Cached digests distinguish equal-length MD5 and XXH128") {
+TEST_CASE("[Editor][ImportHashManifest] MD5 compatibility changes invalidate until the next ordinary import") {
+	Fixture fixture;
+	REQUIRE(fixture.ready);
+	REQUIRE(fixture.write(xxh128_policy()) == OK);
+	const String manifest_bytes = FileAccess::get_file_as_string(fixture.base + ".hash");
+	const String legacy_bytes = FileAccess::get_file_as_string(fixture.base + ".md5");
+	bool up_to_date = true;
+
+	REQUIRE(fixture.check(xxh128_policy(false), up_to_date) == OK);
+	CHECK_FALSE(up_to_date);
+	CHECK(FileAccess::get_file_as_string(fixture.base + ".hash") == manifest_bytes);
+	CHECK(FileAccess::get_file_as_string(fixture.base + ".md5") == legacy_bytes);
+	REQUIRE(fixture.write(xxh128_policy(false)) == OK);
+	CHECK_FALSE(FileAccess::exists(fixture.base + ".md5"));
+	REQUIRE(fixture.check(xxh128_policy(false), up_to_date) == OK);
+	CHECK(up_to_date);
+
+	REQUIRE(fixture.check(xxh128_policy(), up_to_date) == OK);
+	CHECK_FALSE(up_to_date);
+	CHECK_FALSE(FileAccess::exists(fixture.base + ".md5"));
+	REQUIRE(fixture.write(xxh128_policy()) == OK);
+	CHECK(FileAccess::exists(fixture.base + ".md5"));
+	REQUIRE(fixture.check(xxh128_policy(), up_to_date) == OK);
+	CHECK(up_to_date);
+}
+
+TEST_CASE("[Editor][ImportHashManifest] Only an ordinary compatible import invalidates cache10") {
+	Fixture fixture;
+	REQUIRE(fixture.ready);
+	REQUIRE(fixture.write(xxh128_policy()) == OK);
+	REQUIRE(write_text(fixture.root.path_join("filesystem_cache10"), "old metadata cache") == OK);
+	REQUIRE(write_text(fixture.root.path_join("filesystem_cache11"), "current metadata cache") == OK);
+	bool up_to_date = false;
+	REQUIRE(fixture.check(xxh128_policy(), up_to_date) == OK);
+	CHECK(up_to_date);
+	CHECK(FileAccess::exists(fixture.root.path_join("filesystem_cache10")));
+
+	REQUIRE(fixture.write(xxh128_policy()) == OK);
+	CHECK_FALSE(FileAccess::exists(fixture.root.path_join("filesystem_cache10")));
+	CHECK(FileAccess::get_file_as_string(fixture.root.path_join("filesystem_cache11")) == "current metadata cache");
+}
+
+TEST_CASE("[Editor][ImportHashManifest] Cached digests distinguish equal-length MD5 and XXH128") {
 	ImportHashManifest::Digest md5;
 	md5.algorithm = HashingContext::HASH_MD5;
 	md5.value = "0123456789abcdef0123456789abcdef";
@@ -232,7 +256,6 @@ TEST_CASE("[Editor][ImportHashMigration] Cached digests distinguish equal-length
 	xxh128.algorithm = HashingContext::HASH_XXH128;
 	xxh128.value = md5.value;
 	CHECK(md5.encode() != xxh128.encode());
-
 	ImportHashManifest::Digest decoded;
 	REQUIRE(ImportHashManifest::Digest::decode(md5.encode(), decoded) == OK);
 	CHECK(decoded.algorithm == HashingContext::HASH_MD5);
@@ -252,7 +275,7 @@ TEST_CASE("[Editor][ImportHashMigration] Cached digests distinguish equal-length
 	CHECK(ImportHashManifest::Digest::decode(xxh128.encode() + ":unexpected", decoded) != OK);
 }
 
-TEST_CASE("[Editor][ImportHashMigration] Compatibility policy only adds a second digest for non-MD5 algorithms") {
+TEST_CASE("[Editor][ImportHashManifest] Compatibility policy only adds a second digest for non-MD5 algorithms") {
 	ContentHashPolicy legacy_policy;
 	legacy_policy.content_algorithm = HashingContext::HASH_MD5;
 	legacy_policy.generate_legacy_md5 = true;
@@ -262,10 +285,11 @@ TEST_CASE("[Editor][ImportHashMigration] Compatibility policy only adds a second
 	CHECK(ImportHashManifest::policy_key(xxh128_policy()) != ImportHashManifest::policy_key(xxh128_policy(false)));
 }
 
-TEST_CASE("[Editor][ImportHashMigration] Invalid primary manifests never fall back to a legacy MD5 baseline") {
+TEST_CASE("[Editor][ImportHashManifest] Invalid primary manifests never fall back to legacy metadata") {
 	Fixture fixture;
 	REQUIRE(fixture.ready);
 	REQUIRE(fixture.write_legacy() == OK);
+	const String legacy_bytes = FileAccess::get_file_as_string(fixture.base + ".md5");
 	String invalid_manifest;
 	SUBCASE("Malformed syntax") {
 		invalid_manifest = "version=1\nalgorithm=\"xxh128\n";
@@ -288,92 +312,16 @@ TEST_CASE("[Editor][ImportHashMigration] Invalid primary manifests never fall ba
 	ImportHashManifest::Record record;
 	ERR_PRINT_OFF;
 	const Error load_error = ImportHashManifest::load(fixture.base, record);
-	bool changed = false;
-	const Error migration_error = fixture.migrate(xxh128_policy(), changed);
+	bool up_to_date = true;
+	const Error check_error = fixture.check(xxh128_policy(), up_to_date);
 	ERR_PRINT_ON;
 	CHECK(load_error != OK);
-	CHECK(migration_error != OK);
+	CHECK(check_error != OK);
+	CHECK_FALSE(up_to_date);
 	CHECK(FileAccess::get_file_as_string(fixture.base + ".hash") == invalid_manifest);
-	CHECK(FileAccess::exists(fixture.base + ".md5"));
+	CHECK(FileAccess::get_file_as_string(fixture.base + ".md5") == legacy_bytes);
 }
 
-TEST_CASE("[Editor][ImportHashMigration] MD5 compatibility can be disabled and safely enabled again") {
-	Fixture fixture;
-	REQUIRE(fixture.ready);
-	REQUIRE(fixture.write_legacy() == OK);
-	bool changed = true;
-	REQUIRE(fixture.migrate(xxh128_policy(), changed) == OK);
-	CHECK_FALSE(changed);
-	const PackedByteArray import_bytes = FileAccess::get_file_as_bytes(fixture.source + ".import");
-	ImportHashManifest::Record before;
-	REQUIRE(ImportHashManifest::load(fixture.base, before) == OK);
-
-	REQUIRE(fixture.migrate(xxh128_policy(false), changed) == OK);
-	CHECK_FALSE(changed);
-	CHECK_FALSE(FileAccess::exists(fixture.base + ".md5"));
-	CHECK(FileAccess::exists(fixture.base + ".hash"));
-	REQUIRE(write_text(fixture.root.path_join("filesystem_cache10"), "cache from an intervening old editor") == OK);
-	REQUIRE(fixture.migrate(xxh128_policy(), changed) == OK);
-	CHECK_FALSE(changed);
-	CHECK(FileAccess::exists(fixture.base + ".md5"));
-	CHECK_FALSE(FileAccess::exists(fixture.root.path_join("filesystem_cache10")));
-	CHECK(FileAccess::get_file_as_bytes(fixture.source + ".import") == import_bytes);
-	ImportHashManifest::Record after;
-	REQUIRE(ImportHashManifest::load(fixture.base, after) == OK);
-	CHECK(after.algorithm == before.algorithm);
-	CHECK(after.source_hash == before.source_hash);
-	CHECK(after.dest_hash == before.dest_hash);
-	CHECK(after.import_hash == before.import_hash);
-
-	// Read the compatibility file as an old editor would, without consulting .hash.
-	REQUIRE(DirAccess::remove_absolute(fixture.base + ".hash") == OK);
-	REQUIRE(ImportHashManifest::load(fixture.base, after) == OK);
-	CHECK(after.legacy);
-	CHECK(after.source_hash == FileAccess::get_md5(fixture.source));
-	CHECK(after.dest_hash == FileAccess::get_multiple_md5(fixture.destinations));
-}
-
-TEST_CASE("[Editor][ImportHashMigration] Re-enabling compatibility verifies the existing primary before writing MD5") {
-	Fixture fixture;
-	REQUIRE(fixture.ready);
-	REQUIRE(ImportHashManifest::write(fixture.source, fixture.destinations, fixture.base, xxh128_policy(false), fixture.root) == OK);
-	const String manifest_bytes = FileAccess::get_file_as_string(fixture.base + ".hash");
-	SUBCASE("Source changed") {
-		REQUIRE(write_text(fixture.source, "changed while compatibility was disabled") == OK);
-	}
-	SUBCASE("Output changed") {
-		REQUIRE(write_text(fixture.destinations[1], "changed while compatibility was disabled") == OK);
-	}
-	SUBCASE("Import options changed") {
-		REQUIRE(write_text(fixture.source + ".import", "[params]\ncompress/mode=0\n") == OK);
-	}
-	bool changed = false;
-	REQUIRE(fixture.migrate(xxh128_policy(), changed) == OK);
-	CHECK(changed);
-	CHECK_FALSE(FileAccess::exists(fixture.base + ".md5"));
-	CHECK(FileAccess::get_file_as_string(fixture.base + ".hash") == manifest_bytes);
-}
-
-TEST_CASE("[Editor][ImportHashMigration] Missing inputs never publish a partial import baseline") {
-	Fixture fixture;
-	REQUIRE(fixture.ready);
-	SUBCASE("Missing source") {
-		REQUIRE(DirAccess::remove_absolute(fixture.source) == OK);
-	}
-	SUBCASE("Missing generated output") {
-		REQUIRE(DirAccess::remove_absolute(fixture.destinations[1]) == OK);
-	}
-	SUBCASE("Missing import metadata") {
-		REQUIRE(DirAccess::remove_absolute(fixture.source + ".import") == OK);
-	}
-	ERR_PRINT_OFF;
-	const Error err = ImportHashManifest::write(fixture.source, fixture.destinations, fixture.base, xxh128_policy(), fixture.root);
-	ERR_PRINT_ON;
-	CHECK(err != OK);
-	CHECK_FALSE(FileAccess::exists(fixture.base + ".hash"));
-	CHECK_FALSE(FileAccess::exists(fixture.base + ".md5"));
-}
-
-} // namespace TestImportHashMigration
+} // namespace TestImportHashManifest
 
 #endif // TOOLS_ENABLED

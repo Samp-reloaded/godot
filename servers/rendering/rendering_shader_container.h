@@ -30,7 +30,6 @@
 
 #pragma once
 
-#include "core/crypto/hashing_context.h"
 #include "core/object/ref_counted.h"
 #include "servers/rendering/rendering_device_commons.h"
 
@@ -307,8 +306,6 @@ public:
 	bool from_bytes(const PackedByteArray &p_bytes);
 	PackedByteArray to_bytes() const;
 	uint32_t get_container_format_version_for_write() const { return _format_version_for_write(); }
-	virtual bool has_content_hash() const { return false; }
-	virtual Error rehash_content(HashingContext::HashType p_algorithm);
 	bool compress_code(const uint8_t *p_decompressed_bytes, uint32_t p_decompressed_size, uint8_t *p_compressed_bytes, uint32_t *r_compressed_size, uint32_t *r_compressed_flags) const;
 	bool decompress_code(const uint8_t *p_compressed_bytes, uint32_t p_compressed_size, uint32_t p_compressed_flags, uint8_t *p_decompressed_bytes, uint32_t p_decompressed_size) const;
 	RenderingShaderContainer();

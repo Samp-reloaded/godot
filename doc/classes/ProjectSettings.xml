@@ -1224,13 +1224,13 @@
 		</member>
 		<member name="filesystem/content_hashing/algorithm" type="int" setter="" getter="" default="0">
 			The algorithm used for asset content fingerprints, imported content, export transformation caches, and exported PCK content hashes unless the export preset selects the legacy PCK format. Supported values are [constant HashingContext.HASH_MD5] ([code]0[/code]), [constant HashingContext.HASH_SHA256] ([code]2[/code]), and [constant HashingContext.HASH_XXH128] ([code]3[/code]). SHA-1 is not supported.
-			Existing projects without an explicit value retain MD5. New projects explicitly select XXH128. Changing the algorithm migrates valid import fingerprints without regenerating unchanged imported resources; changed or invalid resources follow the normal import process.
+			Existing projects without an explicit value retain MD5. New projects explicitly select XXH128. Changing the algorithm invalidates affected import and export cache fingerprints. Godot's normal scan and import process regenerates those caches using the selected algorithm.
 			SHA-256 and XXH128 content hashes require PCK format version 5 and compatible export templates. Select the legacy PCK export mode when targeting an older runtime. This setting does not override explicitly selected hash algorithms in [HashingContext] or [FileAccess], and does not change encryption, signatures, resource paths, or the shader cache algorithm.
 			[b]Note:[/b] Changing this setting requires restarting the editor. See also [member filesystem/content_hashing/generate_legacy_md5] and [member rendering/shader_compiler/shader_cache/hash_algorithm].
 		</member>
 		<member name="filesystem/content_hashing/generate_legacy_md5" type="bool" setter="" getter="" default="true">
-			If [code]true[/code], maintains additional MD5 import and export cache metadata when [member filesystem/content_hashing/algorithm] uses SHA-256 or XXH128. This allows an older editor with compatible importers to reuse unchanged imported resources. It does not make PCK format version 5 readable by older runtimes.
-			Existing projects default to [code]true[/code]. New projects explicitly set this to [code]false[/code], so their content fingerprints use only the selected algorithm. Disabling it removes the corresponding generated legacy MD5 metadata after the selected hash has been saved successfully. Enabling it again verifies the current content fingerprints before restoring MD5 metadata.
+			If [code]true[/code], writes additional MD5 import and export cache metadata when [member filesystem/content_hashing/algorithm] uses SHA-256 or XXH128. Older editors can read this metadata and perform their normal cache validation and import process. It does not make PCK format version 5 readable by older runtimes.
+			Existing projects default to [code]true[/code]. New projects explicitly set this to [code]false[/code], so their content fingerprints use only the selected algorithm. Changing this setting invalidates affected cache fingerprints and uses Godot's normal import process to regenerate the metadata. When disabled, corresponding generated legacy MD5 metadata is removed after replacement fingerprints have been saved successfully.
 			When MD5 is the primary algorithm, its hash is still required regardless of this setting. Additional MD5 computation reduces the performance benefit of using XXH128.
 			[b]Note:[/b] Changing this setting requires restarting the editor.
 		</member>
@@ -3497,7 +3497,7 @@
 		</member>
 		<member name="rendering/shader_compiler/shader_cache/hash_algorithm" type="int" setter="" getter="" default="2">
 			The algorithm used for built-in shader cache keys, including RenderingDevice, Compatibility, and Metal shader content keys. Supported values are [constant HashingContext.HASH_SHA256] ([code]2[/code]) and [constant HashingContext.HASH_XXH128] ([code]3[/code]). This setting is independent of [member filesystem/content_hashing/algorithm].
-			Existing projects without an explicit value retain SHA-256. New projects explicitly select XXH128. When XXH128 is selected, valid legacy SHA-256 shader caches can be reused and migrated without recompiling solely because the hash algorithm changed. Engine version, source, rendering driver, and device compatibility checks still apply.
+			Existing projects without an explicit value retain SHA-256. New projects explicitly select XXH128. Each algorithm uses its own shader cache keys. After changing the algorithm, a cache miss causes normal shader compilation and writes a cache for the selected algorithm. Engine version, source, rendering driver, and device compatibility checks still apply.
 			The shader baker export preset may override this setting. Exporting shader caches for an older runtime requires SHA-256 cache keys and a compatible native shader container, even if the package itself uses the legacy PCK format.
 			[b]Note:[/b] Changing this setting requires restarting the editor or running project.
 		</member>

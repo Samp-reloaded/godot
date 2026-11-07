@@ -430,19 +430,6 @@ Error DirAccessUnix::rename(String p_path, String p_new_path) {
 	}
 }
 
-Error DirAccessUnix::rename_atomic(String p_path, String p_new_path) {
-	if (p_path.is_relative_path()) {
-		p_path = get_current_dir().path_join(p_path);
-	}
-	if (p_new_path.is_relative_path()) {
-		p_new_path = get_current_dir().path_join(p_new_path);
-	}
-	p_path = fix_path(p_path);
-	p_new_path = fix_path(p_new_path);
-	// Unlike rename(), never fall back to copying and removing a file on EXDEV.
-	return ::rename(p_path.utf8().get_data(), p_new_path.utf8().get_data()) == 0 ? OK : FAILED;
-}
-
 Error DirAccessUnix::remove(String p_path) {
 	if (p_path.is_relative_path()) {
 		p_path = get_current_dir().path_join(p_path);

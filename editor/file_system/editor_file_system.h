@@ -30,15 +30,15 @@
 
 #pragma once
 
+#include "import_hash_manifest.h"
+
 #include "core/io/dir_access.h"
 #include "core/io/resource_loader_constants.h"
 #include "core/os/semaphore.h"
 #include "core/os/thread.h"
 #include "core/os/thread_safe.h"
-#include "core/string/string_builder.h"
 #include "core/templates/hash_set.h"
 #include "core/templates/safe_refcount.h"
-#include "editor/file_system/import_hash_manifest.h"
 #include "scene/main/node.h"
 
 class ResourceFormatImporter;
@@ -192,9 +192,7 @@ class EditorFileSystem : public Node {
 	float scan_total;
 	String filesystem_settings_version_for_import;
 	ContentHashPolicy content_hash_policy;
-	String completed_content_hash_policy;
-	bool force_content_hash_validation = false;
-	SafeNumeric<int> content_hash_migration_error{ OK };
+	bool content_hash_policy_changed = false;
 	bool revalidate_import_files = false;
 	static int nb_files_total;
 
@@ -249,7 +247,7 @@ class EditorFileSystem : public Node {
 	};
 
 	void _save_filesystem_cache();
-	void _save_filesystem_cache(EditorFileSystemDirectory *p_dir, StringBuilder &r_contents);
+	void _save_filesystem_cache(EditorFileSystemDirectory *p_dir, Ref<FileAccess> p_file);
 
 	bool _find_file(const String &p_file, EditorFileSystemDirectory **r_d, int &r_file_pos) const;
 
@@ -285,7 +283,6 @@ class EditorFileSystem : public Node {
 
 	bool _test_for_reimport(const String &p_path, const ImportHashManifest::Digest &p_expected_import_hash);
 	ImportHashManifest::Digest _get_import_hash(const String &p_path);
-	void _collect_content_hash_migrations(EditorFileSystemDirectory *p_dir, Vector<String> &r_reimports);
 	bool _is_test_for_reimport_needed(const String &p_path, uint64_t p_last_modification_time, uint64_t p_modification_time, uint64_t p_last_import_modification_time, uint64_t p_import_modification_time, const Vector<String> &p_import_dest_paths);
 	bool _can_import_file(const String &p_path);
 	Vector<String> _get_import_dest_paths(const String &p_path);
@@ -399,8 +396,6 @@ public:
 	float get_scanning_progress() const;
 	void scan();
 	void scan_changes();
-	Error migrate_content_hashes();
-	Error get_content_hash_migration_error() const { return Error(content_hash_migration_error.get()); }
 	void update_file(const String &p_file);
 	void update_files(const Vector<String> &p_script_paths);
 	HashSet<String> get_valid_extensions() const;

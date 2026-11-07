@@ -255,8 +255,6 @@ public:
 	void set_export_mode(bool p_export_mode) { export_mode = p_export_mode; }
 	void set_device_profile(const MetalDeviceProfile *p_device_profile) { device_profile = p_device_profile; }
 	void set_hash_algorithm(HashingContext::HashType p_algorithm);
-	virtual bool has_content_hash() const override { return true; }
-	virtual Error rehash_content(HashingContext::HashType p_algorithm) override;
 
 	struct MetalShaderReflection {
 		Vector<Vector<UniformData>> uniform_sets;
@@ -292,7 +290,6 @@ public:
 	virtual ShaderLanguageVersion get_shader_language_version() const override;
 	virtual ShaderSpirvVersion get_shader_spirv_version(ShaderStage p_stage) const override;
 	static uint32_t get_write_format_version(HashingContext::HashType p_algorithm) { return RenderingShaderContainerMetal::get_write_format_version(p_algorithm); }
-	bool is_compatible_container(const Ref<RenderingShaderContainer> &p_container) const;
 	RenderingShaderContainerFormatMetal(const MetalDeviceProfile *p_device_profile, bool p_export = false, HashingContext::HashType p_hash_algorithm = HashingContext::HASH_SHA256);
 	virtual ~RenderingShaderContainerFormatMetal() = default;
 };

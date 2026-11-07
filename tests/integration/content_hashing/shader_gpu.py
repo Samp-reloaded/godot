@@ -410,7 +410,6 @@ def execute(desktop, backend, stage, feature, project, extra=None, timeout=120):
         "cache_miss_lines": stdout.count("Shader cache miss"),
         "source_compilation_entries": stdout.count("Shader source compilation:"),
         "primary_cache_hits": stdout.count("Shader cache primary hit:"),
-        "legacy_cache_hits": stdout.count("Shader cache legacy hit:"),
         "stderr_tail": stderr[-2500:],
     }
     run.joinpath("summary.json").write_text(json.dumps(entry, indent=2), encoding="utf-8")
@@ -461,43 +460,59 @@ def main():
     with IsolatedDesktop() as desktop:
         for backend in [args.driver]:
             project, user = setup_project(backend)
-            legacy_cache = user / "shader_cache"
+            cache_root = user / "shader_cache"
             baseline = execute(desktop, backend, "baseline-sha256", False, project, timeout=args.timeout)
             report["runs"].append(baseline)
             check("baseline GPU pixels and PNG roundtrip", valid_run(baseline))
             if not valid_run(baseline):
                 continue
-            baseline_files = file_snapshot(legacy_cache)
-            check("baseline generated legacy caches", len(baseline_files) > 0, count=len(baseline_files))
-            promoted = execute(
+            baseline_files = file_snapshot(cache_root)
+            check("baseline generated SHA256 caches", len(baseline_files) > 0, count=len(baseline_files))
+            sha256_warm = execute(
                 desktop,
                 backend,
-                "feature-xxh128-promotion",
+                "feature-sha256-warm",
+                True,
+                project,
+                ["--shader-cache-hash", "sha256"],
+                timeout=args.timeout,
+            )
+            report["runs"].append(sha256_warm)
+            check(
+                "SHA256 policy reuses the existing namespace through normal cache loading",
+                valid_run(sha256_warm)
+                and sha256_warm["primary_cache_hits"] > 0
+                and sha256_warm["source_compilation_entries"] == 0
+                and file_snapshot(cache_root) == baseline_files,
+                primary_hits=sha256_warm["primary_cache_hits"],
+                source_compilations=sha256_warm["source_compilation_entries"],
+            )
+            cold = execute(
+                desktop,
+                backend,
+                "feature-xxh128-cold",
                 True,
                 project,
                 ["--shader-cache-hash", "xxh128"],
                 timeout=args.timeout,
             )
-            report["runs"].append(promoted)
-            promoted_files = file_snapshot(legacy_cache)
-            selected = {path: meta for path, meta in promoted_files.items() if "/xxh128/" in path}
-            legacy_unchanged = all(promoted_files.get(path) == meta for path, meta in baseline_files.items())
+            report["runs"].append(cold)
+            cold_files = file_snapshot(cache_root)
+            selected = {path: meta for path, meta in cold_files.items() if "/xxh128/" in path}
+            sha256_unchanged = all(cold_files.get(path) == meta for path, meta in baseline_files.items())
             check(
-                "legacy promotion has native cache hits and no source compilation",
-                valid_run(promoted)
-                and promoted["legacy_cache_hits"] > 0
-                and promoted["source_compilation_entries"] == 0,
-                legacy_hits=promoted["legacy_cache_hits"],
-                source_compilations=promoted["source_compilation_entries"],
+                "XXH128 namespace miss uses normal source compilation",
+                valid_run(cold) and cold["source_compilation_entries"] > 0,
+                source_compilations=cold["source_compilation_entries"],
             )
             check(
                 "XXH128 cache publication preserves original caches and pixels",
                 len(selected) > 0
-                and legacy_unchanged
-                and promoted["result"]
-                and promoted["result"]["pixel_sha256"] == baseline["result"]["pixel_sha256"],
+                and sha256_unchanged
+                and cold["result"]
+                and cold["result"]["pixel_sha256"] == baseline["result"]["pixel_sha256"],
                 selected_files=len(selected),
-                legacy_files_unchanged=legacy_unchanged,
+                sha256_files_unchanged=sha256_unchanged,
             )
             warm = execute(
                 desktop,
@@ -509,51 +524,45 @@ def main():
                 timeout=args.timeout,
             )
             report["runs"].append(warm)
-            warm_files = file_snapshot(legacy_cache)
+            warm_files = file_snapshot(cache_root)
             check(
-                "warm XXH128 native cache hits without compilation or legacy reads",
-                valid_run(warm)
-                and warm["primary_cache_hits"] > 0
-                and warm["legacy_cache_hits"] == 0
-                and warm["source_compilation_entries"] == 0,
+                "warm XXH128 native cache hits without source compilation",
+                valid_run(warm) and warm["primary_cache_hits"] > 0 and warm["source_compilation_entries"] == 0,
                 primary_hits=warm["primary_cache_hits"],
-                legacy_hits=warm["legacy_cache_hits"],
                 source_compilations=warm["source_compilation_entries"],
             )
             check(
                 "warm cache and pixels unchanged",
                 all(warm_files.get(path) == meta for path, meta in selected.items())
                 and warm["result"]
-                and promoted["result"]
-                and warm["result"]["pixel_sha256"] == promoted["result"]["pixel_sha256"],
+                and cold["result"]
+                and warm["result"]["pixel_sha256"] == cold["result"]["pixel_sha256"],
             )
             if selected:
                 for path in selected:
-                    legacy_cache.joinpath(path).write_bytes(b"BAD")
+                    cache_root.joinpath(path).write_bytes(b"BAD")
                 corrupt = execute(
                     desktop,
                     backend,
-                    "feature-corrupt-primary-fallback",
+                    "feature-corrupt-primary-recompile",
                     True,
                     project,
                     ["--shader-cache-hash", "xxh128"],
                     timeout=args.timeout,
                 )
                 report["runs"].append(corrupt)
-                restored = file_snapshot(legacy_cache)
+                restored = file_snapshot(cache_root)
                 magic = b"GLSC" if backend == "opengl3" else b"GDSC"
                 restored_valid = all(
-                    (legacy_cache / path).read_bytes()[:4] == magic and restored.get(path, {}).get("size", 0) > 12
+                    (cache_root / path).read_bytes()[:4] == magic and restored.get(path, {}).get("size", 0) > 12
                     for path in selected
                 )
                 check(
-                    "corrupt primary falls back to validated native legacy binaries",
+                    "corrupt primary uses normal compilation and cache saving",
                     valid_run(corrupt)
-                    and corrupt["legacy_cache_hits"] > 0
-                    and corrupt["source_compilation_entries"] == 0
+                    and corrupt["source_compilation_entries"] > 0
                     and restored_valid
                     and corrupt["result"]["pixel_sha256"] == baseline["result"]["pixel_sha256"],
-                    legacy_hits=corrupt["legacy_cache_hits"],
                     source_compilations=corrupt["source_compilation_entries"],
                     restored_valid_format=restored_valid,
                     recovered_binary_byte_identity=all(
@@ -570,24 +579,23 @@ def main():
                     timeout=args.timeout,
                 )
                 report["runs"].append(recovered_warm)
-                recovered_warm_files = file_snapshot(legacy_cache)
+                recovered_warm_files = file_snapshot(cache_root)
                 check(
                     "recovered cache is warm without rewriting or compilation",
                     valid_run(recovered_warm)
                     and recovered_warm["primary_cache_hits"] > 0
                     and recovered_warm["source_compilation_entries"] == 0
-                    and recovered_warm["legacy_cache_hits"] == 0
                     and all(
                         recovered_warm_files.get(path) == meta for path, meta in restored.items() if "/xxh128/" in path
                     )
                     and recovered_warm["result"]["pixel_sha256"] == baseline["result"]["pixel_sha256"],
                 )
-            if backend != "opengl3" and baseline_files:
+            if backend != "opengl3" and selected:
                 baked = project / ".godot" / "shader_cache"
-                for path in baseline_files:
+                for path in selected:
                     target = baked / path
                     target.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(legacy_cache / path, target)
+                    shutil.copy2(cache_root / path, target)
                 baked_before = file_snapshot(baked)
                 _, blocked_user = setup_project(backend, "probe-" + backend + "-baked")
                 blocked_user.mkdir(parents=True, exist_ok=True)
@@ -597,7 +605,7 @@ def main():
                 baked_run = execute(
                     desktop,
                     backend,
-                    "feature-baked-legacy-no-user-cache",
+                    "feature-baked-xxh128-no-user-cache",
                     True,
                     project,
                     ["--shader-cache-hash", "xxh128"],
@@ -605,14 +613,14 @@ def main():
                 )
                 report["runs"].append(baked_run)
                 check(
-                    "read-only baked legacy cache works without a writable user cache",
+                    "selected read-only baked cache works without a writable user cache",
                     valid_run(baked_run)
-                    and baked_run["legacy_cache_hits"] > 0
+                    and baked_run["primary_cache_hits"] > 0
                     and baked_run["source_compilation_entries"] == 0
                     and file_snapshot(baked) == baked_before
                     and baked_run["result"]["pixel_sha256"] == baseline["result"]["pixel_sha256"]
                     and blocked_user.joinpath("shader_cache").is_file(),
-                    legacy_hits=baked_run["legacy_cache_hits"],
+                    primary_hits=baked_run["primary_cache_hits"],
                     source_compilations=baked_run["source_compilation_entries"],
                 )
         report["foreground_before"] = desktop.foreground_before

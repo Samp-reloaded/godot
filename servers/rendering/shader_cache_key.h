@@ -31,14 +31,11 @@
 #pragma once
 
 #include "core/crypto/hashing_context.h"
-#include "core/io/atomic_file_writer.h"
-#include "core/io/dir_access.h"
 #include "core/string/string_builder.h"
 #include "core/string/ustring.h"
 #include "core/templates/pair.h"
 
-// The legacy shader key hashes a preimage containing another hash. Both layers must
-// use the same algorithm; hashing a new base hash with SHA-256 is not a legacy key.
+// Keep the existing shader key inputs while selecting the algorithm for both hash layers.
 class ShaderCacheKey {
 public:
 	static String hash_text(const String &p_input, HashingContext::HashType p_algorithm) {
@@ -85,32 +82,5 @@ public:
 			path = path.path_join("xxh128");
 		}
 		return path.path_join(p_hash).path_join(p_leaf) + p_extension;
-	}
-
-	static Error write_file(const String &p_path, const PackedByteArray &p_bytes) {
-		const Error err = DirAccess::make_dir_recursive_absolute(p_path.get_base_dir());
-		if (err != OK && err != ERR_ALREADY_EXISTS) {
-			return err;
-		}
-		return AtomicFileWriter::write(p_path, p_bytes);
-	}
-};
-
-// Export work outlives the originating shader version. Retain its key inputs,
-// rather than the version pointer or an eagerly computed legacy SHA-256 key.
-struct ShaderCacheKeySnapshot {
-	String name;
-	String base_input;
-	String group_suffix;
-	String leaf;
-	String extension;
-
-	String get_relative_path(HashingContext::HashType p_algorithm) const {
-		if (name.is_empty()) {
-			return String();
-		}
-		const String base_hash = ShaderCacheKey::hash_text(base_input, p_algorithm);
-		const String group_hash = ShaderCacheKey::hash_text("[base_hash]" + base_hash + group_suffix, p_algorithm);
-		return ShaderCacheKey::relative_path(name, group_hash, leaf, extension, p_algorithm);
 	}
 };

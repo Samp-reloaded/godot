@@ -30,7 +30,6 @@
 
 #include "import_hash_manifest.h"
 
-#include "core/io/atomic_file_writer.h"
 #include "core/io/config_file.h"
 #include "core/io/dir_access.h"
 #include "core/io/file_access.h"
@@ -44,38 +43,6 @@ bool valid_digest(const String &p_value, HashingContext::HashType p_algorithm) {
 	for (int i = 0; i < p_value.length(); i++) {
 		const char32_t character = p_value[i];
 		if (!((character >= '0' && character <= '9') || (character >= 'a' && character <= 'f') || (character >= 'A' && character <= 'F'))) {
-			return false;
-		}
-	}
-	return true;
-}
-
-Error atomic_write(const String &p_path, const String &p_contents) {
-	return AtomicFileWriter::write(p_path, p_contents.to_utf8_buffer());
-}
-
-struct FileStamp {
-	String path;
-	uint64_t time = 0;
-	int64_t size = 0;
-};
-
-Error take_stamps(const String &p_source, const Vector<String> &p_dest_paths, Vector<FileStamp> &r_stamps) {
-	Vector<String> paths = p_dest_paths;
-	paths.push_back(p_source);
-	paths.push_back(p_source + ".import");
-	for (const String &path : paths) {
-		if (!FileAccess::exists(path)) {
-			return ERR_FILE_NOT_FOUND;
-		}
-		r_stamps.push_back({ path, FileAccess::get_modified_time(path), FileAccess::get_size(path) });
-	}
-	return OK;
-}
-
-bool stamps_match(const Vector<FileStamp> &p_stamps) {
-	for (const FileStamp &stamp : p_stamps) {
-		if (!FileAccess::exists(stamp.path) || FileAccess::get_modified_time(stamp.path) != stamp.time || FileAccess::get_size(stamp.path) != stamp.size) {
 			return false;
 		}
 	}
@@ -111,16 +78,27 @@ Error publish(const String &p_base_path, const ContentHashPolicy &p_policy, cons
 		if (!p_hashes.dest.digest.is_empty()) {
 			contents += "dest_md5=\"" + ContentHash::hex(p_policy.content_algorithm == HashingContext::HASH_MD5 ? p_hashes.dest.digest : p_hashes.dest.legacy_md5) + "\"\n";
 		}
-		err = atomic_write(p_base_path + ".md5", contents);
+		Ref<FileAccess> legacy = FileAccess::open(p_base_path + ".md5", FileAccess::WRITE, &err);
+		if (legacy.is_null()) {
+			return err;
+		}
+		if (!legacy->store_string(contents)) {
+			return ERR_FILE_CANT_WRITE;
+		}
+		legacy->flush();
+		err = legacy->get_error();
 		if (err != OK) {
 			return err;
 		}
 	}
-	String contents = "version=1\nalgorithm=\"" + ContentHash::get_algorithm_name(p_policy.content_algorithm) + "\"\n";
-	contents += "source_hash=\"" + ContentHash::hex(p_hashes.source.digest) + "\"\n";
-	contents += "dest_hash=\"" + ContentHash::hex(p_hashes.dest.digest) + "\"\n";
-	contents += "import_hash=\"" + ContentHash::hex(p_hashes.import.digest) + "\"\n";
-	Error err = atomic_write(p_base_path + ".hash", contents);
+	Ref<ConfigFile> manifest;
+	manifest.instantiate();
+	manifest->set_value("", "version", 1);
+	manifest->set_value("", "algorithm", ContentHash::get_algorithm_name(p_policy.content_algorithm));
+	manifest->set_value("", "source_hash", ContentHash::hex(p_hashes.source.digest));
+	manifest->set_value("", "dest_hash", ContentHash::hex(p_hashes.dest.digest));
+	manifest->set_value("", "import_hash", ContentHash::hex(p_hashes.import.digest));
+	Error err = manifest->save(p_base_path + ".hash");
 	if (err != OK) {
 		return err;
 	}
@@ -208,54 +186,36 @@ Error ImportHashManifest::load(const String &p_base_path, Record &r_record) {
 }
 
 Error ImportHashManifest::write(const String &p_source, const Vector<String> &p_dest_paths, const String &p_base_path, const ContentHashPolicy &p_policy, const String &p_editor_cache_dir) {
-	Vector<FileStamp> stamps;
-	Error err = take_stamps(p_source, p_dest_paths, stamps);
-	if (err != OK) {
-		return err;
-	}
 	Hashes hashes;
-	err = calculate(p_source, p_dest_paths, p_policy, p_policy.generate_legacy_md5, hashes);
+	Error err = calculate(p_source, p_dest_paths, p_policy, p_policy.generate_legacy_md5, hashes);
 	if (err != OK) {
 		return err;
-	}
-	if (!stamps_match(stamps)) {
-		return ERR_BUSY;
 	}
 	return publish(p_base_path, p_policy, p_editor_cache_dir, hashes);
 }
 
-Error ImportHashManifest::verify_and_migrate(const String &p_source, const Vector<String> &p_dest_paths, const String &p_base_path, const ContentHashPolicy &p_policy, const String &p_editor_cache_dir, bool &r_changed) {
-	r_changed = false;
-	Record old;
-	Error err = load(p_base_path, old);
+Error ImportHashManifest::is_up_to_date(const String &p_source, const Vector<String> &p_dest_paths, const String &p_base_path, const ContentHashPolicy &p_policy, bool &r_up_to_date) {
+	r_up_to_date = false;
+	Record record;
+	Error err = load(p_base_path, record);
 	if (err != OK) {
 		return err;
 	}
-	Vector<FileStamp> stamps;
-	err = take_stamps(p_source, p_dest_paths, stamps);
-	if (err != OK) {
-		return err;
-	}
-	Hashes hashes;
-	Hashes baseline;
-	err = ContentHash::hash_file_pair(p_source + ".import", p_policy.content_algorithm, old.algorithm, hashes.import, baseline.import, p_policy.generate_legacy_md5);
-	if (err == OK) {
-		err = ContentHash::hash_file_pair(p_source, p_policy.content_algorithm, old.algorithm, hashes.source, baseline.source, p_policy.generate_legacy_md5);
-	}
-	if (err == OK && !p_dest_paths.is_empty()) {
-		err = ContentHash::hash_files_pair(p_dest_paths, p_policy.content_algorithm, old.algorithm, hashes.dest, baseline.dest, p_policy.generate_legacy_md5);
-	}
-	if (err != OK) {
-		return err;
-	}
-	if (!stamps_match(stamps)) {
-		return ERR_BUSY;
-	}
-	if (ContentHash::hex(baseline.source.digest) != old.source_hash || (!old.import_hash.is_empty() && ContentHash::hex(baseline.import.digest) != old.import_hash) || (!p_dest_paths.is_empty() && (old.dest_hash.is_empty() || ContentHash::hex(baseline.dest.digest) != old.dest_hash))) {
-		r_changed = true;
+	// Algorithm and compatibility changes are handled by the normal importer.
+	// In particular, a different algorithm is never used to bless current bytes.
+	const bool requires_md5 = p_policy.content_algorithm == HashingContext::HASH_MD5 || p_policy.generate_legacy_md5;
+	if (record.algorithm != p_policy.content_algorithm || FileAccess::exists(p_base_path + ".md5") != requires_md5) {
 		return OK;
 	}
-	return publish(p_base_path, p_policy, p_editor_cache_dir, hashes);
+	Hashes hashes;
+	err = calculate(p_source, p_dest_paths, p_policy, false, hashes);
+	if (err != OK) {
+		return err;
+	}
+	r_up_to_date = ContentHash::hex(hashes.source.digest) == record.source_hash &&
+			(record.import_hash.is_empty() || ContentHash::hex(hashes.import.digest) == record.import_hash) &&
+			(p_dest_paths.is_empty() || (!record.dest_hash.is_empty() && ContentHash::hex(hashes.dest.digest) == record.dest_hash));
+	return OK;
 }
 
 Error ImportHashManifest::invalidate_legacy_filesystem_cache(const String &p_editor_cache_dir) {

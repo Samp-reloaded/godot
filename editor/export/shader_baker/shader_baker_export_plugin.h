@@ -36,10 +36,8 @@
 #include "core/os/condition_variable.h"
 #include "core/templates/rb_set.h"
 #include "editor/export/editor_export_plugin.h"
-#include "servers/rendering/shader_cache_key.h"
 
 class ShaderRD;
-class RenderingShaderContainer;
 class RenderingShaderContainerFormat;
 
 class ShaderBakerExportPluginPlatform : public RefCounted {
@@ -50,7 +48,6 @@ public:
 	virtual RenderingShaderContainerFormat *create_shader_container_format(const Ref<EditorExportPlatform> &p_platform, const Ref<EditorExportPreset> &p_preset, HashingContext::HashType p_hash_algorithm) {
 		return create_shader_container_format(p_platform, p_preset);
 	}
-	virtual bool is_compatible_container(RenderingShaderContainerFormat *p_format, const Ref<RenderingShaderContainer> &p_container) const { return true; }
 	virtual bool matches_driver(const String &p_driver) = 0;
 	virtual ~ShaderBakerExportPluginPlatform() {}
 };
@@ -65,28 +62,22 @@ protected:
 		Vector<String> stage_sources;
 		Vector<uint64_t> dynamic_buffers;
 		int64_t variant = 0;
-		HashingContext::HashType hash_algorithm = HashingContext::HASH_SHA256;
 	};
 
 	struct WorkResult {
 		// Since this result is per group, this vector will have gaps in the data it covers as the indices must stay relative to all variants.
 		Vector<PackedByteArray> variant_data;
-		bool failed = false;
 	};
 
 	struct ShaderGroupItem {
 		String cache_path;
-		ShaderCacheKeySnapshot key_snapshot;
 		LocalVector<int> variants;
-		LocalVector<WorkItem> work_items;
 		LocalVector<WorkerThreadPool::TaskID> variant_tasks;
 	};
 
 	String shader_cache_platform_name;
 	String shader_cache_renderer_name;
 	String shader_cache_export_path;
-	String shader_cache_legacy_export_path;
-	Vector<String> shader_cache_previous_export_paths;
 	HashingContext::HashType shader_hash_algorithm = HashingContext::HASH_SHA256;
 	uint32_t shader_container_format_version = 0;
 	RBSet<String> shader_paths_processed;
@@ -94,7 +85,6 @@ protected:
 	Mutex shader_work_results_mutex;
 	LocalVector<ShaderGroupItem> shader_group_items;
 	RenderingShaderContainerFormat *shader_container_format = nullptr;
-	Ref<ShaderBakerExportPluginPlatform> shader_container_platform;
 	String shader_container_driver;
 	Vector<Ref<ShaderBakerExportPluginPlatform>> platforms;
 	uint64_t customization_configuration_hash = 0;
@@ -116,8 +106,6 @@ protected:
 	virtual Node *_customize_scene(Node *p_root, const String &p_path) override;
 	virtual uint64_t _get_customization_configuration_hash() const override;
 	virtual void _customize_shader_version(ShaderRD *p_shader, RID p_version);
-	bool _load_cached_group(const ShaderGroupItem &p_group);
-	bool _decode_cached_group(const PackedByteArray &p_bytes, const ShaderGroupItem &p_group, WorkResult &r_result) const;
 	void _process_work_item(WorkItem p_work_item);
 
 public:

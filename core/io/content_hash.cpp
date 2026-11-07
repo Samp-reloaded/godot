@@ -117,35 +117,15 @@ Error ContentHash::hash_file(const String &p_path, HashingContext::HashType p_al
 }
 
 Error ContentHash::hash_files(const Vector<String> &p_paths, HashingContext::HashType p_algorithm, Result &r_result, bool p_legacy_md5) {
-	Result second_result;
-	return hash_files_pair(p_paths, p_algorithm, p_algorithm, r_result, second_result, p_legacy_md5);
-}
-
-Error ContentHash::hash_file_pair(const String &p_path, HashingContext::HashType p_first_algorithm, HashingContext::HashType p_second_algorithm, Result &r_first_result, Result &r_second_result, bool p_legacy_md5) {
-	Vector<String> paths;
-	paths.push_back(p_path);
-	return hash_files_pair(paths, p_first_algorithm, p_second_algorithm, r_first_result, r_second_result, p_legacy_md5);
-}
-
-Error ContentHash::hash_files_pair(const Vector<String> &p_paths, HashingContext::HashType p_first_algorithm, HashingContext::HashType p_second_algorithm, Result &r_first_result, Result &r_second_result, bool p_legacy_md5) {
-	r_first_result = Result();
-	r_second_result = Result();
-	ERR_FAIL_COND_V(&r_first_result == &r_second_result, ERR_INVALID_PARAMETER);
-	ERR_FAIL_COND_V(get_digest_size(p_first_algorithm) == 0 || get_digest_size(p_second_algorithm) == 0, ERR_INVALID_PARAMETER);
-	HashingContext first_context;
-	Error err = first_context.start(p_first_algorithm);
+	r_result = Result();
+	const HashingAlgorithm *algorithm = HashingAlgorithm::get(p_algorithm);
+	ERR_FAIL_NULL_V(algorithm, ERR_INVALID_PARAMETER);
+	HashingContext context;
+	Error err = context.start(p_algorithm);
 	if (err != OK) {
 		return err;
 	}
-	bool separate_second = p_first_algorithm != p_second_algorithm;
-	HashingContext second_context;
-	if (separate_second) {
-		err = second_context.start(p_second_algorithm);
-		if (err != OK) {
-			return err;
-		}
-	}
-	bool separate_md5 = p_legacy_md5 && p_first_algorithm != HashingContext::HASH_MD5 && p_second_algorithm != HashingContext::HASH_MD5;
+	bool separate_md5 = p_legacy_md5 && p_algorithm != HashingContext::HASH_MD5;
 	HashingContext legacy_context;
 	if (separate_md5) {
 		err = legacy_context.start(HashingContext::HASH_MD5);
@@ -180,15 +160,9 @@ Error ContentHash::hash_files_pair(const Vector<String> &p_paths, HashingContext
 				return ERR_FILE_CANT_READ;
 			}
 			buffer.resize(received);
-			err = first_context.update(buffer);
+			err = context.update(buffer);
 			if (err != OK) {
 				return err;
-			}
-			if (separate_second) {
-				err = second_context.update(buffer);
-				if (err != OK) {
-					return err;
-				}
 			}
 			if (separate_md5) {
 				err = legacy_context.update(buffer);
@@ -209,27 +183,17 @@ Error ContentHash::hash_files_pair(const Vector<String> &p_paths, HashingContext
 		}
 	}
 
-	Result first_result;
-	Result second_result;
-	first_result.digest = first_context.finish();
-	second_result.digest = separate_second ? second_context.finish() : first_result.digest;
-	if (first_result.digest.size() != get_digest_size(p_first_algorithm) || second_result.digest.size() != get_digest_size(p_second_algorithm)) {
+	Result result;
+	result.digest = context.finish();
+	if (result.digest.size() != algorithm->digest_size) {
 		return FAILED;
 	}
 	if (p_legacy_md5) {
-		if (p_first_algorithm == HashingContext::HASH_MD5) {
-			first_result.legacy_md5 = first_result.digest;
-		} else if (p_second_algorithm == HashingContext::HASH_MD5) {
-			first_result.legacy_md5 = second_result.digest;
-		} else {
-			first_result.legacy_md5 = legacy_context.finish();
-		}
-		if (first_result.legacy_md5.size() != 16) {
+		result.legacy_md5 = separate_md5 ? legacy_context.finish() : result.digest;
+		if (result.legacy_md5.size() != get_digest_size(HashingContext::HASH_MD5)) {
 			return FAILED;
 		}
-		second_result.legacy_md5 = first_result.legacy_md5;
 	}
-	r_first_result = first_result;
-	r_second_result = second_result;
+	r_result = result;
 	return OK;
 }

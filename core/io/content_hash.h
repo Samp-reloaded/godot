@@ -42,8 +42,6 @@ public:
 
 	static Error hash_file(const String &p_path, HashingContext::HashType p_algorithm, Result &r_result, bool p_legacy_md5 = false);
 	static Error hash_files(const Vector<String> &p_paths, HashingContext::HashType p_algorithm, Result &r_result, bool p_legacy_md5 = false);
-	static Error hash_file_pair(const String &p_path, HashingContext::HashType p_first_algorithm, HashingContext::HashType p_second_algorithm, Result &r_first_result, Result &r_second_result, bool p_legacy_md5 = false);
-	static Error hash_files_pair(const Vector<String> &p_paths, HashingContext::HashType p_first_algorithm, HashingContext::HashType p_second_algorithm, Result &r_first_result, Result &r_second_result, bool p_legacy_md5 = false);
 	static Error hash_buffer(const uint8_t *p_data, size_t p_size, HashingContext::HashType p_algorithm, Result &r_result, bool p_legacy_md5 = false);
 	static Error hash_buffer(const PackedByteArray &p_data, HashingContext::HashType p_algorithm, Result &r_result, bool p_legacy_md5 = false);
 

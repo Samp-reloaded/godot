@@ -57,7 +57,7 @@ public:
 	static Error load(const String &p_base_path, Record &r_record);
 	// Only call after the importer has successfully generated the current outputs.
 	static Error write(const String &p_source, const Vector<String> &p_dest_paths, const String &p_base_path, const ContentHashPolicy &p_policy, const String &p_editor_cache_dir);
-	// A mismatch sets r_changed, without publishing a new trusted baseline.
-	static Error verify_and_migrate(const String &p_source, const Vector<String> &p_dest_paths, const String &p_base_path, const ContentHashPolicy &p_policy, const String &p_editor_cache_dir, bool &r_changed);
+	// Read-only: stale fingerprints request the ordinary importer; never promote them.
+	static Error is_up_to_date(const String &p_source, const Vector<String> &p_dest_paths, const String &p_base_path, const ContentHashPolicy &p_policy, bool &r_up_to_date);
 	static Error invalidate_legacy_filesystem_cache(const String &p_editor_cache_dir);
 };

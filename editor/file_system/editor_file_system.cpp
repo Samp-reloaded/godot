@@ -32,7 +32,6 @@
 
 #include "core/config/project_settings.h"
 #include "core/extension/gdextension_manager.h"
-#include "core/io/atomic_file_writer.h"
 #include "core/io/dir_access.h"
 #include "core/io/file_access.h"
 #include "core/io/resource_importer.h"
@@ -413,10 +412,9 @@ void EditorFileSystem::_scan_filesystem() {
 
 	sources_changed.clear();
 	file_cache.clear();
-	content_hash_migration_error.set(OK);
+	const String previous_policy = ImportHashManifest::policy_key(content_hash_policy);
 	content_hash_policy = ContentHashPolicy::from_project_settings();
-	const String requested_policy = ImportHashManifest::policy_key(content_hash_policy);
-	force_content_hash_validation = completed_content_hash_policy != requested_policy;
+	content_hash_policy_changed = content_hash_policy_changed || previous_policy != ImportHashManifest::policy_key(content_hash_policy);
 
 	String fscache = EditorPaths::get_singleton()->get_project_settings_dir().path_join(CACHE_FILE_NAME);
 	{
@@ -440,11 +438,9 @@ void EditorFileSystem::_scan_filesystem() {
 						// your workflow is not killed after changing a setting by forceful reimporting
 						// everything there is.
 						filesystem_settings_version_for_import = l.get_slice("|", 0).strip_edges();
-						completed_content_hash_policy = legacy_cache ? String() : l.get_slice("|", 1);
-						if (legacy_cache && content_hash_policy.content_algorithm == HashingContext::HASH_MD5) {
-							completed_content_hash_policy = requested_policy;
-						}
-						force_content_hash_validation = completed_content_hash_policy != requested_policy;
+						const ContentHashPolicy legacy_policy;
+						const String cached_policy = legacy_cache ? ImportHashManifest::policy_key(legacy_policy) : l.get_slice("|", 1);
+						content_hash_policy_changed = cached_policy != ImportHashManifest::policy_key(content_hash_policy);
 						if (filesystem_settings_version_for_import != ResourceFormatImporter::get_singleton()->get_import_settings_hash()) {
 							revalidate_import_files = true;
 						}
@@ -486,7 +482,7 @@ void EditorFileSystem::_scan_filesystem() {
 						fc.class_info.is_abstract = slices[3].to_int();
 						fc.class_info.is_tool = slices[4].to_int();
 						if (ImportHashManifest::Digest::decode(slices[5], fc.import_hash, legacy_cache) != OK) {
-							continue; // Reconstruct an invalid cached digest from the import manifest.
+							continue;
 						}
 						fc.import_dest_paths = slices[6].split("<*>");
 					}
@@ -561,19 +557,14 @@ void EditorFileSystem::_scan_filesystem() {
 
 void EditorFileSystem::_save_filesystem_cache() {
 	group_file_cache.clear();
-	if (content_hash_migration_error.get() != OK) {
-		completed_content_hash_policy = String();
-		force_content_hash_validation = true;
-	}
-	const String path = EditorPaths::get_singleton()->get_project_settings_dir().path_join(CACHE_FILE_NAME);
-	StringBuilder contents;
-	contents.append(filesystem_settings_version_for_import + "|" + completed_content_hash_policy + "\n");
-	_save_filesystem_cache(filesystem, contents);
-	Error err = AtomicFileWriter::write(path, contents.as_string().to_utf8_buffer());
-	if (err != OK) {
-		content_hash_migration_error.set(err);
-		ERR_PRINT(vformat("Cannot save filesystem cache '%s' (error %d).", path, err));
-	}
+
+	String fscache = EditorPaths::get_singleton()->get_project_settings_dir().path_join(CACHE_FILE_NAME);
+
+	Ref<FileAccess> f = FileAccess::open(fscache, FileAccess::WRITE);
+	ERR_FAIL_COND_MSG(f.is_null(), "Cannot create file '" + fscache + "'. Check user write permissions.");
+
+	f->store_line(filesystem_settings_version_for_import + "|" + ImportHashManifest::policy_key(content_hash_policy));
+	_save_filesystem_cache(filesystem, f);
 }
 
 void EditorFileSystem::_thread_func(void *_userdata) {
@@ -607,45 +598,6 @@ ImportHashManifest::Digest EditorFileSystem::_get_import_hash(const String &p_pa
 	return digest;
 }
 
-void EditorFileSystem::_collect_content_hash_migrations(EditorFileSystemDirectory *p_dir, Vector<String> &r_reimports) {
-	for (int i = 0; i < p_dir->files.size(); i++) {
-		EditorFileSystemDirectory::FileInfo *info = p_dir->files[i];
-		const String path = p_dir->get_file_path(i);
-		if (!_can_import_file(path)) {
-			continue;
-		}
-		if (info->import_hash.is_empty()) {
-			info->import_hash = _get_import_hash(path);
-		}
-		if (_test_for_reimport(path, info->import_hash)) {
-			r_reimports.push_back(path);
-		} else if (content_hash_migration_error.get() == OK) {
-			info->import_hash = _get_import_hash(path);
-		}
-	}
-	for (EditorFileSystemDirectory *subdir : p_dir->subdirs) {
-		_collect_content_hash_migrations(subdir, r_reimports);
-	}
-}
-
-Error EditorFileSystem::migrate_content_hashes() {
-	ERR_FAIL_COND_V(is_scanning() || importing, ERR_BUSY);
-	content_hash_policy = ContentHashPolicy::from_project_settings();
-	content_hash_migration_error.set(OK);
-	force_content_hash_validation = true;
-	Vector<String> reimports;
-	_collect_content_hash_migrations(filesystem, reimports);
-	if (!reimports.is_empty()) {
-		reimport_files(reimports);
-	}
-	if (content_hash_migration_error.get() == OK) {
-		completed_content_hash_policy = ImportHashManifest::policy_key(content_hash_policy);
-		force_content_hash_validation = false;
-	}
-	_save_filesystem_cache();
-	return get_content_hash_migration_error();
-}
-
 bool EditorFileSystem::_test_for_reimport(const String &p_path, const ImportHashManifest::Digest &p_expected_import_hash) {
 	if (p_expected_import_hash.is_empty()) {
 		// Marked as reimportation needed.
@@ -653,14 +605,7 @@ bool EditorFileSystem::_test_for_reimport(const String &p_path, const ImportHash
 	}
 	ImportHashManifest::Digest actual_import_hash;
 	Error hash_error = ImportHashManifest::hash_import_file(p_path, p_expected_import_hash.algorithm, actual_import_hash);
-	if (hash_error != OK) {
-		if (hash_error == ERR_FILE_NOT_FOUND || !FileAccess::exists(p_path + ".import")) {
-			return true;
-		}
-		content_hash_migration_error.set(hash_error);
-		return false;
-	}
-	if (p_expected_import_hash.value != actual_import_hash.value) {
+	if (hash_error != OK || p_expected_import_hash.value != actual_import_hash.value) {
 		return true;
 	}
 
@@ -700,8 +645,7 @@ bool EditorFileSystem::_test_for_reimport(const String &p_path, const ImportHash
 			break;
 		} else if (err != OK) {
 			ERR_PRINT("ResourceFormatImporter::load - '" + p_path + ".import:" + itos(lines) + "' error '" + error_text + "'.");
-			// Parse error, retain the baseline and let the user attempt manual reimport.
-			content_hash_migration_error.set(err);
+			// Parse error, skip and let user attempt manual reimport to avoid reimport loop.
 			return false;
 		}
 
@@ -740,6 +684,10 @@ bool EditorFileSystem::_test_for_reimport(const String &p_path, const ImportHash
 		return false; // Keep mode, do not reimport.
 	}
 
+	if (content_hash_policy_changed) {
+		return true; // Rebuild stale fingerprints through the ordinary importer.
+	}
+
 	if (!found_uid) {
 		return true; // UID not found, old format, reimport.
 	}
@@ -769,18 +717,17 @@ bool EditorFileSystem::_test_for_reimport(const String &p_path, const ImportHash
 	if (!source_file.is_empty() && source_file != p_path) {
 		return true; // File was moved, reimport.
 	}
-	bool changed = false;
 	const String base_path = ResourceFormatImporter::get_singleton()->get_import_base_path(p_path);
-	hash_error = ImportHashManifest::verify_and_migrate(p_path, dest_files, base_path, content_hash_policy, EditorPaths::get_singleton()->get_project_settings_dir(), changed);
+	bool up_to_date = false;
+	hash_error = ImportHashManifest::is_up_to_date(p_path, dest_files, base_path, content_hash_policy, up_to_date);
 	if (hash_error == ERR_FILE_NOT_FOUND) {
 		return true;
 	}
 	if (hash_error != OK) {
-		content_hash_migration_error.set(hash_error);
-		ERR_PRINT(vformat("Could not validate content hashes for '%s' (error %d). Existing import metadata was retained.", p_path, hash_error));
-		return false;
+		ERR_PRINT(vformat("Could not read content hashes for '%s' (error %d).", p_path, hash_error));
+		return false; // Preserve the existing manual-reimport recovery for corrupt metadata.
 	}
-	if (changed) {
+	if (!up_to_date) {
 		return true;
 	}
 
@@ -1038,12 +985,14 @@ bool EditorFileSystem::_update_scan_actions() {
 							reimports.push_back(dependency_path);
 						}
 					}
-				} else if (content_hash_migration_error.get() == OK) {
+				} else {
 					// Must not reimport, all was good.
 					// Update modified times, md5 and destination paths, to avoid reimport.
 					ia.dir->files[idx]->modified_time = FileAccess::get_modified_time(full_path);
 					ia.dir->files[idx]->import_modified_time = FileAccess::get_modified_time(full_path + ".import");
-					ia.dir->files[idx]->import_hash = _get_import_hash(full_path);
+					if (ia.dir->files[idx]->import_hash.is_empty()) {
+						ia.dir->files[idx]->import_hash = _get_import_hash(full_path);
+					}
 					ia.dir->files[idx]->import_dest_paths = _get_import_dest_paths(full_path);
 				}
 
@@ -1096,15 +1045,10 @@ bool EditorFileSystem::_update_scan_actions() {
 		update_files(reloads);
 	}
 
-	const bool hash_policy_was_pending = force_content_hash_validation;
-	if (content_hash_migration_error.get() == OK) {
-		completed_content_hash_policy = ImportHashManifest::policy_key(content_hash_policy);
-		force_content_hash_validation = false;
-	}
-	if (hash_policy_was_pending && !first_scan) {
+	if (content_hash_policy_changed && !first_scan) {
 		_save_filesystem_cache();
 	}
-
+	content_hash_policy_changed = false;
 	if (first_scan) {
 		//only on first scan this is valid and updated, then settings changed.
 		revalidate_import_files = false;
@@ -1328,7 +1272,7 @@ void EditorFileSystem::_process_file_system(const ScannedDirectory *p_scan_dir, 
 				// all the destination files still exist without reading the .import file.
 				// If something is different, we will queue a test for reimportation that will check
 				// the md5 of all files and import settings and, if necessary, execute a reimportation.
-				if (force_content_hash_validation || _is_test_for_reimport_needed(path, fc->modification_time, mt, fc->import_modification_time, import_mt, fi->import_dest_paths) ||
+				if (content_hash_policy_changed || _is_test_for_reimport_needed(path, fc->modification_time, mt, fc->import_modification_time, import_mt, fi->import_dest_paths) ||
 						(revalidate_import_files && !ResourceFormatImporter::get_singleton()->are_import_settings_valid(path))) {
 					ItemAction ia;
 					ia.action = ItemAction::ACTION_FILE_TEST_REIMPORT;
@@ -1629,7 +1573,7 @@ void EditorFileSystem::_scan_fs_changes(EditorFileSystemDirectory *p_dir, ScanPr
 			// each time the user switch back to Godot.
 			uint64_t mt = FileAccess::get_modified_time(path);
 			uint64_t import_mt = FileAccess::get_modified_time(path + ".import");
-			if (force_content_hash_validation || _is_test_for_reimport_needed(path, p_dir->files[i]->modified_time, mt, p_dir->files[i]->import_modified_time, import_mt, p_dir->files[i]->import_dest_paths)) {
+			if (content_hash_policy_changed || _is_test_for_reimport_needed(path, p_dir->files[i]->modified_time, mt, p_dir->files[i]->import_modified_time, import_mt, p_dir->files[i]->import_dest_paths)) {
 				ItemAction ia;
 				ia.action = ItemAction::ACTION_FILE_TEST_REIMPORT;
 				ia.dir = p_dir;
@@ -1752,15 +1696,15 @@ String EditorFileSystem::_get_file_by_class_name(EditorFileSystemDirectory *p_di
 
 void EditorFileSystem::scan_changes() {
 	if (first_scan || // Prevent a premature changes scan from inhibiting the first full scan
-			scanning || scanning_changes || importing || thread.is_started()) {
+			scanning || scanning_changes || thread.is_started()) {
 		scan_changes_pending = true;
 		set_process(true);
 		return;
 	}
 
-	content_hash_migration_error.set(OK);
+	const String previous_policy = ImportHashManifest::policy_key(content_hash_policy);
 	content_hash_policy = ContentHashPolicy::from_project_settings();
-	force_content_hash_validation = force_content_hash_validation || completed_content_hash_policy != ImportHashManifest::policy_key(content_hash_policy);
+	content_hash_policy_changed = content_hash_policy_changed || previous_policy != ImportHashManifest::policy_key(content_hash_policy);
 	_update_extensions();
 	sources_changed.clear();
 	scanning_changes = true;
@@ -1888,11 +1832,11 @@ EditorFileSystemDirectory *EditorFileSystem::get_filesystem() {
 	return filesystem;
 }
 
-void EditorFileSystem::_save_filesystem_cache(EditorFileSystemDirectory *p_dir, StringBuilder &r_contents) {
+void EditorFileSystem::_save_filesystem_cache(EditorFileSystemDirectory *p_dir, Ref<FileAccess> p_file) {
 	if (!p_dir) {
 		return; //none
 	}
-	r_contents.append("::" + p_dir->get_path() + "::" + String::num_int64(p_dir->modified_time) + "\n");
+	p_file->store_line("::" + p_dir->get_path() + "::" + String::num_int64(p_dir->modified_time));
 
 	for (int i = 0; i < p_dir->files.size(); i++) {
 		const EditorFileSystemDirectory::FileInfo *file_info = p_dir->files[i];
@@ -1916,11 +1860,11 @@ void EditorFileSystem::_save_filesystem_cache(EditorFileSystemDirectory *p_dir, 
 		cache_string.append(String("<>").join({ file_info->class_info.name, file_info->class_info.extends, file_info->class_info.icon_path, itos(file_info->class_info.is_abstract), itos(file_info->class_info.is_tool), file_info->import_hash.encode(), String("<*>").join(file_info->import_dest_paths) }));
 		cache_string.append(String("<>").join(file_info->deps));
 
-		r_contents.append(String("::").join(cache_string) + "\n");
+		p_file->store_line(String("::").join(cache_string));
 	}
 
 	for (int i = 0; i < p_dir->subdirs.size(); i++) {
-		_save_filesystem_cache(p_dir->subdirs[i], r_contents);
+		_save_filesystem_cache(p_dir->subdirs[i], p_file);
 	}
 }
 
@@ -2721,15 +2665,7 @@ Error EditorFileSystem::_reimport_group(const String &p_group_file, const Vector
 
 	Ref<ResourceImporter> importer = ResourceFormatImporter::get_singleton()->get_importer_by_name(importer_name);
 
-	Error err = ImportHashManifest::invalidate_legacy_filesystem_cache(EditorPaths::get_singleton()->get_project_settings_dir());
-	if (err != OK) {
-		content_hash_migration_error.set(err);
-		return err;
-	}
-	err = importer->import_group_file(p_group_file, source_file_options, base_paths);
-	if (err != OK) {
-		content_hash_migration_error.set(err);
-	}
+	Error err = importer->import_group_file(p_group_file, source_file_options, base_paths);
 
 	//all went well, overwrite config files with proper remaps and md5s
 	for (const KeyValue<String, HashMap<StringName, Variant>> &E : source_file_options) {
@@ -2804,13 +2740,9 @@ Error EditorFileSystem::_reimport_group(const String &p_group_file, const Vector
 			}
 		}
 
-		if (err != OK) {
-			return err;
-		}
-		Error hash_error = ImportHashManifest::write(file, dest_paths, base_path, content_hash_policy, EditorPaths::get_singleton()->get_project_settings_dir());
-		if (hash_error != OK) {
-			content_hash_migration_error.set(hash_error);
-			return hash_error;
+		if (err == OK) {
+			Error hash_error = ImportHashManifest::write(file, dest_paths, base_path, content_hash_policy, EditorPaths::get_singleton()->get_project_settings_dir());
+			ERR_FAIL_COND_V_MSG(hash_error != OK, hash_error, vformat("Cannot save content hashes for '%s'.", file));
 		}
 
 		EditorFileSystemDirectory *fs = nullptr;
@@ -2987,15 +2919,7 @@ Error EditorFileSystem::_reimport_file(const String &p_file, const HashMap<Strin
 	List<String> import_variants;
 	List<String> gen_files;
 	Variant meta;
-	Error err = ImportHashManifest::invalidate_legacy_filesystem_cache(EditorPaths::get_singleton()->get_project_settings_dir());
-	if (err != OK) {
-		content_hash_migration_error.set(err);
-		return err;
-	}
-	err = importer->import(uid, p_file, base_path, params, &import_variants, &gen_files, &meta);
-	if (err != OK) {
-		content_hash_migration_error.set(err);
-	}
+	Error err = importer->import(uid, p_file, base_path, params, &import_variants, &gen_files, &meta);
 
 	// As import is complete, save the .import file.
 
@@ -3095,13 +3019,9 @@ Error EditorFileSystem::_reimport_file(const String &p_file, const HashMap<Strin
 		}
 	}
 
-	if (err != OK) {
-		return err;
-	}
-	Error hash_error = ImportHashManifest::write(p_file, dest_paths, base_path, content_hash_policy, EditorPaths::get_singleton()->get_project_settings_dir());
-	if (hash_error != OK) {
-		content_hash_migration_error.set(hash_error);
-		return hash_error;
+	if (err == OK) {
+		Error hash_error = ImportHashManifest::write(p_file, dest_paths, base_path, content_hash_policy, EditorPaths::get_singleton()->get_project_settings_dir());
+		ERR_FAIL_COND_V_MSG(hash_error != OK, hash_error, vformat("Cannot save content hashes for '%s'.", p_file));
 	}
 
 	if (p_update_file_system) {
@@ -3176,10 +3096,7 @@ void EditorFileSystem::reimport_file_with_custom_parameters(const String &p_file
 	// Emit the resource_reimporting signal for the single file before the actual importation.
 	emit_signal(SNAME("resources_reimporting"), reloads);
 
-	Error err = _reimport_file(p_file, p_custom_params, p_importer);
-	if (err != OK) {
-		content_hash_migration_error.set(err);
-	}
+	_reimport_file(p_file, p_custom_params, p_importer);
 
 	// Emit the resource_reimported signal for the single file we just reimported.
 	emit_signal(SNAME("resources_reimported"), reloads);
@@ -3300,10 +3217,7 @@ void EditorFileSystem::_refresh_filesystem() {
 void EditorFileSystem::_reimport_thread(uint32_t p_index, ImportThreadData *p_import_data) {
 	ResourceLoader::set_is_import_thread(true);
 	int file_idx = p_import_data->reimport_from + int(p_index);
-	Error err = _reimport_file(p_import_data->reimport_files[file_idx].path);
-	if (err != OK) {
-		content_hash_migration_error.set(err);
-	}
+	_reimport_file(p_import_data->reimport_files[file_idx].path);
 	ResourceLoader::set_is_import_thread(false);
 
 	p_import_data->imported_sem->post();
@@ -3402,14 +3316,10 @@ void EditorFileSystem::reimport_files(const Vector<String> &p_files) {
 				if (from - i == 0) {
 					// Single file, do not use threads.
 					ep->step(reimport_files[i].path.get_file(), i, false);
-					Error err = _reimport_file(reimport_files[i].path);
-					if (err != OK) {
-						content_hash_migration_error.set(err);
-					}
+					_reimport_file(reimport_files[i].path);
 				} else {
 					Ref<ResourceImporter> importer = ResourceFormatImporter::get_singleton()->get_importer_by_name(reimport_files[from].importer);
 					if (importer.is_null()) {
-						content_hash_migration_error.set(ERR_UNCONFIGURED);
 						ERR_PRINT(vformat("Invalid importer for \"%s\".", reimport_files[from].importer));
 						from = i + 1;
 						continue;
@@ -3450,10 +3360,7 @@ void EditorFileSystem::reimport_files(const Vector<String> &p_files) {
 
 		} else {
 			ep->step(reimport_files[i].path.get_file(), i, false);
-			Error err = _reimport_file(reimport_files[i].path);
-			if (err != OK) {
-				content_hash_migration_error.set(err);
-			}
+			_reimport_file(reimport_files[i].path);
 
 			// We need to increment the counter, maybe the next file is multithreaded
 			// and doesn't have the same importer.
@@ -3474,10 +3381,7 @@ void EditorFileSystem::reimport_files(const Vector<String> &p_files) {
 			reloads.push_back(E.key);
 			reloads.append_array(E.value);
 			if (err == OK) {
-				err = _reimport_file(E.key);
-			}
-			if (err != OK) {
-				content_hash_migration_error.set(err);
+				_reimport_file(E.key);
 			}
 		}
 	}
@@ -3513,9 +3417,6 @@ Error EditorFileSystem::reimport_append(const String &p_file, const HashMap<Stri
 	emit_signal(SNAME("resources_reimporting"), reloads);
 
 	Error ret = _reimport_file(p_file, p_custom_options, p_custom_importer, &p_generator_parameters);
-	if (ret != OK) {
-		content_hash_migration_error.set(ret);
-	}
 
 	// Emit the resource_reimported signal for the single file we just reimported.
 	emit_signal(SNAME("resources_reimported"), reloads);
@@ -3546,9 +3447,7 @@ Ref<Resource> EditorFileSystem::_load_resource_on_startup(ResourceFormatImporter
 	}
 
 	// Retry after importing the resource.
-	Error import_error = singleton->_reimport_file(p_path, HashMap<StringName, Variant>(), "", nullptr, false);
-	if (import_error != OK) {
-		singleton->content_hash_migration_error.set(import_error);
+	if (singleton->_reimport_file(p_path, HashMap<StringName, Variant>(), "", nullptr, false) != OK) {
 		return Ref<Resource>();
 	}
 	return p_importer->load_internal(p_path, r_error, p_use_sub_threads, r_progress, p_cache_mode, false);

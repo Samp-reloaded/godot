@@ -28,6 +28,7 @@ func _initialize() -> void:
 		quit(1)
 		return
 	var algorithm: int = ProjectSettings.get_setting("filesystem/content_hashing/algorithm")
+	var algorithm_name: String = {HashingContext.HASH_MD5: "md5", HashingContext.HASH_SHA256: "sha256", HashingContext.HASH_XXH128: "xxh128"}.get(algorithm, "invalid")
 	for name in ["part_a.png", "part_b.png", "atlas.png"]:
 		var source: String = "res://" + name
 		var metadata := ConfigFile.new()
@@ -37,7 +38,7 @@ func _initialize() -> void:
 		var manifest := ConfigFile.new()
 		check(manifest.load(base + ".hash") == OK, "Missing grouped hash manifest")
 		check(manifest.get_value("", "version", 0) == 1, "Incorrect grouped hash format")
-		check(manifest.get_value("", "algorithm", "") == "xxh128", "Grouped primary algorithm must be explicit")
+		check(manifest.get_value("", "algorithm", "") == algorithm_name, "Grouped primary algorithm must match Project Settings")
 		check(manifest.get_value("", "source_hash", "") == FileAccess.get_hash(source, algorithm), "Grouped source hash mismatch")
 		check(manifest.get_value("", "import_hash", "") == FileAccess.get_hash(source + ".import", algorithm), "Grouped .import hash mismatch: stream was not closed")
 		check(manifest.get_value("", "dest_hash", "") == hash_files(destinations, algorithm), "Grouped output hash mismatch")

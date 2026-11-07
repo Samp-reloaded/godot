@@ -79,11 +79,6 @@ uint32_t RenderingShaderContainer::_format_version_for_write() const {
 	return _format_version();
 }
 
-Error RenderingShaderContainer::rehash_content(HashingContext::HashType p_algorithm) {
-	ERR_FAIL_COND_V(p_algorithm != HashingContext::HASH_SHA256 && p_algorithm != HashingContext::HASH_XXH128, ERR_INVALID_PARAMETER);
-	return OK;
-}
-
 bool RenderingShaderContainer::_validate_read_size(uint64_t p_size) {
 	if (p_size > _read_remaining) {
 		_read_failed = true;

@@ -58,10 +58,6 @@ RenderingShaderContainerFormat *ShaderBakerExportPluginPlatformMetal::create_sha
 	return memnew(RenderingShaderContainerFormatMetal(profile, true, p_hash_algorithm));
 }
 
-bool ShaderBakerExportPluginPlatformMetal::is_compatible_container(RenderingShaderContainerFormat *p_format, const Ref<RenderingShaderContainer> &p_container) const {
-	return static_cast<RenderingShaderContainerFormatMetal *>(p_format)->is_compatible_container(p_container);
-}
-
 bool ShaderBakerExportPluginPlatformMetal::matches_driver(const String &p_driver) {
 	return p_driver == "metal";
 }

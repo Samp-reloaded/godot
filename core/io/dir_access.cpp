@@ -302,14 +302,6 @@ Error DirAccess::rename_absolute(const String &p_from, const String &p_to) {
 	return d->rename(from, to);
 }
 
-Error DirAccess::rename_atomic_absolute(const String &p_from, const String &p_to) {
-	Ref<DirAccess> d = DirAccess::create(DirAccess::ACCESS_FILESYSTEM);
-	ERR_FAIL_COND_V(d.is_null(), ERR_UNAVAILABLE);
-	String from = ProjectSettings::get_singleton()->globalize_path(p_from);
-	String to = ProjectSettings::get_singleton()->globalize_path(p_to);
-	return d->rename_atomic(from, to);
-}
-
 Error DirAccess::remove_absolute(const String &p_path) {
 	Ref<DirAccess> d = DirAccess::create_for_path(p_path);
 	return d->remove(p_path);

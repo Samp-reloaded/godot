@@ -47,7 +47,6 @@ class AndroidSDKManager;
 #endif
 class AcceptDialog;
 class BoxContainer;
-class CheckBox;
 class ColorPicker;
 class ConfirmationDialog;
 class Control;
@@ -393,10 +392,6 @@ private:
 	Button *confirmation_button = nullptr;
 	ConfirmationDialog *save_confirmation = nullptr;
 	ConfirmationDialog *import_confirmation = nullptr;
-	ConfirmationDialog *content_hash_migration_dialog = nullptr;
-	CheckBox *content_hash_legacy_md5 = nullptr;
-	bool content_hash_migration_requested = false;
-	bool content_hash_migration_running = false;
 	bool new_project_defaults_pending = false;
 	ConfirmationDialog *pick_main_scene = nullptr;
 	ConfirmationDialog *open_project_settings = nullptr;
@@ -593,11 +588,6 @@ private:
 	void _plugin_over_self_own(EditorPlugin *p_plugin);
 
 	void _fs_changed();
-	bool content_hash_startup_ready = false;
-	void _process_content_hash_migration();
-	void _show_content_hash_migration_dialog();
-	void _accept_content_hash_migration();
-	void _decline_content_hash_migration();
 	void _resources_reimporting(const Vector<String> &p_resources);
 	void _resources_reimported(const Vector<String> &p_resources);
 	void _sources_changed(bool p_exist);
@@ -781,10 +771,7 @@ public:
 
 	// This is a very naive estimation, but we need something now. Will be reworked later.
 	bool is_editor_ready() const { return is_inside_tree() && !waiting_for_first_scan; }
-	void request_content_hash_migration() { content_hash_migration_requested = true; }
 	void request_new_project_defaults() { new_project_defaults_pending = true; }
-	bool is_content_hash_migration_pending() const { return content_hash_migration_requested || content_hash_migration_running; }
-	bool is_content_hash_startup_ready() const { return content_hash_startup_ready; }
 
 	static EditorNode *get_singleton() { return singleton; }
 

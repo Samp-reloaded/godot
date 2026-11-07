@@ -45,11 +45,10 @@ public:
 		uint64_t import_modified_time = 0;
 		String saved_path;
 		bool used = false;
-		bool legacy = false;
 	};
 
 	static Error capture(const String &p_path, HashingContext::HashType p_algorithm, bool p_legacy_md5, Entry &r_entry);
-	static Error refresh(const String &p_path, HashingContext::HashType p_algorithm, bool p_legacy_md5, Entry &r_entry, bool &r_matches);
+	static Error check(const String &p_path, HashingContext::HashType p_algorithm, bool p_legacy_md5, Entry &r_entry, bool &r_matches);
 	static Error load(const String &p_base_path, HashMap<String, Entry> &r_entries);
 	static Error save(const String &p_base_path, const HashMap<String, Entry> &p_entries, bool p_legacy_md5);
 };

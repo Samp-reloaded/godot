@@ -1176,7 +1176,6 @@ RDD::ShaderID RenderingDeviceDriverMetal::shader_create_from_container(const Ref
 		WARN_PRINT("Metal shader container is invalid and will be recompiled.");
 		return RDD::ShaderID();
 	}
-	ERR_FAIL_COND_V(shader_container->rehash_content(ContentHashPolicy::get_shader_algorithm()) != OK, RDD::ShaderID());
 
 	CharString shader_name = shader_container->shader_name;
 	RSCM::HeaderData &mtl_reflection_data = shader_container->mtl_reflection_data;

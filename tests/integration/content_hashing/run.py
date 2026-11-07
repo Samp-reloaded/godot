@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Exercise content-hash migration against feature and unmodified Godot editors.
+"""Exercise ordinary content-hash policy changes and Godot reimport behavior.
 
 Only unique projects below --output-dir are changed. Existing projects and caches
 are never used. Logs and the JSON result are retained, including after failure.
 """
 
 import argparse
-import ctypes
 import hashlib
 import json
 import os
@@ -18,7 +17,6 @@ import sys
 import tempfile
 import traceback
 import zlib
-from contextlib import contextmanager
 from pathlib import Path
 
 FIXTURES = Path(__file__).resolve().parent
@@ -39,6 +37,31 @@ SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><path fill="
 def require(condition, message):
     if not condition:
         raise AssertionError(message)
+
+
+def set_content_policy(project, algorithm, legacy):
+    """Edit only the disposable project's two normal Project Settings values."""
+    algorithms = {"md5": 0, "sha256": 2, "xxh128": 3}
+    require(algorithm in algorithms, f"Unsupported fixture algorithm: {algorithm}")
+    path = project / "project.godot"
+    lines = path.read_text(encoding="utf-8").splitlines()
+    header = "[filesystem]"
+    if header not in lines:
+        lines.extend(("", header))
+    start = lines.index(header)
+    end = next((index for index in range(start + 1, len(lines)) if lines[index].startswith("[")), len(lines))
+    settings = {
+        "content_hashing/algorithm": str(algorithms[algorithm]),
+        "content_hashing/generate_legacy_md5": str(bool(legacy)).lower(),
+    }
+    for key, value in settings.items():
+        existing = next((index for index in range(start + 1, end) if lines[index].startswith(key + "=")), None)
+        if existing is None:
+            lines.insert(end, f"{key}={value}")
+            end += 1
+        else:
+            lines[existing] = f"{key}={value}"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def write_png(path):
@@ -69,6 +92,10 @@ def import_records(project):
         import_file = source.with_name(source.name + ".import")
         require(import_file.is_file(), f"Missing import metadata: {import_file}")
         metadata = import_file.read_text(encoding="utf-8")
+        uid = re.search(r'^uid="([^"]+)"$', metadata, re.MULTILINE)
+        require(uid is not None, f"Missing resource UID: {import_file}")
+        remaps = sorted(re.findall(r'^path(?:\.[^=]+)?="([^"]+)"$', metadata, re.MULTILINE))
+        require(remaps, f"Missing resource remap: {import_file}")
         match = re.search(r"^dest_files=(?:PackedStringArray\((.*)\)|\[(.*)\])$", metadata, re.MULTILINE)
         require(match is not None, f"No destination list in {import_file}")
         destinations = re.findall(r'"(res://[^"\n]+)"', match[1] if match[1] is not None else match[2])
@@ -82,49 +109,31 @@ def import_records(project):
             "import": import_file,
             "destinations": local_destinations,
             "base": project / ".godot/imported" / stem,
+            "uid": uid[1],
+            "remaps": remaps,
         })
     return records
 
 
-def snapshot_imports(records):
+def snapshot_imports(records, include_sidecars=False):
     paths = {item for record in records for item in (record["source"], record["import"], *record["destinations"])}
+    if include_sidecars:
+        paths.update(
+            path
+            for record in records
+            for extension in (".hash", ".md5")
+            if (path := Path(str(record["base"]) + extension)).is_file()
+        )
     return {
         str(path): {"sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "mtime_ns": path.stat().st_mtime_ns}
         for path in sorted(paths)
     }
 
 
-def unchanged(records, expected, label):
-    actual = snapshot_imports(records)
+def unchanged(records, expected, label, include_sidecars=False):
+    actual = snapshot_imports(records, include_sidecars)
     differences = [name for name in expected if expected[name] != actual.get(name)]
     require(actual == expected, f"{label} rewrote asset/import bytes or timestamps: {differences}")
-
-
-@contextmanager
-def prevent_replacement(path):
-    """Deny replacement of one manifest on Windows without changing its bytes."""
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    create = kernel.CreateFileW
-    create.argtypes = (
-        ctypes.c_wchar_p,
-        ctypes.c_uint32,
-        ctypes.c_uint32,
-        ctypes.c_void_p,
-        ctypes.c_uint32,
-        ctypes.c_uint32,
-        ctypes.c_void_p,
-    )
-    create.restype = ctypes.c_void_p
-    close = kernel.CloseHandle
-    close.argtypes = (ctypes.c_void_p,)
-    close.restype = ctypes.c_int
-    handle = create(str(path), 0x80000000, 1, None, 3, 0x80, None)
-    if handle == ctypes.c_void_p(-1).value:
-        raise ctypes.WinError(ctypes.get_last_error())
-    try:
-        yield
-    finally:
-        close(handle)
 
 
 class Integration:
@@ -226,19 +235,35 @@ class Integration:
                     combined.update(path.read_bytes())
                 require(md5.get("dest_md5") == combined.hexdigest(), "Invalid legacy destination MD5")
 
-    def migrate(self, label, algorithm, legacy, failure=False):
-        return self.command(
+    def import_policy(self, label, algorithm, legacy):
+        set_content_policy(self.project, algorithm, legacy)
+        self.command(label, self.args.engine, self.project, "--editor", "--import")
+
+    def resources(self, engine, label):
+        output = self.root / f"resources-{len(self.commands) + 1:02d}.json"
+        self.command(
             label,
-            self.args.engine,
+            engine,
             self.project,
-            "--editor",
-            "--import",
-            "--migrate-content-hashes",
-            algorithm,
-            "--legacy-content-md5",
-            "enabled" if legacy else "disabled",
-            failure=failure,
+            "--script",
+            str(FIXTURES / "resources.gd"),
+            "--",
+            str(output),
+            "sample.png",
+            "sample.svg",
         )
+        data = json.loads(output.read_text(encoding="utf-8"))
+        require(not data["failures"], f"Resource loading failed: {data['failures']}")
+        return {item["source"]: item for item in data["resources"]}
+
+    def verify_resources(self, expected, label):
+        actual = self.resources(self.args.engine, label)
+        require(actual == expected, f"{label} changed resource pixels, dimensions, UIDs or remaps")
+
+    def verify_warm(self, records, label):
+        before = snapshot_imports(records, include_sidecars=True)
+        self.command(label, self.args.engine, self.project, "--editor", "--import")
+        unchanged(import_records(self.project), before, label, include_sidecars=True)
 
     def verify_pack(self, item):
         data = Path(item["path"]).read_bytes()
@@ -276,64 +301,68 @@ class Integration:
         self.command("baseline-import", self.args.baseline, self.project, "--editor", "--import")
         records = import_records(self.project)
         original = snapshot_imports(records)
+        original_resources = self.resources(self.args.baseline, "baseline-resource-load")
         for record in records:
             require(Path(str(record["base"]) + ".md5").is_file(), "Baseline did not create an MD5 manifest")
             require(not Path(str(record["base"]) + ".hash").exists(), "Baseline unexpectedly supports the new manifest")
         self.passed("Unmodified editor creates genuine legacy PNG/SVG import fixtures")
 
-        self.migrate("migrate-xxh128-legacy", "xxh128", True)
+        self.import_policy("ordinary-import-xxh128-legacy", "xxh128", True)
+        records = import_records(self.project)
         self.verify_manifests(records, "xxh128", True)
-        unchanged(records, original, "MD5 to XXH128 migration")
-        self.passed("MD5 to XXH128 preserves all imported bytes, metadata and timestamps")
+        self.verify_resources(original_resources, "xxh128-resource-load")
+        self.verify_warm(records, "xxh128-warm-import")
+        self.passed(
+            "Normal policy change reimports valid XXH128 assets with stable pixels, UIDs and remaps; warm scan is stable"
+        )
 
         self.command("baseline-reopen", self.args.baseline, self.project, "--editor", "--import")
-        unchanged(records, original, "Opening with the unmodified editor")
-        self.verify_manifests(records, "xxh128", True)
-        self.passed("Unmodified editor reopens dual-hash project without reimporting assets")
+        require(
+            self.resources(self.args.baseline, "baseline-compatible-resource-load") == original_resources,
+            "Unmodified editor could not load equivalent resources with compatibility MD5 enabled",
+        )
+        self.passed(
+            "Unmodified editor loads compatible resources with correct pixels, UIDs and remaps; reimport is allowed"
+        )
 
-        if os.name == "nt":
-            locked = Path(str(records[0]["base"]) + ".hash")
-            previous = locked.read_bytes()
-            with prevent_replacement(locked):
-                self.migrate("locked-primary-migration", "xxh128", False, failure=True)
-                require(locked.read_bytes() == previous, "Failed publication changed the primary manifest")
-                require(
-                    Path(str(records[0]["base"]) + ".md5").is_file(),
-                    "Legacy MD5 was removed before primary publication",
-                )
-            unchanged(records, original, "Failed fingerprint publication")
-            self.passed("Failed primary publication returns nonzero and retains its legacy MD5")
-        else:
-            self.steps.append({
-                "name": "Locked primary publication",
-                "status": "skipped",
-                "reason": "Requires Windows sharing semantics",
-            })
-
-        self.migrate("disable-legacy", "xxh128", False)
-        self.verify_manifests(records, "xxh128", False)
-        unchanged(records, original, "Disabling legacy hashes")
-        self.passed("Disabling legacy hashing publishes valid primary fingerprints then removes MD5")
-
-        self.migrate("enable-legacy", "xxh128", True)
-        self.verify_manifests(records, "xxh128", True)
-        unchanged(records, original, "Enabling legacy hashes")
-        self.passed("Enabling legacy hashing regenerates MD5 without reimport")
-
-        self.migrate("migrate-sha256", "sha256", False)
-        self.verify_manifests(records, "sha256", False)
-        unchanged(records, original, "XXH128 to SHA256 migration")
-        self.migrate("migrate-back-xxh128", "xxh128", True)
-        self.verify_manifests(records, "xxh128", True)
-        unchanged(records, original, "SHA256 to XXH128 migration")
-        self.passed("SHA256 and XXH128 fingerprints migrate in both directions without reimport")
+        for label, algorithm, legacy in (
+            ("restore-feature-policy", "xxh128", True),
+            ("disable-legacy", "xxh128", False),
+            ("enable-legacy", "xxh128", True),
+            ("switch-sha256", "sha256", False),
+            ("switch-back-xxh128", "xxh128", True),
+        ):
+            self.import_policy(label, algorithm, legacy)
+            records = import_records(self.project)
+            self.verify_manifests(records, algorithm, legacy)
+            self.verify_resources(original_resources, label + "-resource-load")
+            self.verify_warm(records, label + "-warm-import")
+        self.passed(
+            "Ordinary imports apply SHA256/XXH128 and MD5 compatibility choices; resources remain valid and warm scans are stable"
+        )
 
         source = self.project / "sample.svg"
-        stamp = source.stat()
+        previous_source_time = source.stat().st_mtime_ns
         source.write_text(SVG.replace("#3584e4", "#e43584"), encoding="utf-8")
-        os.utime(source, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
-        self.migrate("timestamp-restored-source", "sha256", True)
-        self.verify_manifests(records, "sha256", True)
+        # Godot's normal source observations use whole-second modification time.
+        # Give this test-owned edit a distinct timestamp without a blocking wait.
+        os.utime(
+            source, ns=(source.stat().st_atime_ns, max(source.stat().st_mtime_ns, previous_source_time + 2_000_000_000))
+        )
+        self.command("ordinary-source-edit-import", self.args.engine, self.project, "--editor", "--import")
+        records = import_records(self.project)
+        self.verify_manifests(records, "xxh128", True)
+        updated_resources = self.resources(self.args.engine, "updated-source-resource-load")
+        require(updated_resources["sample.png"] == original_resources["sample.png"], "Unchanged PNG resource changed")
+        require(
+            updated_resources["sample.svg"]["uid"] == original_resources["sample.svg"]["uid"]
+            and updated_resources["sample.svg"]["remaps"] == original_resources["sample.svg"]["remaps"],
+            "A normal source edit changed its UID or remap",
+        )
+        require(
+            updated_resources["sample.svg"]["pixel_sha256"] != original_resources["sample.svg"]["pixel_sha256"],
+            "Changed SVG pixels were not reflected in the loaded resource",
+        )
         require(
             any(
                 hashlib.sha256(path.read_bytes()).hexdigest() != original[str(path)]["sha256"]
@@ -341,14 +370,17 @@ class Integration:
             ),
             "Changed source was accepted without updating imported content",
         )
-        self.passed("Explicit migration detects source changes despite restored timestamps")
+        self.passed("A normal source edit triggers dirty reimport with updated pixels and stable resource identity")
 
         missing = records[0]["destinations"][0]
         missing.unlink()
-        self.migrate("missing-imported-output", "xxh128", True)
+        self.command("ordinary-missing-output-import", self.args.engine, self.project, "--editor", "--import")
         require(missing.is_file(), "Missing imported output was not rebuilt")
+        records = import_records(self.project)
         self.verify_manifests(records, "xxh128", True)
-        self.passed("Migration rebuilds missing imported output rather than blessing it")
+        self.verify_resources(updated_resources, "recovered-output-resource-load")
+        self.verify_warm(records, "recovered-output-warm-import")
+        self.passed("Normal missing-output reimport restores functional resources and subsequent warm scan is stable")
 
         fresh = self.root / "new-project"
         fresh.mkdir()
@@ -360,16 +392,18 @@ class Integration:
         )
         self.passed("Actually empty new project persists XXH128 content/shader defaults with legacy MD5 disabled")
 
-        for option, value in (
-            ("--migrate-content-hashes", "sha1"),
-            ("--migrate-content-hashes", "invalid"),
-            ("--legacy-content-md5", "invalid"),
-            ("--shader-cache-hash", "md5"),
-        ):
+        for value in ("md5", "invalid"):
             self.command(
-                "invalid-cli", self.args.engine, self.project, "--editor", "--import", option, value, failure=True
+                "invalid-shader-cli",
+                self.args.engine,
+                self.project,
+                "--editor",
+                "--import",
+                "--shader-cache-hash",
+                value,
+                failure=True,
             )
-        self.passed("Invalid content/legacy/shader CLI choices fail with nonzero exit")
+        self.passed("Invalid shader CLI algorithm choices fail with nonzero exit")
 
         api = self.inspect(self.project, "benchmark" if self.args.benchmark else "api")
         self.passed("GDScript canonical vectors, streaming, UTF-8, file/buffer parity and missing-file behavior")

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check immediate headless migration shutdown with isolated, cold editor caches.
+"""Check ordinary headless settings-switch imports with cold editor caches.
 
 The unmodified editor seeds genuine legacy imports with its bounded startup drain.
 The feature editor never receives an additional --quit-after argument: this checks
@@ -18,7 +18,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from run import PROJECT, SVG, assignments, import_records, snapshot_imports, write_png
+from run import PROJECT, SVG, assignments, import_records, set_content_policy, snapshot_imports, write_png
 
 
 def fingerprint(path):
@@ -84,9 +84,24 @@ class ColdCliIntegration:
         self.check(label, success, f"exit={item.get('exit_code', 'timeout')}; {item['seconds']}s; log={log}")
         return success
 
-    def verify_outputs(self, label, records, before):
+    def verify_outputs(self, label, project, previous_records, before, warm=False):
         try:
-            unchanged = snapshot_imports(records) == before
+            records = import_records(project)
+            unchanged = (
+                snapshot_imports(records, include_sidecars=True) == before
+                if warm
+                else all(
+                    hashlib.sha256(record["source"].read_bytes()).hexdigest() == before[str(record["source"])]["sha256"]
+                    for record in records
+                )
+            )
+            identity_stable = all(
+                current["uid"] == previous["uid"] and current["remaps"] == previous["remaps"]
+                for current, previous in zip(records, previous_records, strict=True)
+            )
+            outputs_present = all(
+                path.is_file() and path.stat().st_size > 0 for record in records for path in record["destinations"]
+            )
             manifests_valid = True
             legacy_valid = True
             for record in records:
@@ -100,10 +115,11 @@ class ColdCliIntegration:
                 for destination in record["destinations"]:
                     destination_hash.update(destination.read_bytes())
                 legacy_valid &= legacy.get("dest_md5") == destination_hash.hexdigest()
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, AssertionError) as error:
             self.check(f"{label}: inspect imported data", False, str(error))
             return
-        self.check(f"{label}: source, import and output bytes/timestamps unchanged", unchanged)
+        self.check(f"{label}: {'warm import/output/sidecars stable' if warm else 'source content retained'}", unchanged)
+        self.check(f"{label}: imported UIDs/remaps retained and outputs exist", identity_stable and outputs_present)
         self.check(f"{label}: versioned XXH128 fingerprints", manifests_valid)
         self.check(f"{label}: current legacy MD5 fingerprints", legacy_valid)
 
@@ -140,17 +156,19 @@ class ColdCliIntegration:
             except (OSError, AssertionError) as error:
                 self.check(f"baseline-{index:02d}: legacy import fixture", False, str(error))
                 continue
+            set_content_policy(project, "xxh128", True)
             self.command(
-                f"cold-migration-{index:02d}",
+                f"cold-settings-import-{index:02d}",
                 self.args.engine,
                 project,
-                ["--import", "--migrate-content-hashes", "xxh128", "--legacy-content-md5", "enabled"],
+                ["--import"],
                 environment,
             )
-            self.verify_outputs(f"cold-migration-{index:02d}", records, before)
+            self.verify_outputs(f"cold-settings-import-{index:02d}", project, records, before)
             if index == 1:
+                warm_before = snapshot_imports(import_records(project), include_sidecars=True)
                 self.command("warm-import", self.args.engine, project, ["--import"], environment)
-                self.verify_outputs("warm-import", records, before)
+                self.verify_outputs("warm-import", project, records, warm_before, warm=True)
         expected_commands = self.args.iterations * 2 + 1
         passed = len(self.report["commands"]) == expected_commands and all(
             item["passed"] for item in self.report["checks"]

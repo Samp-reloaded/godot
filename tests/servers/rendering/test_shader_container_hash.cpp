@@ -134,20 +134,6 @@ TEST_CASE("[RenderingShaderContainer] Reject truncated and invalid extra metadat
 	ERR_PRINT_ON;
 }
 
-TEST_CASE("[RenderingShaderContainer] Generic rehash preserves non-Metal bytecode") {
-	TestContainer container;
-	container.make_fixture();
-	CHECK_FALSE(container.has_content_hash());
-	PackedByteArray before = container.to_bytes();
-	CHECK(container.rehash_content(HashingContext::HASH_XXH128) == OK);
-	CHECK(container.to_bytes() == before);
-	CHECK(container.rehash_content(HashingContext::HASH_SHA256) == OK);
-	CHECK(container.to_bytes() == before);
-	ERR_PRINT_OFF;
-	CHECK(container.rehash_content(HashingContext::HASH_MD5) == ERR_INVALID_PARAMETER);
-	ERR_PRINT_ON;
-}
-
 } // namespace TestShaderContainerHash
 
 #endif // RD_ENABLED

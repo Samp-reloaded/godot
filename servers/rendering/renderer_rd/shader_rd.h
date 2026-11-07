@@ -39,7 +39,6 @@
 #include "servers/rendering/rendering_server_types.h"
 
 class StringBuilder;
-struct ShaderCacheKeySnapshot;
 
 class ShaderRD {
 public:
@@ -85,8 +84,6 @@ private:
 		Vector<CharString> custom_defines;
 		Vector<WorkerThreadPool::GroupID> group_compilation_tasks;
 		Vector<bool> group_loaded_from_cache;
-		Vector<bool> group_needs_cache_promotion;
-		Vector<uint32_t> group_cache_candidate;
 
 		Vector<Vector<uint8_t>> variant_data;
 		Vector<RID> variants;
@@ -187,10 +184,8 @@ private:
 
 	String _version_get_sha1(Version *p_version) const;
 	String _get_group_hash(int p_group, HashingContext::HashType p_algorithm);
-	String _get_group_suffix(int p_group) const;
 	String _get_cache_file_relative_path(Version *p_version, int p_group, const String &p_api_name, HashingContext::HashType p_algorithm);
 	String _get_cache_file_path(Version *p_version, int p_group, const String &p_api_name, bool p_user_dir, HashingContext::HashType p_algorithm);
-	bool _load_cache_file(Version *p_version, int p_group, const String &p_path, bool p_promote);
 	void _load_variant_from_cache(uint32_t p_variant, CompileData p_data);
 	bool _load_from_cache(Version *p_version, int p_group);
 	void _save_to_cache(Version *p_version, int p_group);
@@ -282,7 +277,6 @@ public:
 	RenderingServerTypes::ShaderNativeSourceCode version_get_native_source_code(RID p_version);
 	String version_get_cache_file_relative_path(RID p_version, int p_group, const String &p_api_name);
 	String version_get_cache_file_relative_path(RID p_version, int p_group, const String &p_api_name, HashingContext::HashType p_algorithm);
-	ShaderCacheKeySnapshot version_get_cache_key_snapshot(RID p_version, int p_group, const String &p_api_name);
 
 	struct DynamicBuffer {
 		static uint64_t encode(uint32_t p_set_id, uint32_t p_binding) {

@@ -134,9 +134,8 @@ private:
 	String name;
 
 	HashingContext::HashType cache_hash_algorithm = HashingContext::HASH_SHA256;
-	String cache_base_input;
-	String cache_sha256;
-	String cache_xxh128;
+	String cache_base_hash;
+	String cache_hash;
 
 	static String shader_cache_dir;
 	static bool shader_cache_cleanup_on_start;
@@ -160,9 +159,7 @@ private:
 	void _add_stage(const char *p_code, StageType p_stage_type);
 
 	String _version_get_sha1(Version *p_version) const;
-	String _get_cache_hash(HashingContext::HashType p_algorithm);
-	String _get_cache_file_path(Version *p_version, HashingContext::HashType p_algorithm);
-	bool _load_cache_file(Version *p_version, const String &p_path);
+	String _get_cache_file_path(Version *p_version);
 	bool _load_from_cache(Version *p_version);
 	void _save_to_cache(Version *p_version);
 

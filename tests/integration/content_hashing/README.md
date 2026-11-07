@@ -14,11 +14,52 @@ Existing IDs and digest encodings must never be reused. Format-specific limits,
 such as Metal digest storage, must be reviewed before accepting the new type.
 Registration does not enable an algorithm for signatures, HMAC or encryption.
 
-Migration passes the saved and requested algorithms independently to
-`ContentHash::hash_files_pair()`. It verifies the saved digest before publishing
-the requested one, using the same ordered file stream and optional legacy MD5.
-The full supported algorithm-pair matrix is covered by native tests; import and
-export migration do not need a separate MD5-to-XXH128 implementation.
+Generic helpers can compute multiple digests from the same ordered stream. The
+editor uses its normal cache validation and import process when settings change;
+there is no separate algorithm migration pass, metadata-only conversion, or
+cross-algorithm shader-cache promotion.
+
+## Selecting algorithms
+
+Use Project Settings to select the content algorithm, additional legacy MD5
+metadata and the independent shader-cache algorithm. Merge these example keys
+into the existing sections of `project.godot`:
+
+```ini
+[filesystem]
+content_hashing/algorithm=3
+content_hashing/generate_legacy_md5=false
+
+[rendering]
+shader_compiler/shader_cache/hash_algorithm=3
+```
+
+Content algorithms are MD5 (`0`), SHA256 (`2`) and XXH128 (`3`). Shader caches
+support SHA256 (`2`) and XXH128 (`3`). Projects without explicit values retain
+MD5 content fingerprints, additional MD5 enabled and SHA256 shader-cache keys.
+New projects explicitly select XXH128 and disable additional MD5.
+
+Restart after changing these settings. A changed content algorithm or MD5 flag
+makes affected cache records dirty, so ordinary import/export regenerates them.
+A changed shader algorithm uses different keys: a cache miss compiles normally
+and writes the selected cache. Warm caches for the same policy can be reused.
+
+For a non-interactive import, edit the settings and run:
+
+```powershell
+& <feature-editor.exe> --headless --path <disposable-project> --import
+```
+
+The optional `--shader-cache-hash sha256` or `--shader-cache-hash xxh128` selects
+shader hashing for one editor or runtime invocation without saving settings.
+Content and MD5 settings have no special migration CLI or startup dialog.
+
+Legacy MD5 metadata and PCK versions 2 through 4 remain readable. Additional MD5
+lets older editors perform their ordinary cache validation and imports; it does
+not guarantee that they avoid reimporting. Resource formats remain unchanged.
+New SHA256/XXH128 PCK content hashes use version 5 and require an updated runtime.
+Choose legacy PCK export mode and SHA256 shader caches for older runtimes.
+Programmatic `PCKPacker` defaults to MD5/version 4 until explicitly configured.
 
 ## Running the integration checks
 
@@ -40,18 +81,14 @@ editor startup a bounded drain period: immediate `--import` exit also showed a
 shutdown race in the unmodified baseline. Crash/signal exit codes are rejected,
 including in scenarios that expect an ordinary command failure.
 
-The checks use real PNG/SVG imports created by the baseline editor. They compare
-every source, `.import` and imported output byte hash and nanosecond timestamp
-through MD5 to XXH128 migration, old-editor reopening, legacy MD5 disable/enable,
-and SHA256 to XXH128 round trips. On Windows a read handle denying replacement
-forces primary-manifest publication to fail; the CLI must return nonzero and
-retain that asset's previous primary manifest and legacy MD5. This test is
-reported as skipped on other systems. Source changes with restored timestamps
-and missing imported output must trigger real reimport rather than accepting a
-new fingerprint for stale data.
+The checks use real PNG/SVG imports created by the baseline editor. They change
+project settings and exercise ordinary reimport for algorithm and MD5-policy
+changes, then verify selected fingerprints and stable warm reopening. Missing
+imported outputs follow the normal rebuild path. Read/write errors must not
+publish successful partial fingerprints.
 
 The runner also checks persisted defaults for an actually empty new project,
-invalid CLI arguments, GDScript hash bindings, canonical empty/ASCII/binary
+GDScript hash bindings, canonical empty/ASCII/binary
 vectors, UTF-8 and file/buffer parity. Runtime-created default V4 and explicit
 XXH128/SHA256 V5 packs are mounted and read. Python independently parses their
 headers/directories and checks payload ranges and fixed digest goldens. The
@@ -109,23 +146,23 @@ the unique scratch workspace.
 
 The fixture uses the Mobile renderer for Vulkan/D3D12 and the Compatibility
 renderer for OpenGL. It renders a generated red/blue shader into a SubViewport,
-checks actual GPU pixel values and a PNG round trip, then verifies SHA256 legacy
-cache promotion, a stable XXH128 warm run, and recovery after corrupting only
-its own XXH128 cache files. RenderingDevice runs also verify read-only baked
-legacy caches while a file deliberately blocks the writable user-cache path.
-That last case intentionally logs the inability to create a user cache.
+checks actual GPU pixel values and a PNG round trip, then selects XXH128. Missing
+XXH128 keys must cause normal compilation, followed by a stable warm XXH128 run.
+Corrupting the selected test cache must trigger normal recompilation and recover
+the same pixels. Matching baked-cache checks use the selected algorithm and do
+not depend on fallback to another algorithm's cache.
 
 The feature editor must contain the verbose cache-hit/source-compilation
 instrumentation. Missing instrumentation fails the checks instead of counting
-an unobserved compiler as zero. Legacy and warm runs must report actual native
-cache hits with zero source compilations. Warm runs must not rewrite the cache.
+an unobserved compiler as zero. Warm runs must report selected native cache hits
+with zero source compilations and must not rewrite the cache.
 OpenGL program binaries may be regenerated with different bytes by the driver;
 recovery therefore checks the cache format, GPU output, and a subsequent stable
 warm run rather than requiring byte-identical regenerated binaries.
 
 If the baseline does not support a driver, use a driver-enabled feature editor
 as `--baseline` for that run. The seed project explicitly selects SHA256. Such
-a run verifies SHA256-to-XXH128 migration on that driver, and is distinguished
+a run verifies hash selection and cache rebuilding on that driver, and is distinguished
 from the separate unmodified-editor compatibility gate by the recorded engine
 paths. Mono editors require their matching GodotSharp assemblies and native
 driver dependencies alongside the executable.
@@ -136,20 +173,19 @@ unique child directory. Failed assertions return nonzero. These runs verify
 cache correctness and reuse; their wall-clock times are not a controlled
 startup-performance benchmark, and Windows results do not validate Metal.
 
-## Cold command-line migration
+## Cold command-line import
 
-Run migration with a fresh editor profile and without a shutdown drain period:
+Check the normal `--import` exit path with a fresh profile and no shutdown drain:
 
 ```powershell
 python tests/integration/content_hashing/cold_cli.py --engine <feature-editor.exe> --baseline <baseline-editor.exe> --output-dir <scratch-directory> --iterations 5
 ```
 
-Each iteration isolates the editor profile and temporary directories, imports a
-project with the baseline, then runs the feature editor's ordinary `--import`
-migration. It verifies a clean exit, unchanged asset/output bytes and timestamps,
-and independently checks the new manifest and compatible MD5. The final warm
-`--import` must also exit successfully. Only the baseline uses the drain period
-described above.
+Each iteration isolates the editor profile and temporary directories, seeds
+baseline imports, changes the disposable project's hash settings and runs
+ordinary feature `--import`. It checks clean exit, regenerated fingerprints and
+a stable warm import. Only the baseline uses the bounded drain described above
+for its upstream headless shutdown race.
 
 ## Mono release exports
 

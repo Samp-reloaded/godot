@@ -36,7 +36,7 @@ TEST_FORCE_LINK(test_shader_cache_keys)
 
 namespace TestShaderCacheKeys {
 
-TEST_CASE("[ShaderCacheKey] RenderingDevice legacy keys preserve the complete preimage") {
+TEST_CASE("[ShaderCacheKey] RenderingDevice SHA256 keys preserve the original inputs") {
 	const String base_input = "[GodotVersionNumber]40800[GodotVersionHash]fixture[Vertex]vertex[Fragment]fragment[Compute][DebugInfo]0";
 	const String base_hash = ShaderCacheKey::hash_text(base_input, HashingContext::HASH_SHA256);
 	CHECK(base_hash == "27e040dff4020f27e1964a1f5a1aadd9d575f6569a4e58c10e698d60db364dd7");
@@ -51,20 +51,13 @@ TEST_CASE("[ShaderCacheKey] RenderingDevice legacy keys preserve the complete pr
 	// Golden values were independently generated with Python hashlib.
 	CHECK(group_hash == "709d65e07266dcc03ff6243068ce3915e1288a7e677741574ebae1c98df25f3e");
 	CHECK(ShaderCacheKey::relative_path("fixture", group_hash, "leaf", ".vulkan.cache", HashingContext::HASH_SHA256) == "fixture/709d65e07266dcc03ff6243068ce3915e1288a7e677741574ebae1c98df25f3e/leaf.vulkan.cache");
-	ShaderCacheKeySnapshot snapshot;
-	snapshot.name = "fixture";
-	snapshot.base_input = base_input;
-	snapshot.group_suffix = group_input.trim_prefix("[base_hash]" + base_hash);
-	snapshot.leaf = "leaf";
-	snapshot.extension = ".vulkan.cache";
-	CHECK(snapshot.get_relative_path(HashingContext::HASH_SHA256) == "fixture/709d65e07266dcc03ff6243068ce3915e1288a7e677741574ebae1c98df25f3e/leaf.vulkan.cache");
 
 	CHECK(ShaderCacheKey::hash_text(ShaderCacheKey::rd_group_input(base_hash, "#define GENERAL 1\n", 3, variants, dynamic_buffers), HashingContext::HASH_SHA256) != group_hash);
 	dynamic_buffers.write[1] = 4294967298;
 	CHECK(ShaderCacheKey::hash_text(ShaderCacheKey::rd_group_input(base_hash, "#define GENERAL 1\n", 2, variants, dynamic_buffers), HashingContext::HASH_SHA256) != group_hash);
 }
 
-TEST_CASE("[ShaderCacheKey] GLES legacy keys preserve source and variant identities") {
+TEST_CASE("[ShaderCacheKey] GLES SHA256 keys preserve source and variant identities") {
 	const String base_input = "[Vertex]vertex[Fragment]fragment[gl_implementation]VendorRendererVersion";
 	const String base_hash = ShaderCacheKey::hash_text(base_input, HashingContext::HASH_SHA256);
 	CHECK(base_hash == "17c644539aae06d9167d268a554ab7519d60ce88ec95caa9e67aae4533b35bff");
@@ -87,13 +80,13 @@ TEST_CASE("[ShaderCacheKey] XXH128 uses a separate namespace and both nested has
 	variants.push_back("#define VARIANT\n");
 	const String selected_base = ShaderCacheKey::hash_text(base_input, HashingContext::HASH_XXH128);
 	const String selected_group = ShaderCacheKey::hash_text(ShaderCacheKey::gles_group_input(selected_base, "#define GENERAL\n", variants), HashingContext::HASH_XXH128);
-	const String legacy_base = ShaderCacheKey::hash_text(base_input, HashingContext::HASH_SHA256);
-	const String legacy_group = ShaderCacheKey::hash_text(ShaderCacheKey::gles_group_input(legacy_base, "#define GENERAL\n", variants), HashingContext::HASH_SHA256);
+	const String sha256_base = ShaderCacheKey::hash_text(base_input, HashingContext::HASH_SHA256);
+	const String sha256_group = ShaderCacheKey::hash_text(ShaderCacheKey::gles_group_input(sha256_base, "#define GENERAL\n", variants), HashingContext::HASH_SHA256);
 	const String incorrectly_mixed_group = ShaderCacheKey::hash_text(ShaderCacheKey::gles_group_input(selected_base, "#define GENERAL\n", variants), HashingContext::HASH_SHA256);
 	CHECK(selected_base.length() == 32);
 	CHECK(selected_group.length() == 32);
-	CHECK(legacy_group != incorrectly_mixed_group);
-	CHECK(selected_group != legacy_group);
+	CHECK(sha256_group != incorrectly_mixed_group);
+	CHECK(selected_group != sha256_group);
 	CHECK(ShaderCacheKey::relative_path("fixture", selected_group, "unchanged-sha1-leaf", ".metal.cache", HashingContext::HASH_XXH128) == "fixture/xxh128/" + selected_group + "/unchanged-sha1-leaf.metal.cache");
 }
 

@@ -4263,24 +4263,6 @@ Vector<uint8_t> RenderingDevice::shader_compile_binary_from_spirv(const Vector<S
 	return shader_container->to_bytes();
 }
 
-Error RenderingDevice::shader_rehash_bytecode(const Vector<uint8_t> &p_shader_binary, HashingContext::HashType p_algorithm, Vector<uint8_t> &r_shader_binary) {
-	const Vector<uint8_t> shader_binary = p_shader_binary;
-	r_shader_binary.clear();
-	ERR_FAIL_COND_V(p_algorithm != HashingContext::HASH_SHA256 && p_algorithm != HashingContext::HASH_XXH128, ERR_INVALID_PARAMETER);
-	Ref<RenderingShaderContainer> shader_container = driver->get_shader_container_format().create_container();
-	ERR_FAIL_COND_V(shader_container.is_null(), ERR_CANT_CREATE);
-	ERR_FAIL_COND_V(!shader_container->from_bytes(shader_binary), ERR_FILE_CORRUPT);
-	if (!shader_container->has_content_hash()) {
-		r_shader_binary = shader_binary;
-		return OK;
-	}
-	Error err = shader_container->rehash_content(p_algorithm);
-	ERR_FAIL_COND_V(err != OK, err);
-	r_shader_binary = shader_container->to_bytes();
-	ERR_FAIL_COND_V(r_shader_binary.is_empty(), ERR_FILE_CORRUPT);
-	return OK;
-}
-
 RID RenderingDevice::shader_create_from_bytecode(const Vector<uint8_t> &p_shader_binary, RID p_placeholder) {
 	// Immutable samplers :
 	// Expanding api when creating shader to allow passing optionally a set of immutable samplers

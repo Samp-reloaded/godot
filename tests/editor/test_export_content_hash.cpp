@@ -143,89 +143,94 @@ TEST_CASE("[Editor][ExportContentHash] Exported shader hash policy matches baked
 	CHECK(int(settings->get_setting(feature_key)) == HashingContext::HASH_SHA256);
 }
 
-TEST_CASE("[Editor][ExportContentHash] Legacy cache migrates without regenerating converted content") {
-	Fixture fixture("export_hash_legacy_migration");
+TEST_CASE("[Editor][ExportContentHash] Old untyped cache is discarded by normal export processing") {
+	Fixture fixture("export_hash_old_cache");
 	REQUIRE(write_text(fixture.source, "source bytes") == OK);
-	REQUIRE(write_text(fixture.source + ".import", "import settings") == OK);
-	REQUIRE(write_text(fixture.converted, "already converted") == OK);
-	const String original_output = FileAccess::get_sha256(fixture.converted);
-	const String md5 = FileAccess::get_md5(fixture.source) + FileAccess::get_md5(fixture.source + ".import");
+	const String md5 = FileAccess::get_md5(fixture.source);
 	REQUIRE(write_text(fixture.directory.path_join("file_cache"), fixture.source + "::" + md5 + "::0::" + fixture.converted + "\n") == OK);
-
 	HashMap<String, ExportContentHashCache::Entry> entries;
 	REQUIRE(ExportContentHashCache::load(fixture.directory, entries) == OK);
-	REQUIRE(entries.has(fixture.source));
-	CHECK(entries[fixture.source].legacy);
-	bool matches = false;
-	REQUIRE(ExportContentHashCache::refresh(fixture.source, HashingContext::HASH_XXH128, false, entries[fixture.source], matches) == OK);
-	REQUIRE(matches);
-	CHECK(entries[fixture.source].algorithm == HashingContext::HASH_XXH128);
-	CHECK(entries[fixture.source].saved_path == fixture.converted);
-	CHECK(FileAccess::get_sha256(fixture.converted) == original_output);
-	REQUIRE(ExportContentHashCache::save(fixture.directory, entries, false) == OK);
-	CHECK_FALSE(FileAccess::exists(fixture.directory.path_join("file_cache")));
-
-	entries.clear();
-	REQUIRE(ExportContentHashCache::load(fixture.directory, entries) == OK);
-	REQUIRE(entries.has(fixture.source));
-	CHECK_FALSE(entries[fixture.source].legacy);
-	CHECK(entries[fixture.source].source_hash == FileAccess::get_xxh128(fixture.source));
-	CHECK(entries[fixture.source].legacy_md5.is_empty());
+	CHECK(entries.is_empty());
 }
 
-TEST_CASE("[Editor][ExportContentHash] Changed source cannot become a trusted migrated baseline") {
-	Fixture fixture("export_hash_mismatch");
-	REQUIRE(write_text(fixture.source, "old source") == OK);
-	ExportContentHashCache::Entry entry;
-	REQUIRE(ExportContentHashCache::capture(fixture.source, HashingContext::HASH_MD5, false, entry) == OK);
-	const String old_hash = entry.source_hash;
-	REQUIRE(write_text(fixture.source, "new source") == OK);
-	bool matches = true;
-	REQUIRE(ExportContentHashCache::refresh(fixture.source, HashingContext::HASH_XXH128, false, entry, matches) == OK);
-	CHECK_FALSE(matches);
-	CHECK(entry.algorithm == HashingContext::HASH_MD5);
-	CHECK(entry.source_hash == old_hash);
+TEST_CASE("[Editor][ExportContentHash] Changing the algorithm invalidates the converted result") {
+	Fixture fixture("export_hash_algorithm_change");
+	REQUIRE(write_text(fixture.source, "source bytes") == OK);
+	const HashingContext::HashType previous_algorithms[] = { HashingContext::HASH_MD5, HashingContext::HASH_SHA256 };
+	for (HashingContext::HashType algorithm : previous_algorithms) {
+		ExportContentHashCache::Entry entry;
+		REQUIRE(ExportContentHashCache::capture(fixture.source, algorithm, false, entry) == OK);
+		entry.saved_path = fixture.converted;
+		bool matches = true;
+		REQUIRE(ExportContentHashCache::check(fixture.source, HashingContext::HASH_XXH128, false, entry, matches) == OK);
+		CHECK_FALSE(matches);
+		CHECK_FALSE(entry.used);
+		CHECK(entry.algorithm == algorithm);
+	}
 }
 
-TEST_CASE("[Editor][ExportContentHash] Compatibility MD5 can be disabled and restored after verification") {
+TEST_CASE("[Editor][ExportContentHash] Compatibility changes invalidate the entry and normal saves update MD5 output") {
 	Fixture fixture("export_hash_compatibility");
 	REQUIRE(write_text(fixture.source, "source") == OK);
 	REQUIRE(write_text(fixture.source + ".import", "settings") == OK);
 	ExportContentHashCache::Entry entry;
 	REQUIRE(ExportContentHashCache::capture(fixture.source, HashingContext::HASH_XXH128, false, entry) == OK);
+	bool matches = true;
+	REQUIRE(ExportContentHashCache::check(fixture.source, HashingContext::HASH_XXH128, true, entry, matches) == OK);
+	CHECK_FALSE(matches);
 	CHECK(entry.legacy_md5.is_empty());
-	bool matches = false;
-	REQUIRE(ExportContentHashCache::refresh(fixture.source, HashingContext::HASH_XXH128, true, entry, matches) == OK);
-	REQUIRE(matches);
+
+	// The normal customization path captures the selected policy after rebuilding.
+	REQUIRE(ExportContentHashCache::capture(fixture.source, HashingContext::HASH_XXH128, true, entry) == OK);
 	CHECK(entry.legacy_md5 == FileAccess::get_md5(fixture.source) + FileAccess::get_md5(fixture.source + ".import"));
+	entry.used = true;
 	HashMap<String, ExportContentHashCache::Entry> entries;
 	entries[fixture.source] = entry;
 	REQUIRE(ExportContentHashCache::save(fixture.directory, entries, true) == OK);
 	CHECK(FileAccess::exists(fixture.directory.path_join("file_cache")));
-	REQUIRE(ExportContentHashCache::refresh(fixture.source, HashingContext::HASH_XXH128, false, entries[fixture.source], matches) == OK);
-	CHECK(matches);
-	CHECK(entries[fixture.source].legacy_md5.is_empty());
+	REQUIRE(ExportContentHashCache::check(fixture.source, HashingContext::HASH_XXH128, false, entry, matches) == OK);
+	CHECK_FALSE(matches);
+
+	REQUIRE(ExportContentHashCache::capture(fixture.source, HashingContext::HASH_XXH128, false, entry) == OK);
+	entry.used = true;
+	entries[fixture.source] = entry;
 	REQUIRE(ExportContentHashCache::save(fixture.directory, entries, false) == OK);
 	CHECK_FALSE(FileAccess::exists(fixture.directory.path_join("file_cache")));
+	entries.clear();
+	REQUIRE(ExportContentHashCache::load(fixture.directory, entries) == OK);
+	REQUIRE(entries.has(fixture.source));
+	CHECK(entries[fixture.source].algorithm == HashingContext::HASH_XXH128);
+	CHECK(entries[fixture.source].legacy_md5.is_empty());
 }
 
-TEST_CASE("[Editor][ExportContentHash] Disabling compatibility validates content even when timestamps match") {
-	Fixture fixture("export_hash_disable_validation");
+TEST_CASE("[Editor][ExportContentHash] Unchanged content reuses the normal cache after a timestamp change") {
+	Fixture fixture("export_hash_timestamp");
+	REQUIRE(write_text(fixture.source, "source bytes") == OK);
+	ExportContentHashCache::Entry entry;
+	REQUIRE(ExportContentHashCache::capture(fixture.source, HashingContext::HASH_XXH128, false, entry) == OK);
+	entry.source_modified_time = 0;
+	entry.saved_path = fixture.converted;
+	bool matches = false;
+	REQUIRE(ExportContentHashCache::check(fixture.source, HashingContext::HASH_XXH128, false, entry, matches) == OK);
+	CHECK(matches);
+	CHECK(entry.used);
+	CHECK(entry.saved_path == fixture.converted);
+}
+
+TEST_CASE("[Editor][ExportContentHash] Changed source invalidates the normal cache") {
+	Fixture fixture("export_hash_changed_source");
 	REQUIRE(write_text(fixture.source, "old source") == OK);
 	ExportContentHashCache::Entry entry;
-	REQUIRE(ExportContentHashCache::capture(fixture.source, HashingContext::HASH_XXH128, true, entry) == OK);
+	REQUIRE(ExportContentHashCache::capture(fixture.source, HashingContext::HASH_XXH128, false, entry) == OK);
 	REQUIRE(write_text(fixture.source, "new source") == OK);
-	entry.source_modified_time = FileAccess::get_modified_time(fixture.source);
+	entry.source_modified_time = 0;
 	bool matches = true;
-	REQUIRE(ExportContentHashCache::refresh(fixture.source, HashingContext::HASH_XXH128, false, entry, matches) == OK);
+	REQUIRE(ExportContentHashCache::check(fixture.source, HashingContext::HASH_XXH128, false, entry, matches) == OK);
 	CHECK_FALSE(matches);
 }
 
-TEST_CASE("[Editor][ExportContentHash] Damaged primary metadata does not use a legacy mirror") {
-	Fixture fixture("export_hash_corrupt_primary");
-	REQUIRE(write_text(fixture.source, "source") == OK);
-	const String md5 = FileAccess::get_md5(fixture.source);
-	REQUIRE(write_text(fixture.directory.path_join("file_cache"), fixture.source + "::" + md5 + "::0::\n") == OK);
+TEST_CASE("[Editor][ExportContentHash] Unsupported cache format is rejected for normal regeneration") {
+	Fixture fixture("export_hash_corrupt_cache");
 	REQUIRE(write_text(fixture.directory.path_join("file_cache_v2"), "[_cache]\nversion=99\n") == OK);
 	HashMap<String, ExportContentHashCache::Entry> entries;
 	ERR_PRINT_OFF;
@@ -242,28 +247,20 @@ TEST_CASE("[Editor][ExportContentHash] Import metadata participates in cache val
 	ExportContentHashCache::Entry entry;
 	REQUIRE(ExportContentHashCache::capture(fixture.source, HashingContext::HASH_XXH128, false, entry) == OK);
 	REQUIRE(write_text(fixture.source + ".import", "new settings") == OK);
-	// Force a full validation independently of the filesystem timestamp resolution.
 	entry.import_modified_time = 0;
 	bool matches = true;
-	REQUIRE(ExportContentHashCache::refresh(fixture.source, HashingContext::HASH_XXH128, false, entry, matches) == OK);
+	REQUIRE(ExportContentHashCache::check(fixture.source, HashingContext::HASH_XXH128, false, entry, matches) == OK);
 	CHECK_FALSE(matches);
 }
 
-TEST_CASE("[Editor][ExportContentHash] SHA256 cache can migrate to XXH128 after validating the old fingerprint") {
-	Fixture fixture("export_hash_sha256_migration");
+TEST_CASE("[Editor][ExportContentHash] A missing source is an ordinary cache miss") {
+	Fixture fixture("export_hash_missing_source");
 	REQUIRE(write_text(fixture.source, "source bytes") == OK);
 	ExportContentHashCache::Entry entry;
-	REQUIRE(ExportContentHashCache::capture(fixture.source, HashingContext::HASH_SHA256, false, entry) == OK);
-	bool matches = false;
-	REQUIRE(ExportContentHashCache::refresh(fixture.source, HashingContext::HASH_XXH128, false, entry, matches) == OK);
-	CHECK(matches);
-	CHECK(entry.algorithm == HashingContext::HASH_XXH128);
-	CHECK(entry.source_hash == FileAccess::get_xxh128(fixture.source));
+	REQUIRE(ExportContentHashCache::capture(fixture.source, HashingContext::HASH_XXH128, false, entry) == OK);
 	REQUIRE(DirAccess::remove_absolute(fixture.source) == OK);
-	ERR_PRINT_OFF;
-	const Error missing_error = ExportContentHashCache::refresh(fixture.source, HashingContext::HASH_XXH128, false, entry, matches);
-	ERR_PRINT_ON;
-	CHECK(missing_error != OK);
+	bool matches = true;
+	REQUIRE(ExportContentHashCache::check(fixture.source, HashingContext::HASH_XXH128, false, entry, matches) == OK);
 	CHECK_FALSE(matches);
 }
 

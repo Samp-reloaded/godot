@@ -224,7 +224,6 @@ static bool recovery_mode = false;
 static bool auto_build_solutions = false;
 static String debug_server_uri;
 static bool wait_for_import = false;
-static bool content_hash_migration_requested = false;
 static bool empty_project_at_launch = false;
 static bool restore_editor_window_layout = true;
 #ifndef DISABLE_DEPRECATED
@@ -650,8 +649,6 @@ void Main::print_help(const char *p_binary) {
 #endif // defined(OVERRIDE_PATH_ENABLED)
 #ifdef TOOLS_ENABLED
 	print_help_option("--import", "Starts the editor, waits for any resources to be imported, and then quits.\n", CLI_OPTION_AVAILABILITY_EDITOR);
-	print_help_option("--migrate-content-hashes <algorithm>", "Persist md5, sha256, or xxh128 content hashing and migrate existing import fingerprints.\n", CLI_OPTION_AVAILABILITY_EDITOR);
-	print_help_option("--legacy-content-md5 <enabled|disabled>", "Persist whether content caches also generate legacy MD5 fingerprints.\n", CLI_OPTION_AVAILABILITY_EDITOR);
 	print_help_option("--export-release <preset> <path>", "Export the project in release mode using the given preset and output path. The preset name should match one defined in \"export_presets.cfg\".\n", CLI_OPTION_AVAILABILITY_EDITOR);
 	print_help_option("", "<path> should be absolute or relative to the project directory, and include the filename for the binary (e.g. \"builds/game.exe\").\n");
 	print_help_option("", "The target directory must exist.\n");
@@ -1086,10 +1083,6 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 	int separate_thread_render = -1; // Tri-state: -1 = not set, 0 = false, 1 = true.
 	bool clear_shader_cache = false;
 	int shader_cache_hash_override = -1;
-#ifdef TOOLS_ENABLED
-	int content_hash_algorithm_override = -1;
-	int legacy_content_md5_override = -1;
-#endif
 
 #if defined(DEBUG_ENABLED) || defined(TOOLS_ENABLED)
 	String remotefs;
@@ -1668,27 +1661,6 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 			cmdline_tool = true;
 			wait_for_import = true;
 			quit_after = 1;
-		} else if (arg == "--migrate-content-hashes") {
-			HashingContext::HashType algorithm = HashingContext::HASH_MD5;
-			if (!N || ContentHash::parse_algorithm(N->get(), algorithm) != OK) {
-				OS::get_singleton()->printerr("--migrate-content-hashes requires md5, sha256, or xxh128.\n");
-				goto error;
-			}
-			content_hash_algorithm_override = algorithm;
-			content_hash_migration_requested = true;
-			editor = true;
-			wait_for_import = true;
-			N = N->next();
-		} else if (arg == "--legacy-content-md5") {
-			if (!N || (N->get() != "enabled" && N->get() != "disabled")) {
-				OS::get_singleton()->printerr("--legacy-content-md5 requires enabled or disabled.\n");
-				goto error;
-			}
-			legacy_content_md5_override = N->get() == "enabled" ? 1 : 0;
-			content_hash_migration_requested = true;
-			editor = true;
-			wait_for_import = true;
-			N = N->next();
 		} else if (arg == "--export-release" || arg == "--export-debug" ||
 				arg == "--export-pack" || arg == "--export-patch") { // Export project
 			// Actually handling is done in start().
@@ -2160,7 +2132,6 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 
 #ifdef TOOLS_ENABLED
 	if (editor && found_project) {
-		bool save_hash_policy = content_hash_migration_requested;
 		const String settings_path = globals->get_resource_path().path_join("project.godot");
 		// An actually empty project file is the supported command-line creation workflow.
 		// Existing projects remain legacy even when their generated caches are absent.
@@ -2169,21 +2140,11 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 			globals->set_setting("filesystem/content_hashing/algorithm", HashingContext::HASH_XXH128);
 			globals->set_setting("filesystem/content_hashing/generate_legacy_md5", false);
 			globals->set_setting("rendering/shader_compiler/shader_cache/hash_algorithm", HashingContext::HASH_XXH128);
-			save_hash_policy = true;
+			if (globals->save() != OK) {
+				OS::get_singleton()->printerr("Cannot save the new project hash settings.\n");
+				goto error;
+			}
 		}
-		if (content_hash_algorithm_override >= 0) {
-			globals->set_setting("filesystem/content_hashing/algorithm", content_hash_algorithm_override);
-		}
-		if (legacy_content_md5_override >= 0) {
-			globals->set_setting("filesystem/content_hashing/generate_legacy_md5", legacy_content_md5_override != 0);
-		}
-		if (save_hash_policy && globals->save() != OK) {
-			OS::get_singleton()->printerr("Cannot save the content hash policy to project.godot.\n");
-			goto error;
-		}
-	} else if (content_hash_migration_requested) {
-		OS::get_singleton()->printerr("Content hash migration requires an existing project.\n");
-		goto error;
 	}
 #endif
 	ContentHashPolicy::initialize();
@@ -4725,9 +4686,6 @@ int Main::start() {
 			if (empty_project_at_launch) {
 				editor_node->request_new_project_defaults();
 			}
-			if (content_hash_migration_requested) {
-				editor_node->request_content_hash_migration();
-			}
 			sml->get_root()->add_child(editor_node);
 
 			if (!_export_preset.is_empty()) {
@@ -5288,15 +5246,6 @@ bool Main::iteration() {
 #ifdef TOOLS_ENABLED
 	if (wait_for_import && EditorFileSystem::get_singleton() && EditorFileSystem::get_singleton()->doing_first_scan()) {
 		exit = false;
-	}
-	if (wait_for_import && EditorNode::get_singleton() && EditorNode::get_singleton()->is_content_hash_migration_pending()) {
-		exit = false;
-	}
-	if (wait_for_import && EditorNode::get_singleton() && !EditorNode::get_singleton()->is_content_hash_startup_ready()) {
-		exit = false;
-	}
-	if (wait_for_import && EditorFileSystem::get_singleton() && !EditorFileSystem::get_singleton()->doing_first_scan() && EditorFileSystem::get_singleton()->get_content_hash_migration_error() != OK) {
-		OS::get_singleton()->set_exit_code(EXIT_FAILURE);
 	}
 #endif
 

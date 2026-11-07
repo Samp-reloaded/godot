@@ -111,8 +111,6 @@ public:
 	Error copy_dir(const String &p_from, String p_to, int p_chmod_flags = -1, bool p_copy_links = false);
 	virtual Error copy(const String &p_from, const String &p_to, int p_chmod_flags = -1);
 	virtual Error rename(String p_from, String p_to) = 0;
-	// Replaces a file without first removing its destination or copying across filesystems.
-	virtual Error rename_atomic(String p_from, String p_to) { return ERR_UNAVAILABLE; }
 	virtual Error remove(String p_name) = 0;
 
 	virtual bool is_link(String p_file) = 0;
@@ -157,7 +155,6 @@ public:
 
 	static Error copy_absolute(const String &p_from, const String &p_to, int p_chmod_flags = -1);
 	static Error rename_absolute(const String &p_from, const String &p_to);
-	static Error rename_atomic_absolute(const String &p_from, const String &p_to);
 	static Error remove_absolute(const String &p_path);
 
 	PackedStringArray get_files();

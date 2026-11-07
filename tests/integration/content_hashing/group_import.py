@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check real texture-atlas grouped import and content-hash migration.
+"""Check ordinary texture-atlas grouped reimport after hash policy changes.
 
 Creates a unique disposable project under --output-dir. Keeps all engine logs,
 the project, and report.json for inspection; does not use an existing project.
@@ -8,6 +8,7 @@ the project, and report.json for inspection; does not use an existing project.
 import argparse
 import hashlib
 import json
+import os
 import re
 import struct
 import subprocess
@@ -16,6 +17,8 @@ import tempfile
 import traceback
 import zlib
 from pathlib import Path
+
+from run import set_content_policy
 
 FIXTURES = Path(__file__).resolve().parent / "group"
 NAMES = ("part_a.png", "part_b.png", "atlas.png")
@@ -70,6 +73,8 @@ def records(project):
         text = metadata.read_text(encoding="utf-8")
         uid = re.search(r'^uid="([^"]+)"$', text, re.MULTILINE)
         require(uid is not None, f"Missing UID in {metadata}")
+        remaps = sorted(re.findall(r'^path(?:\.[^=]+)?="([^"]+)"$', text, re.MULTILINE))
+        require(remaps, f"Missing remap in {metadata}")
         listing = re.search(r"^dest_files=(?:PackedStringArray\((.*)\)|\[(.*)\])$", text, re.MULTILINE)
         require(listing is not None, f"Missing destinations in {metadata}")
         paths = re.findall(r'"(res://[^"\n]+)"', listing[1] if listing[1] is not None else listing[2])
@@ -85,12 +90,20 @@ def records(project):
             "destinations": [project / path.removeprefix("res://") for path in paths],
             "base": base,
             "uid": uid[1],
+            "remaps": remaps,
         })
     return result
 
 
-def snapshot(items):
+def snapshot(items, include_sidecars=False):
     paths = {path for item in items for path in (item["source"], item["import"], *item["destinations"])}
+    if include_sidecars:
+        paths.update(
+            path
+            for item in items
+            for suffix in (".hash", ".md5")
+            if (path := Path(str(item["base"]) + suffix)).is_file()
+        )
     return {
         str(path): {"sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "mtime_ns": path.stat().st_mtime_ns}
         for path in sorted(paths)
@@ -137,17 +150,9 @@ class GroupIntegration:
         self.steps.append({"name": label, "status": "passed"})
         print(f"PASS {label}", flush=True)
 
-    def migrate(self, label, legacy):
-        self.command(
-            label,
-            self.args.engine,
-            "--editor",
-            "--import",
-            "--migrate-content-hashes",
-            "xxh128",
-            "--legacy-content-md5",
-            "enabled" if legacy else "disabled",
-        )
+    def import_policy(self, label, algorithm, legacy):
+        set_content_policy(self.project, algorithm, legacy)
+        self.command(label, self.args.engine, "--editor", "--import")
 
     def verify(self, legacy):
         report = self.root / f"verify-{len(self.commands) + 1:02d}.json"
@@ -160,53 +165,92 @@ class GroupIntegration:
             require(Path(str(item["base"]) + ".md5").exists() == legacy, "Legacy MD5 policy not applied to group")
 
     def unchanged(self, expected, label):
-        actual = snapshot(records(self.project))
+        actual = snapshot(records(self.project), include_sidecars=True)
         require(actual == expected, f"{label} changed group asset/output/import bytes or timestamps")
+
+    def resources(self, engine, label):
+        report = self.root / f"resources-{len(self.commands) + 1:02d}.json"
+        self.command(label, engine, "--script", str(FIXTURES.parent / "resources.gd"), "--", str(report), *NAMES)
+        result = json.loads(report.read_text(encoding="utf-8"))
+        require(not result["failures"], f"Group resource inspection failed: {result['failures']}")
+        require(len(result["resources"]) == len(NAMES), "A grouped resource was not loaded")
+        return {item["source"]: item for item in result["resources"]}
+
+    def verify_identity(self, expected, engine, label):
+        current = self.resources(engine, label)
+        for name in NAMES:
+            require(current[name]["uid"] == expected[name]["uid"], f"Grouped UID changed: {name}")
+            require(current[name]["remaps"] == expected[name]["remaps"], f"Grouped remap changed: {name}")
+            if name != "atlas.png":
+                require(current[name] == expected[name], f"Grouped member pixels or dimensions changed: {name}")
+
+    def verify_warm(self, label):
+        before = snapshot(records(self.project), include_sidecars=True)
+        self.command(label, self.args.engine, "--editor", "--import")
+        self.unchanged(before, label)
 
     def run(self):
         self.command("baseline-group-import", self.args.baseline, "--editor", "--import")
         original = records(self.project)
-        before = snapshot(original)
+        original_resources = self.resources(self.args.baseline, "baseline-group-resource-load")
         self.passed("Baseline generated real grouped TextureAtlas resources and stable UIDs")
 
-        self.migrate("migrate-group-to-xxh128", True)
-        self.unchanged(before, "Algorithm migration")
+        self.import_policy("ordinary-group-xxh128-import", "xxh128", True)
         self.verify(True)
-        require(
-            not (self.project / ".godot/editor/filesystem_cache10").exists(), "Stale legacy filesystem cache retained"
+        self.verify_identity(original_resources, self.args.engine, "xxh128-group-resource-load")
+        self.verify_warm("xxh128-group-warm-import")
+        self.passed(
+            "Normal policy change produces valid grouped XXH128 resources with stable member pixels, UIDs and remaps"
         )
-        self.passed("Grouped MD5 to XXH128 migration preserves every asset/output/metadata byte and timestamp")
 
         self.command("baseline-reopen-group", self.args.baseline, "--editor", "--import")
-        self.unchanged(before, "Old editor reopening")
-        self.passed("Unmodified editor reuses migrated group without reimport")
+        self.verify_identity(original_resources, self.args.baseline, "baseline-compatible-group-load")
+        self.passed("Unmodified editor can load compatible grouped resources; normal reimport is allowed")
 
-        self.migrate("disable-group-legacy-md5", False)
-        self.unchanged(before, "Disabling compatibility")
-        self.verify(False)
-        self.migrate("enable-group-legacy-md5", True)
-        self.unchanged(before, "Enabling compatibility")
-        self.verify(True)
-        self.passed("Grouped legacy MD5 on/off/on changes only fingerprint sidecars")
+        for label, algorithm, legacy in (
+            ("restore-feature-group-policy", "xxh128", True),
+            ("disable-group-legacy-md5", "xxh128", False),
+            ("enable-group-legacy-md5", "xxh128", True),
+            ("switch-group-sha256", "sha256", False),
+            ("switch-group-back-xxh128", "xxh128", True),
+        ):
+            self.import_policy(label, algorithm, legacy)
+            self.verify(legacy)
+            self.verify_identity(original_resources, self.args.engine, label + "-resource-load")
+            self.verify_warm(label + "-warm-import")
+        self.passed(
+            "Ordinary grouped imports apply algorithm and MD5 choices; loaded resources stay valid and warm scans are stable"
+        )
 
         # A changed member must invoke the real grouped importer, which rewrites
         # both member .import files before their metadata fingerprints are read.
         old_uids = {item["source"].name: item["uid"] for item in original}
-        write_png(self.project / "part_a.png", (40, 230, 120, 255))
+        changed = self.project / "part_a.png"
+        previous_time = changed.stat().st_mtime_ns
+        write_png(changed, (40, 230, 120, 255))
+        os.utime(
+            changed, ns=(changed.stat().st_atime_ns, max(changed.stat().st_mtime_ns, previous_time + 2_000_000_000))
+        )
         self.command("feature-real-group-reimport", self.args.engine, "--editor", "--import")
         current = records(self.project)
         for item in current:
             require(item["uid"] == old_uids[item["source"].name], "Actual group import changed an existing UID")
-            if item["source"].name != "atlas.png":
-                require(
-                    item["import"].stat().st_mtime_ns != before[str(item["import"])]["mtime_ns"],
-                    "Grouped importer did not rewrite both members",
-                )
+            require(
+                item["remaps"] == next(old["remaps"] for old in original if old["source"] == item["source"]),
+                "Actual group import changed an existing remap",
+            )
         self.verify(True)
-        after_import = snapshot(current)
-        self.command("feature-warm-group-reopen", self.args.engine, "--editor", "--import")
-        self.unchanged(after_import, "Warm feature editor reopening")
-        self.passed("Real grouped reimport publishes hashes of closed metadata streams and warm reopen is stable")
+        updated = self.resources(self.args.engine, "updated-group-resource-load")
+        require(
+            updated["part_a.png"]["pixel_sha256"] != original_resources["part_a.png"]["pixel_sha256"],
+            "Changed group member retained stale pixels",
+        )
+        require(
+            updated["part_b.png"] == original_resources["part_b.png"],
+            "Unchanged group member lost its content or identity",
+        )
+        self.verify_warm("feature-warm-group-reopen")
+        self.passed("Normal source edit rebuilds functional grouped outputs and warm reopen is stable")
 
     def report(self, status, error=None):
         result = {"status": status, "workspace": str(self.root), "steps": self.steps, "commands": self.commands}
