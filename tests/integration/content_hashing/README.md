@@ -165,3 +165,27 @@ effective exported shader policy while preserving the source project's settings.
 The baseline must mount the exported V4 pack. This headless gate checks policy
 propagation and managed release bindings; native GPU shader baking requires its
 own platform checks.
+
+## Asset hashing benchmarks
+
+Generate deterministic PNG textures and GLB meshes of exactly 5, 50 and 100 KiB,
+1 MiB and 10 MiB, then compare native MD5, SHA256 and XXH128:
+
+```powershell
+python tests/integration/content_hashing/benchmark.py --engine <feature-editor.exe> --output-dir <scratch-directory> --build-description "Windows x86_64 Mono editor, MSVC, dev_mode=yes, optimize=speed_trace"
+```
+
+The runner validates the file structures independently in Python and loads every
+asset with Godot before timing. Almost all file bytes contain actual pixel or
+mesh data. It measures both preloaded buffers and warmed files, with adaptive
+iterations, warm-up and seven timed blocks per case. The output includes raw
+samples, median/p10/p90 timings, throughput, fixture checksums, CPU/OS, executable
+identity and build description in `report.json`, `results.csv` and an MR-ready
+`results.md` table. Keep these outputs together when publishing measurements.
+
+Use `--prepare-only` to generate fixtures without running the engine. Optional
+`--dual-md5` cases compare separate SHA256/XXH128 and MD5 API calls; these do not
+measure the internal fused reader. Timing does not include texture/model decode,
+cold disk I/O, import, editor startup or shader compilation. Results have no
+fixed performance threshold and should be remeasured for the target build and
+hardware.

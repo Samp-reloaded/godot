@@ -37,6 +37,10 @@ TEST_FORCE_LINK(test_atomic_file_writer)
 #include "core/io/file_access.h"
 #include "core/os/thread.h"
 
+#ifdef WINDOWS_ENABLED
+#include <windows.h>
+#endif
+
 namespace TestAtomicFileWriter {
 
 TEST_CASE("[AtomicFileWriter] Creates and replaces complete binary and empty files") {
@@ -85,6 +89,31 @@ TEST_CASE("[AtomicFileWriter] Failed publication preserves existing files and re
 	CHECK(directory->get_files().size() == 1);
 }
 
+#ifdef WINDOWS_ENABLED
+TEST_CASE("[AtomicFileWriter] A persistent Windows file lock preserves the previous publication") {
+	Error error = OK;
+	Ref<DirAccess> directory = DirAccess::create_temp("atomic-file-locked", false, &error);
+	REQUIRE(error == OK);
+	REQUIRE(directory.is_valid());
+	const String path = directory->get_current_dir().path_join("manifest.hash");
+	const PackedByteArray original = String("known good manifest").to_utf8_buffer();
+	const PackedByteArray replacement = String("updated manifest").to_utf8_buffer();
+	REQUIRE(AtomicFileWriter::write(path, original) == OK);
+	// Withhold delete sharing, as a scanner or another application can do.
+	HANDLE locked_file = CreateFileW((LPCWSTR)path.utf16().get_data(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	REQUIRE(locked_file != INVALID_HANDLE_VALUE);
+	const Error publication_error = AtomicFileWriter::write(path, replacement);
+	const PackedByteArray preserved = FileAccess::get_file_as_bytes(path);
+	const bool closed = CloseHandle(locked_file) != 0;
+	CHECK(closed);
+	CHECK(publication_error != OK);
+	CHECK(preserved == original);
+	CHECK(directory->get_files().size() == 1);
+	REQUIRE(AtomicFileWriter::write(path, replacement) == OK);
+	CHECK(FileAccess::get_file_as_bytes(path) == replacement);
+}
+#endif
+
 #ifdef THREADS_ENABLED
 struct WriterData {
 	String path;
@@ -94,7 +123,7 @@ struct WriterData {
 
 static void write_repeatedly(void *p_userdata) {
 	WriterData *data = static_cast<WriterData *>(p_userdata);
-	for (int i = 0; i < 8; i++) {
+	for (int i = 0; i < 32; i++) {
 		data->error = AtomicFileWriter::write(data->path, data->bytes);
 		if (data->error != OK) {
 			return;

@@ -357,8 +357,27 @@ Error DirAccessWindows::rename(String p_path, String p_new_path) {
 Error DirAccessWindows::rename_atomic(String p_path, String p_new_path) {
 	const String path = fix_path(p_path);
 	const String new_path = fix_path(p_new_path);
+	const Char16String path_utf16 = path.utf16();
+	const Char16String new_path_utf16 = new_path.utf16();
+	const DWORD attributes = GetFileAttributesW((LPCWSTR)new_path_utf16.get_data());
+	if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+		return FAILED;
+	}
 	// Without MOVEFILE_COPY_ALLOWED, cross-volume operations fail without altering the destination.
-	return MoveFileExW((LPCWSTR)path.utf16().get_data(), (LPCWSTR)new_path.utf16().get_data(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) ? OK : FAILED;
+	// Concurrent replacements and scanners can briefly keep the destination open without delete sharing.
+	for (int attempt = 0; attempt < 16; attempt++) {
+		if (MoveFileExW((LPCWSTR)path_utf16.get_data(), (LPCWSTR)new_path_utf16.get_data(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+			return OK;
+		}
+		const DWORD error = GetLastError();
+		if (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION) {
+			return FAILED;
+		}
+		if (attempt < 15) {
+			OS::get_singleton()->delay_usec(uint64_t(1000) << MIN(attempt, 4));
+		}
+	}
+	return FAILED;
 }
 
 Error DirAccessWindows::remove(String p_path) {
