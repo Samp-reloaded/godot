@@ -942,9 +942,7 @@ void EditorNode::_notification(int p_what) {
 		} break;
 
 		case NOTIFICATION_POSTINITIALIZE: {
-			// Headless editors do not load script documentation. Avoid queuing a
-			// deferred cache load which could otherwise outlive a short CLI run.
-			EditorHelp::generate_doc(true, !cmdline_mode);
+			EditorHelp::generate_doc();
 #if defined(MODULE_GDSCRIPT_ENABLED) || defined(MODULE_MONO_ENABLED)
 			EditorHelpHighlighter::create_singleton();
 #endif

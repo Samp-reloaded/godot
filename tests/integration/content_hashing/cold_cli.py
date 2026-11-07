@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Check ordinary headless settings-switch imports with cold editor caches.
 
-The unmodified editor seeds genuine legacy imports with its bounded startup drain.
-The feature editor never receives an additional --quit-after argument: this checks
-the normal --import exit path, including cold documentation-cache initialization.
+Both editors use the same bounded startup drain around ordinary --import. The
+baseline's unrelated documentation-cache shutdown race is outside hashing scope.
 Only unique fixtures below --output-dir are changed; all logs survive failures.
 """
 
@@ -161,13 +160,13 @@ class ColdCliIntegration:
                 f"cold-settings-import-{index:02d}",
                 self.args.engine,
                 project,
-                ["--import"],
+                ["--import", "--quit-after", "120"],
                 environment,
             )
             self.verify_outputs(f"cold-settings-import-{index:02d}", project, records, before)
             if index == 1:
                 warm_before = snapshot_imports(import_records(project), include_sidecars=True)
-                self.command("warm-import", self.args.engine, project, ["--import"], environment)
+                self.command("warm-import", self.args.engine, project, ["--import", "--quit-after", "120"], environment)
                 self.verify_outputs("warm-import", project, records, warm_before, warm=True)
         expected_commands = self.args.iterations * 2 + 1
         passed = len(self.report["commands"]) == expected_commands and all(

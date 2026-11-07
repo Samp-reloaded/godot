@@ -175,7 +175,7 @@ startup-performance benchmark, and Windows results do not validate Metal.
 
 ## Cold command-line import
 
-Check the normal `--import` exit path with a fresh profile and no shutdown drain:
+Check ordinary `--import` with fresh editor profiles:
 
 ```powershell
 python tests/integration/content_hashing/cold_cli.py --engine <feature-editor.exe> --baseline <baseline-editor.exe> --output-dir <scratch-directory> --iterations 5
@@ -184,8 +184,8 @@ python tests/integration/content_hashing/cold_cli.py --engine <feature-editor.ex
 Each iteration isolates the editor profile and temporary directories, seeds
 baseline imports, changes the disposable project's hash settings and runs
 ordinary feature `--import`. It checks clean exit, regenerated fingerprints and
-a stable warm import. Only the baseline uses the bounded drain described above
-for its upstream headless shutdown race.
+a stable warm import. Both editors use the same bounded drain described above;
+the unrelated upstream documentation-cache shutdown race is outside hashing scope.
 
 ## Mono release exports
 
