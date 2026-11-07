@@ -30,83 +30,45 @@
 
 #include "content_hash.h"
 
-#include "core/crypto/crypto_core.h"
-#include "core/crypto/xxhash.h"
+#include "core/crypto/hashing_algorithm.h"
 #include "core/io/file_access.h"
 
 bool ContentHash::is_content_algorithm(HashingContext::HashType p_algorithm) {
-	return p_algorithm == HashingContext::HASH_MD5 || p_algorithm == HashingContext::HASH_SHA256 || p_algorithm == HashingContext::HASH_XXH128;
+	const HashingAlgorithm *algorithm = HashingAlgorithm::get(p_algorithm);
+	return algorithm != nullptr && algorithm->supports_content();
 }
 
 int ContentHash::get_digest_size(HashingContext::HashType p_algorithm) {
-	switch (p_algorithm) {
-		case HashingContext::HASH_MD5:
-		case HashingContext::HASH_XXH128:
-			return 16;
-		case HashingContext::HASH_SHA1:
-			return 20;
-		case HashingContext::HASH_SHA256:
-			return 32;
-		default:
-			return 0;
-	}
+	const HashingAlgorithm *algorithm = HashingAlgorithm::get(p_algorithm);
+	return algorithm != nullptr ? algorithm->digest_size : 0;
 }
 
 String ContentHash::get_algorithm_name(HashingContext::HashType p_algorithm) {
-	switch (p_algorithm) {
-		case HashingContext::HASH_MD5:
-			return "md5";
-		case HashingContext::HASH_SHA1:
-			return "sha1";
-		case HashingContext::HASH_SHA256:
-			return "sha256";
-		case HashingContext::HASH_XXH128:
-			return "xxh128";
-		default:
-			return String();
-	}
+	const HashingAlgorithm *algorithm = HashingAlgorithm::get(p_algorithm);
+	return algorithm != nullptr ? String(algorithm->name) : String();
 }
 
 Error ContentHash::parse_algorithm(const String &p_name, HashingContext::HashType &r_algorithm) {
-	if (p_name == "md5") {
-		r_algorithm = HashingContext::HASH_MD5;
-	} else if (p_name == "sha256") {
-		r_algorithm = HashingContext::HASH_SHA256;
-	} else if (p_name == "xxh128") {
-		r_algorithm = HashingContext::HASH_XXH128;
-	} else {
+	const HashingAlgorithm *algorithm = HashingAlgorithm::get_content_by_name(p_name);
+	if (algorithm == nullptr) {
 		return ERR_INVALID_PARAMETER;
 	}
+	r_algorithm = algorithm->type;
 	return OK;
 }
 
 uint32_t ContentHash::to_format_id(HashingContext::HashType p_algorithm) {
-	switch (p_algorithm) {
-		case HashingContext::HASH_MD5:
-			return 0;
-		case HashingContext::HASH_SHA256:
-			return 1;
-		case HashingContext::HASH_XXH128:
-			return 2;
-		default:
-			return UINT32_MAX;
-	}
+	const HashingAlgorithm *algorithm = HashingAlgorithm::get(p_algorithm);
+	return algorithm != nullptr ? algorithm->content_format_id : UINT32_MAX;
 }
 
 Error ContentHash::from_format_id(uint32_t p_id, HashingContext::HashType &r_algorithm) {
-	switch (p_id) {
-		case 0:
-			r_algorithm = HashingContext::HASH_MD5;
-			return OK;
-		case 1:
-			r_algorithm = HashingContext::HASH_SHA256;
-			return OK;
-		case 2:
-			r_algorithm = HashingContext::HASH_XXH128;
-			return OK;
-		default:
-			return ERR_INVALID_DATA;
+	const HashingAlgorithm *algorithm = HashingAlgorithm::get_content_by_format_id(p_id);
+	if (algorithm == nullptr) {
+		return ERR_INVALID_DATA;
 	}
+	r_algorithm = algorithm->type;
+	return OK;
 }
 
 String ContentHash::hex(const PackedByteArray &p_digest) {
@@ -114,29 +76,15 @@ String ContentHash::hex(const PackedByteArray &p_digest) {
 }
 
 Error ContentHash::hash_buffer(const uint8_t *p_data, size_t p_size, HashingContext::HashType p_algorithm, Result &r_result, bool p_legacy_md5) {
-	int digest_size = get_digest_size(p_algorithm);
-	if (digest_size == 0 || (p_data == nullptr && p_size != 0)) {
+	const HashingAlgorithm *algorithm = HashingAlgorithm::get(p_algorithm);
+	if (algorithm == nullptr || (p_data == nullptr && p_size != 0)) {
 		r_result = Result();
 		ERR_FAIL_V(ERR_INVALID_PARAMETER);
 	}
 
 	Result result;
-	result.digest.resize(digest_size);
-	Error err = FAILED;
-	switch (p_algorithm) {
-		case HashingContext::HASH_MD5:
-			err = CryptoCore::md5(p_data, p_size, result.digest.ptrw());
-			break;
-		case HashingContext::HASH_SHA1:
-			err = CryptoCore::sha1(p_data, p_size, result.digest.ptrw());
-			break;
-		case HashingContext::HASH_SHA256:
-			err = CryptoCore::sha256(p_data, p_size, result.digest.ptrw());
-			break;
-		case HashingContext::HASH_XXH128:
-			err = XXHash128::hash(p_data, p_size, result.digest.ptrw());
-			break;
-	}
+	result.digest.resize(algorithm->digest_size);
+	Error err = algorithm->hash(p_data, p_size, result.digest.ptrw());
 	if (err != OK) {
 		r_result = Result();
 		return err;
@@ -145,8 +93,9 @@ Error ContentHash::hash_buffer(const uint8_t *p_data, size_t p_size, HashingCont
 		if (p_algorithm == HashingContext::HASH_MD5) {
 			result.legacy_md5 = result.digest;
 		} else {
-			result.legacy_md5.resize(16);
-			err = CryptoCore::md5(p_data, p_size, result.legacy_md5.ptrw());
+			const HashingAlgorithm *legacy_algorithm = HashingAlgorithm::get(HashingContext::HASH_MD5);
+			result.legacy_md5.resize(legacy_algorithm->digest_size);
+			err = legacy_algorithm->hash(p_data, p_size, result.legacy_md5.ptrw());
 			if (err != OK) {
 				r_result = Result();
 				return err;

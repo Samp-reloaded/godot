@@ -41,14 +41,17 @@ ContentHashPolicy ContentHashPolicy::from_project_settings() {
 	if (settings == nullptr) {
 		return policy;
 	}
-	HashingContext::HashType algorithm = static_cast<HashingContext::HashType>(int(settings->get_setting("filesystem/content_hashing/algorithm", int(HashingContext::HASH_MD5))));
+	const StringName content_key = "filesystem/content_hashing/algorithm";
+	const StringName legacy_key = "filesystem/content_hashing/generate_legacy_md5";
+	const StringName shader_key = "rendering/shader_compiler/shader_cache/hash_algorithm";
+	HashingContext::HashType algorithm = settings->has_setting(content_key) ? static_cast<HashingContext::HashType>(int(settings->get_setting_with_override(content_key))) : HashingContext::HASH_MD5;
 	if (ContentHash::is_content_algorithm(algorithm)) {
 		policy.content_algorithm = algorithm;
 	} else {
 		ERR_PRINT("Unsupported content hashing algorithm; using MD5.");
 	}
-	policy.generate_legacy_md5 = settings->get_setting("filesystem/content_hashing/generate_legacy_md5", true);
-	algorithm = static_cast<HashingContext::HashType>(int(settings->get_setting("rendering/shader_compiler/shader_cache/hash_algorithm", int(HashingContext::HASH_SHA256))));
+	policy.generate_legacy_md5 = settings->has_setting(legacy_key) ? bool(settings->get_setting_with_override(legacy_key)) : true;
+	algorithm = settings->has_setting(shader_key) ? static_cast<HashingContext::HashType>(int(settings->get_setting_with_override(shader_key))) : HashingContext::HASH_SHA256;
 	if (algorithm == HashingContext::HASH_SHA256 || algorithm == HashingContext::HASH_XXH128) {
 		policy.shader_algorithm = algorithm;
 	} else {

@@ -34,8 +34,47 @@ TEST_FORCE_LINK(test_content_hash_policy)
 
 #include "core/config/project_settings.h"
 #include "core/io/content_hash_policy.h"
+#include "core/os/os.h"
 
 namespace TestContentHashPolicy {
+
+TEST_CASE("[ContentHashPolicy] Active platform overrides precede the session snapshot") {
+	ProjectSettings *settings = ProjectSettings::get_singleton();
+	REQUIRE(settings != nullptr);
+	const String feature = OS::get_singleton()->get_name().to_lower();
+	REQUIRE(OS::get_singleton()->has_feature(feature));
+	const String keys[] = {
+		"filesystem/content_hashing/algorithm",
+		"filesystem/content_hashing/generate_legacy_md5",
+		"rendering/shader_compiler/shader_cache/hash_algorithm",
+	};
+	Variant previous[3];
+	Variant previous_overrides[3];
+	const HashingContext::HashType previous_snapshot = ContentHashPolicy::get_shader_algorithm();
+	for (int i = 0; i < 3; i++) {
+		previous[i] = settings->get_setting(keys[i]);
+		previous_overrides[i] = settings->get_setting(keys[i] + "." + feature, Variant());
+	}
+	settings->set_setting(keys[0], int(HashingContext::HASH_MD5));
+	settings->set_setting(keys[1], true);
+	settings->set_setting(keys[2], int(HashingContext::HASH_SHA256));
+	settings->set_setting(keys[0] + "." + feature, int(HashingContext::HASH_XXH128));
+	settings->set_setting(keys[1] + "." + feature, false);
+	settings->set_setting(keys[2] + "." + feature, int(HashingContext::HASH_XXH128));
+	const ContentHashPolicy policy = ContentHashPolicy::from_project_settings();
+	CHECK(policy.content_algorithm == HashingContext::HASH_XXH128);
+	CHECK_FALSE(policy.generate_legacy_md5);
+	CHECK(policy.shader_algorithm == HashingContext::HASH_XXH128);
+	ContentHashPolicy::initialize();
+	CHECK(ContentHashPolicy::get_shader_algorithm() == HashingContext::HASH_XXH128);
+	ContentHashPolicy::set_shader_override(HashingContext::HASH_SHA256);
+	CHECK(ContentHashPolicy::get_shader_algorithm() == HashingContext::HASH_SHA256);
+	for (int i = 0; i < 3; i++) {
+		settings->set_setting(keys[i] + "." + feature, previous_overrides[i]);
+		settings->set_setting(keys[i], previous[i]);
+	}
+	ContentHashPolicy::set_shader_override(previous_snapshot);
+}
 
 TEST_CASE("[ContentHashPolicy] Project settings and shader snapshot are independent") {
 	ProjectSettings *settings = ProjectSettings::get_singleton();

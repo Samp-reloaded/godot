@@ -32,10 +32,52 @@
 
 TEST_FORCE_LINK(test_hashing_context)
 
+#include "core/crypto/hashing_algorithm.h"
 #include "core/crypto/hashing_context.h"
 #include "core/io/content_hash.h"
 
 namespace TestHashingContext {
+
+TEST_CASE("[HashingContext] Registered providers share canonical metadata and context factory") {
+	struct ProviderCase {
+		HashingContext::HashType type;
+		const char *name;
+		int digest_size;
+		uint32_t format_id;
+		const char *digest;
+	};
+	const ProviderCase cases[] = {
+		{ HashingContext::HASH_MD5, "md5", 16, 0, "900150983cd24fb0d6963f7d28e17f72" },
+		{ HashingContext::HASH_SHA1, "sha1", 20, UINT32_MAX, "a9993e364706816aba3e25717850c26c9cd0d89d" },
+		{ HashingContext::HASH_SHA256, "sha256", 32, 1, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" },
+		{ HashingContext::HASH_XXH128, "xxh128", 16, 2, "06b05ab6733a618578af5f94892f3950" },
+	};
+	HashingContext context;
+	const PackedByteArray data = String("abc").to_utf8_buffer();
+	for (const ProviderCase &test_case : cases) {
+		const HashingAlgorithm *algorithm = HashingAlgorithm::get(test_case.type);
+		REQUIRE(algorithm != nullptr);
+		CHECK(String(algorithm->name) == test_case.name);
+		CHECK(algorithm->digest_size == test_case.digest_size);
+		CHECK(algorithm->content_format_id == test_case.format_id);
+		CHECK(algorithm->supports_content() == (test_case.format_id != UINT32_MAX));
+		if (algorithm->supports_content()) {
+			CHECK(HashingAlgorithm::get_content_by_name(test_case.name) == algorithm);
+			CHECK(HashingAlgorithm::get_content_by_format_id(test_case.format_id) == algorithm);
+		}
+		CHECK(ContentHash::hex(HashingContext::hash_buffer(data, test_case.type)) == test_case.digest);
+		REQUIRE(context.start(test_case.type) == OK);
+		REQUIRE(context.update(data.slice(0, 1)) == OK);
+		REQUIRE(context.update(data.slice(1)) == OK);
+		CHECK(ContentHash::hex(context.finish()) == test_case.digest);
+	}
+	CHECK(HashingAlgorithm::get(static_cast<HashingContext::HashType>(-1)) == nullptr);
+	CHECK(HashingAlgorithm::get(static_cast<HashingContext::HashType>(99)) == nullptr);
+	CHECK(HashingAlgorithm::get_content_by_name("sha1") == nullptr);
+	CHECK(HashingAlgorithm::get_content_by_name("unregistered") == nullptr);
+	CHECK(HashingAlgorithm::get_content_by_format_id(UINT32_MAX) == nullptr);
+	CHECK(HashingAlgorithm::get_content_by_format_id(3) == nullptr);
+}
 
 TEST_CASE("[HashingContext] Default - MD5/SHA1/SHA256") {
 	HashingContext ctx;

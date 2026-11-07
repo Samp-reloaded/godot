@@ -1,5 +1,27 @@
 # Content hashing integration checks
 
+## Extending the hashing implementation
+
+`core/crypto/hashing_algorithm.cpp` owns the immutable algorithm registry. Each
+provider describes its streaming context factory, lifecycle, fast buffer hash,
+canonical name, digest size and stable content-format ID. `HashingContext` and
+`ContentHash` use the same registry. SHA1 remains available to hash APIs but has
+no content-format ID and is rejected by content policy and serialized manifests.
+
+Adding an algorithm requires an appended `HashType`, a provider and a new stable
+format ID, plus explicit format/policy compatibility review and reference updates.
+Existing IDs and digest encodings must never be reused. Format-specific limits,
+such as Metal digest storage, must be reviewed before accepting the new type.
+Registration does not enable an algorithm for signatures, HMAC or encryption.
+
+Migration passes the saved and requested algorithms independently to
+`ContentHash::hash_files_pair()`. It verifies the saved digest before publishing
+the requested one, using the same ordered file stream and optional legacy MD5.
+The full supported algorithm-pair matrix is covered by native tests; import and
+export migration do not need a separate MD5-to-XXH128 implementation.
+
+## Running the integration checks
+
 Build a feature editor and an unmodified editor from the same starting commit.
 The baseline must still use MD5 imports and PCK V4. Run from any directory:
 

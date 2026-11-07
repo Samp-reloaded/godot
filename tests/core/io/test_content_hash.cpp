@@ -339,6 +339,41 @@ TEST_CASE("[ContentHash] A missing input clears both paired file hashes") {
 	CHECK(second_result.legacy_md5.is_empty());
 }
 
+TEST_CASE("[ContentHash] Every content algorithm can migrate to every other algorithm") {
+	PackedByteArray data;
+	data.resize(196625);
+	uint8_t *bytes = data.ptrw();
+	for (int i = 0; i < data.size(); i++) {
+		bytes[i] = static_cast<uint8_t>(i % 251);
+	}
+	TemporaryFiles files;
+	const String first = files.write("migration_first.bin", data.slice(0, 65537));
+	const String second = files.write("migration_second.bin", data.slice(65537));
+	const String empty = files.write("migration_empty.bin", PackedByteArray());
+	const Vector<String> paths = { first, empty, second };
+	const HashingContext::HashType algorithms[] = {
+		HashingContext::HASH_MD5,
+		HashingContext::HASH_SHA256,
+		HashingContext::HASH_XXH128,
+	};
+	const PackedByteArray expected_md5 = HashingContext::hash_buffer(data, HashingContext::HASH_MD5);
+	for (HashingContext::HashType previous_algorithm : algorithms) {
+		const PackedByteArray previous_digest = HashingContext::hash_buffer(data, previous_algorithm);
+		for (HashingContext::HashType target_algorithm : algorithms) {
+			const PackedByteArray target_digest = HashingContext::hash_buffer(data, target_algorithm);
+			for (bool legacy_md5 : { false, true }) {
+				ContentHash::Result previous_result;
+				ContentHash::Result target_result;
+				REQUIRE(ContentHash::hash_files_pair(paths, previous_algorithm, target_algorithm, previous_result, target_result, legacy_md5) == OK);
+				CHECK(previous_result.digest == previous_digest);
+				CHECK(target_result.digest == target_digest);
+				CHECK(previous_result.legacy_md5 == (legacy_md5 ? expected_md5 : PackedByteArray()));
+				CHECK(target_result.legacy_md5 == previous_result.legacy_md5);
+			}
+		}
+	}
+}
+
 TEST_CASE("[ContentHash] Large binary files stream across multiple chunks") {
 	PackedByteArray data;
 	data.resize(196625);
