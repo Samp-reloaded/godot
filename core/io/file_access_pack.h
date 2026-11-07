@@ -30,6 +30,7 @@
 
 #pragma once
 
+#include "core/crypto/hashing_context.h"
 #include "core/io/dir_access.h"
 #include "core/io/file_access.h"
 #include "core/io/resource_uid.h"
@@ -43,9 +44,10 @@
 #define PACK_FORMAT_VERSION_V2 2
 #define PACK_FORMAT_VERSION_V3 3
 #define PACK_FORMAT_VERSION_V4 4
+#define PACK_FORMAT_VERSION_V5 5
 
 // The current packed file format version number.
-#define PACK_FORMAT_VERSION PACK_FORMAT_VERSION_V4
+#define PACK_FORMAT_VERSION PACK_FORMAT_VERSION_V5
 
 enum PackFlags {
 	PACK_DIR_ENCRYPTED = 1 << 0,
@@ -71,7 +73,8 @@ public:
 		String pack;
 		uint64_t offset; //if offset is ZERO, the file was ERASED
 		uint64_t size;
-		uint8_t md5[16];
+		HashingContext::HashType hash_algorithm = HashingContext::HASH_MD5;
+		Vector<uint8_t> digest;
 		PackSource *src = nullptr;
 		bool encrypted;
 		bool bundle;
@@ -132,8 +135,11 @@ private:
 public:
 	void add_pack_source(PackSource *p_source);
 	void add_path(const String &p_pkg_path, const String &p_path, uint64_t p_ofs, uint64_t p_size, const uint8_t *p_md5, PackSource *p_src, bool p_replace_files, bool p_encrypted = false, bool p_bundle = false, bool p_delta = false, const String &p_salt = String()); // for PackSource
+	void add_path(const String &p_pkg_path, const String &p_path, uint64_t p_ofs, uint64_t p_size, const Vector<uint8_t> &p_digest, HashingContext::HashType p_hash_algorithm, PackSource *p_src, bool p_replace_files, bool p_encrypted = false, bool p_bundle = false, bool p_delta = false, const String &p_salt = String());
 	void remove_path(const String &p_path);
+	// The legacy accessor only returns MD5 digests.
 	uint8_t *get_file_hash(const String &p_path);
+	Vector<uint8_t> get_file_content_hash(const String &p_path, HashingContext::HashType &r_algorithm);
 	Vector<PackedFile> get_delta_patches(const String &p_path) const;
 	bool has_delta_patches(const String &p_path) const;
 	HashSet<String> get_file_paths() const;

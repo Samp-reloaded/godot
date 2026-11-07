@@ -354,6 +354,13 @@ Error DirAccessWindows::rename(String p_path, String p_new_path) {
 	}
 }
 
+Error DirAccessWindows::rename_atomic(String p_path, String p_new_path) {
+	const String path = fix_path(p_path);
+	const String new_path = fix_path(p_new_path);
+	// Without MOVEFILE_COPY_ALLOWED, cross-volume operations fail without altering the destination.
+	return MoveFileExW((LPCWSTR)path.utf16().get_data(), (LPCWSTR)new_path.utf16().get_data(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) ? OK : FAILED;
+}
+
 Error DirAccessWindows::remove(String p_path) {
 	String path = fix_path(p_path);
 	const Char16String &path_utf16 = path.utf16();

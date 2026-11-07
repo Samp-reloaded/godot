@@ -31,7 +31,7 @@
 #pragma once
 
 #include "drivers/metal/metal_device_profile.h"
-#include "drivers/metal/sha256_digest.h"
+#include "drivers/metal/shader_content_digest.h"
 #include "servers/rendering/rendering_device_driver.h"
 #include "servers/rendering/rendering_shader_container.h"
 
@@ -183,14 +183,7 @@ public:
 		return mtl_reflection_data.is_invalid();
 	}
 
-	struct StageData {
-		uint32_t vertex_input_binding_mask = 0;
-		uint32_t is_position_invariant = 0; ///< <c>true</c> if the position output is invariant
-		uint32_t supports_fast_math = 0;
-		SHA256Digest hash; ///< SHA 256 hash of the shader code
-		uint32_t source_size = 0; ///< size of the source code in the returned bytes
-		uint32_t library_size = 0; ///< size of the compiled library in the returned bytes, 0 if it is not compiled
-	};
+	using StageData = ShaderContentStageData;
 
 	struct UniformData {
 		uint32_t active_stages = 0;
@@ -247,6 +240,7 @@ private:
 private:
 	const MetalDeviceProfile *device_profile = nullptr;
 	bool export_mode = false;
+	HashingContext::HashType hash_algorithm = HashingContext::HASH_SHA256;
 
 	Vector<UniformData> mtl_reflection_binding_set_uniforms_data; // compliment to reflection_binding_set_uniforms_data
 
@@ -255,10 +249,14 @@ private:
 	MetalDeviceProfile::MinimumRequirements inspect_spirv(const ReflectShader &p_shader);
 
 public:
-	static constexpr uint32_t FORMAT_VERSION = 3;
+	static constexpr uint32_t FORMAT_VERSION = 4;
+	static uint32_t get_write_format_version(HashingContext::HashType p_algorithm) { return p_algorithm == HashingContext::HASH_SHA256 ? 3 : 4; }
 
 	void set_export_mode(bool p_export_mode) { export_mode = p_export_mode; }
 	void set_device_profile(const MetalDeviceProfile *p_device_profile) { device_profile = p_device_profile; }
+	void set_hash_algorithm(HashingContext::HashType p_algorithm);
+	virtual bool has_content_hash() const override { return true; }
+	virtual Error rehash_content(HashingContext::HashType p_algorithm) override;
 
 	struct MetalShaderReflection {
 		Vector<Vector<UniformData>> uniform_sets;
@@ -279,11 +277,13 @@ protected:
 
 	virtual uint32_t _format() const override;
 	virtual uint32_t _format_version() const override;
+	virtual uint32_t _format_version_for_write() const override;
 	virtual bool _set_code_from_spirv(const ReflectShader &p_shader) override;
 };
 
 class RenderingShaderContainerFormatMetal : public RenderingShaderContainerFormat {
 	bool export_mode = false;
+	HashingContext::HashType hash_algorithm = HashingContext::HASH_SHA256;
 
 	const MetalDeviceProfile *device_profile = nullptr;
 
@@ -291,6 +291,8 @@ public:
 	virtual Ref<RenderingShaderContainer> create_container() const override;
 	virtual ShaderLanguageVersion get_shader_language_version() const override;
 	virtual ShaderSpirvVersion get_shader_spirv_version(ShaderStage p_stage) const override;
-	RenderingShaderContainerFormatMetal(const MetalDeviceProfile *p_device_profile, bool p_export = false);
+	static uint32_t get_write_format_version(HashingContext::HashType p_algorithm) { return RenderingShaderContainerMetal::get_write_format_version(p_algorithm); }
+	bool is_compatible_container(const Ref<RenderingShaderContainer> &p_container) const;
+	RenderingShaderContainerFormatMetal(const MetalDeviceProfile *p_device_profile, bool p_export = false, HashingContext::HashType p_hash_algorithm = HashingContext::HASH_SHA256);
 	virtual ~RenderingShaderContainerFormatMetal() = default;
 };

@@ -234,6 +234,16 @@
 				Returns the next 16 bits from the file as a half-precision floating-point number. This advances the file cursor by 2 bytes.
 			</description>
 		</method>
+		<method name="get_hash" qualifiers="static">
+			<return type="String" />
+			<param index="0" name="path" type="String" />
+			<param index="1" name="type" type="int" enum="HashingContext.HashType" />
+			<description>
+				Returns the hash of the file at [param path] using [param type], encoded as lowercase hexadecimal. Returns an empty [String] if the file cannot be read or hashing fails. An empty file returns the hash of an empty input.
+				The file is read in chunks, so it does not need to fit in memory. The hash is computed from the bytes provided by [FileAccess], including when [param path] refers to a resource in a loaded PCK or a file under [code]user://[/code].
+				The algorithm is selected explicitly; project content hashing settings do not override [param type]. For XXH128, see [method get_xxh128].
+			</description>
+		</method>
 		<method name="get_hidden_attribute" qualifiers="static">
 			<return type="bool" />
 			<param index="0" name="file" type="String" />
@@ -319,7 +329,7 @@
 			<return type="String" />
 			<param index="0" name="path" type="String" />
 			<description>
-				Returns an SHA-256 [String] representing the file at the given path or an empty [String] on failure.
+				Returns an SHA-256 [String] representing the file at the given path or an empty [String] on failure. This method always computes SHA-256, regardless of the project's content hashing settings.
 			</description>
 		</method>
 		<method name="get_size" qualifiers="static">
@@ -344,6 +354,14 @@
 				Returns the next [Variant] value from the file. If [param allow_objects] is [code]true[/code], decoding objects is allowed. This advances the file cursor by the number of bytes read.
 				Internally, this uses the same decoding mechanism as the [method @GlobalScope.bytes_to_var] method, as described in the [url=$DOCS_URL/tutorials/io/binary_serialization_api.html]Binary serialization API[/url] documentation.
 				[b]Warning:[/b] Deserialized objects can contain code which gets executed. Do not use this option if the serialized object comes from untrusted sources to avoid potential security threats such as remote code execution.
+			</description>
+		</method>
+		<method name="get_xxh128" qualifiers="static">
+			<return type="String" />
+			<param index="0" name="path" type="String" />
+			<description>
+				Returns the XXH3-128 hash of the file at [param path] as a 32-character lowercase hexadecimal [String], or an empty [String] on failure. This is equivalent to [method get_hash] with [constant HashingContext.HASH_XXH128].
+				The algorithm uses no custom seed and encodes its 16-byte digest in canonical big-endian order. It is non-cryptographic and is intended for content fingerprints, not for signatures, HMAC, or verifying authenticity.
 			</description>
 		</method>
 		<method name="is_open" qualifiers="const">

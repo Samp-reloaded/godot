@@ -30,6 +30,7 @@
 
 #pragma once
 
+#include "core/crypto/hashing_context.h"
 #include "core/object/worker_thread_pool.h"
 #include "core/os/condition_variable.h"
 #include "core/os/thread_safe.h"
@@ -1137,6 +1138,7 @@ public:
 
 	typedef Uniform PipelineImmutableSampler;
 	RID shader_create_from_bytecode_with_samplers(const Vector<uint8_t> &p_shader_binary, RID p_placeholder = RID(), const Vector<PipelineImmutableSampler> &p_immutable_samplers = Vector<PipelineImmutableSampler>());
+	Error shader_rehash_bytecode(const Vector<uint8_t> &p_shader_binary, HashingContext::HashType p_algorithm, Vector<uint8_t> &r_shader_binary);
 
 private:
 	static const uint32_t MAX_UNIFORM_SETS = 16;

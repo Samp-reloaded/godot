@@ -37,5 +37,7 @@ class ShaderBakerExportPluginPlatformMetal : public ShaderBakerExportPluginPlatf
 
 public:
 	virtual RenderingShaderContainerFormat *create_shader_container_format(const Ref<EditorExportPlatform> &p_platform, const Ref<EditorExportPreset> &p_preset) override;
+	virtual RenderingShaderContainerFormat *create_shader_container_format(const Ref<EditorExportPlatform> &p_platform, const Ref<EditorExportPreset> &p_preset, HashingContext::HashType p_hash_algorithm) override;
+	virtual bool is_compatible_container(RenderingShaderContainerFormat *p_format, const Ref<RenderingShaderContainer> &p_container) const override;
 	virtual bool matches_driver(const String &p_driver) override;
 };

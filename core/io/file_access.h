@@ -30,6 +30,7 @@
 
 #pragma once
 
+#include "core/crypto/hashing_context.h"
 #include "core/io/compression.h"
 #include "core/math/math_defs.h"
 #include "core/object/ref_counted.h"
@@ -272,6 +273,8 @@ public:
 
 	static String get_md5(const String &p_file);
 	static String get_sha256(const String &p_file);
+	static String get_hash(const String &p_file, HashingContext::HashType p_type);
+	static String get_xxh128(const String &p_file);
 	static String get_multiple_md5(const Vector<String> &p_file);
 
 	static Vector<uint8_t> get_file_as_bytes(const String &p_path, Error *r_error = nullptr);

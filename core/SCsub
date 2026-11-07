@@ -34,6 +34,11 @@ thirdparty_misc_sources = [
 thirdparty_misc_sources = [thirdparty_misc_dir + file for file in thirdparty_misc_sources]
 env_thirdparty.add_source_files(thirdparty_obj, thirdparty_misc_sources)
 
+# xxHash is used independently of Zstd, including when Zstd is unbundled.
+env_xxhash = env_thirdparty.Clone()
+env_xxhash.Append(CPPDEFINES=[("XXH_NAMESPACE", "GODOT_")])
+env_xxhash.add_source_files(thirdparty_obj, ["#thirdparty/xxhash/xxhash.c"])
+
 # Brotli
 if env["brotli"] and env["builtin_brotli"]:
     thirdparty_brotli_dir = "#thirdparty/brotli/"

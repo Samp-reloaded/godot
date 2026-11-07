@@ -33,6 +33,10 @@
 #include "drivers/metal/rendering_shader_container_metal.h"
 
 RenderingShaderContainerFormat *ShaderBakerExportPluginPlatformMetal::create_shader_container_format(const Ref<EditorExportPlatform> &p_platform, const Ref<EditorExportPreset> &p_preset) {
+	return create_shader_container_format(p_platform, p_preset, ShaderBakerExportPlugin::resolve_hash_algorithm(p_preset));
+}
+
+RenderingShaderContainerFormat *ShaderBakerExportPluginPlatformMetal::create_shader_container_format(const Ref<EditorExportPlatform> &p_platform, const Ref<EditorExportPreset> &p_preset, HashingContext::HashType p_hash_algorithm) {
 	const String &os_name = p_platform->get_os_name();
 	const MetalDeviceProfile *profile;
 	MinOsVersion min_os_version;
@@ -51,7 +55,11 @@ RenderingShaderContainerFormat *ShaderBakerExportPluginPlatformMetal::create_sha
 		ERR_FAIL_V_MSG(nullptr, vformat("Unsupported platform: %s", os_name));
 	}
 	ERR_FAIL_NULL_V(profile, nullptr);
-	return memnew(RenderingShaderContainerFormatMetal(profile, true));
+	return memnew(RenderingShaderContainerFormatMetal(profile, true, p_hash_algorithm));
+}
+
+bool ShaderBakerExportPluginPlatformMetal::is_compatible_container(RenderingShaderContainerFormat *p_format, const Ref<RenderingShaderContainer> &p_container) const {
+	return static_cast<RenderingShaderContainerFormatMetal *>(p_format)->is_compatible_container(p_container);
 }
 
 bool ShaderBakerExportPluginPlatformMetal::matches_driver(const String &p_driver) {

@@ -33,6 +33,7 @@
 #include "core/input/input_map.h"
 #include "core/io/compression.h"
 #include "core/io/config_file.h"
+#include "core/io/content_hash_policy.h"
 #include "core/io/dir_access.h"
 #include "core/io/file_access.h"
 #include "core/io/file_access_pack.h"
@@ -1690,6 +1691,7 @@ ProjectSettings::ProjectSettings() {
 
 	CRASH_COND_MSG(singleton != nullptr, "Instantiating a new ProjectSettings singleton is not supported.");
 	singleton = this;
+	ContentHashPolicy::register_project_settings();
 
 #ifdef TOOLS_ENABLED
 	// Available only at runtime in editor builds. Needs to be processed before anything else to work properly.

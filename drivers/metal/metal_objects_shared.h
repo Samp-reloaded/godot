@@ -35,7 +35,7 @@
 #include "drivers/metal/metal_utils.h"
 #include "drivers/metal/pixel_formats.h"
 #include "drivers/metal/rendering_shader_container_metal.h"
-#include "drivers/metal/sha256_digest.h"
+#include "drivers/metal/shader_content_digest.h"
 
 #ifdef DEBUG_ENABLED
 #include "core/os/os.h"
@@ -873,7 +873,7 @@ public:
 struct ShaderCacheEntry {
 	RenderingDeviceDriverMetal &owner;
 	/// A hash of the Metal shader source code.
-	SHA256Digest key;
+	ShaderContentDigest key;
 	CharString name;
 	RDC::ShaderStage stage = RDC::SHADER_STAGE_VERTEX;
 	/// Weak reference to the library; allows cache lookup without preventing cleanup.
@@ -882,7 +882,7 @@ struct ShaderCacheEntry {
 	/// Notify the cache that this entry is no longer needed.
 	void notify_free();
 
-	ShaderCacheEntry(RenderingDeviceDriverMetal &p_owner, SHA256Digest p_key) :
+	ShaderCacheEntry(RenderingDeviceDriverMetal &p_owner, ShaderContentDigest p_key) :
 			owner(p_owner), key(p_key) {
 	}
 	~ShaderCacheEntry() = default;

@@ -33,6 +33,7 @@
 
 #include "core/config/project_settings.h"
 #include "core/crypto/crypto_core.h"
+#include "core/io/content_hash.h"
 #include "core/io/file_access_compressed.h"
 #include "core/io/file_access_encrypted.h"
 #include "core/io/file_access_pack.h"
@@ -932,30 +933,7 @@ String FileAccess::get_file_as_string(const String &p_path, Error *r_error) {
 }
 
 String FileAccess::get_md5(const String &p_file) {
-	Ref<FileAccess> f = FileAccess::open(p_file, READ);
-	if (f.is_null()) {
-		return String();
-	}
-
-	CryptoCore::MD5Context ctx;
-	ctx.start();
-
-	unsigned char step[32768];
-
-	while (true) {
-		uint64_t br = f->get_buffer(step, 32768);
-		if (br > 0) {
-			ctx.update(step, br);
-		}
-		if (br < 4096) {
-			break;
-		}
-	}
-
-	unsigned char hash[16];
-	ctx.finish(hash);
-
-	return String::md5(hash);
+	return get_hash(p_file, HashingContext::HASH_MD5);
 }
 
 String FileAccess::get_multiple_md5(const Vector<String> &p_file) {
@@ -986,30 +964,19 @@ String FileAccess::get_multiple_md5(const Vector<String> &p_file) {
 }
 
 String FileAccess::get_sha256(const String &p_file) {
-	Ref<FileAccess> f = FileAccess::open(p_file, READ);
-	if (f.is_null()) {
+	return get_hash(p_file, HashingContext::HASH_SHA256);
+}
+
+String FileAccess::get_hash(const String &p_file, HashingContext::HashType p_type) {
+	ContentHash::Result result;
+	if (ContentHash::hash_file(p_file, p_type, result) != OK) {
 		return String();
 	}
+	return ContentHash::hex(result.digest);
+}
 
-	CryptoCore::SHA256Context ctx;
-	ctx.start();
-
-	unsigned char step[32768];
-
-	while (true) {
-		uint64_t br = f->get_buffer(step, 32768);
-		if (br > 0) {
-			ctx.update(step, br);
-		}
-		if (br < 4096) {
-			break;
-		}
-	}
-
-	unsigned char hash[32];
-	ctx.finish(hash);
-
-	return String::hex_encode_buffer(hash, 32);
+String FileAccess::get_xxh128(const String &p_file) {
+	return get_hash(p_file, HashingContext::HASH_XXH128);
 }
 
 void FileAccess::_bind_methods() {
@@ -1047,6 +1014,8 @@ void FileAccess::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_as_text"), &FileAccess::get_as_text);
 	ClassDB::bind_static_method("FileAccess", D_METHOD("get_md5", "path"), &FileAccess::get_md5);
 	ClassDB::bind_static_method("FileAccess", D_METHOD("get_sha256", "path"), &FileAccess::get_sha256);
+	ClassDB::bind_static_method("FileAccess", D_METHOD("get_hash", "path", "type"), &FileAccess::get_hash);
+	ClassDB::bind_static_method("FileAccess", D_METHOD("get_xxh128", "path"), &FileAccess::get_xxh128);
 	ClassDB::bind_method(D_METHOD("is_big_endian"), &FileAccess::is_big_endian);
 	ClassDB::bind_method(D_METHOD("set_big_endian", "big_endian"), &FileAccess::set_big_endian);
 	ClassDB::bind_method(D_METHOD("get_error"), &FileAccess::get_error);

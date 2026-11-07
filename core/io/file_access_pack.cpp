@@ -30,6 +30,7 @@
 
 #include "file_access_pack.h"
 
+#include "core/io/content_hash.h"
 #include "core/io/file_access_encrypted.h"
 #include "core/io/file_access_patched.h"
 #include "core/object/script_language.h"
@@ -47,6 +48,14 @@ Error PackedData::add_pack(const String &p_path, bool p_replace_files, uint64_t 
 }
 
 void PackedData::add_path(const String &p_pkg_path, const String &p_path, uint64_t p_ofs, uint64_t p_size, const uint8_t *p_md5, PackSource *p_src, bool p_replace_files, bool p_encrypted, bool p_bundle, bool p_delta, const String &p_salt) {
+	Vector<uint8_t> digest;
+	digest.resize(16);
+	memcpy(digest.ptrw(), p_md5, 16);
+	add_path(p_pkg_path, p_path, p_ofs, p_size, digest, HashingContext::HASH_MD5, p_src, p_replace_files, p_encrypted, p_bundle, p_delta, p_salt);
+}
+
+void PackedData::add_path(const String &p_pkg_path, const String &p_path, uint64_t p_ofs, uint64_t p_size, const Vector<uint8_t> &p_digest, HashingContext::HashType p_hash_algorithm, PackSource *p_src, bool p_replace_files, bool p_encrypted, bool p_bundle, bool p_delta, const String &p_salt) {
+	ERR_FAIL_COND(!ContentHash::is_content_algorithm(p_hash_algorithm) || p_digest.size() != ContentHash::get_digest_size(p_hash_algorithm));
 	String simplified_path = p_path.simplify_path().trim_prefix("res://");
 	PathMD5 pmd5(simplified_path.md5_buffer());
 
@@ -60,9 +69,8 @@ void PackedData::add_path(const String &p_pkg_path, const String &p_path, uint64
 	pf.salt = p_salt;
 	pf.offset = p_ofs;
 	pf.size = p_size;
-	for (int i = 0; i < 16; i++) {
-		pf.md5[i] = p_md5[i];
-	}
+	pf.hash_algorithm = p_hash_algorithm;
+	pf.digest = p_digest;
 	pf.src = p_src;
 
 	if (p_delta) {
@@ -140,7 +148,19 @@ uint8_t *PackedData::get_file_hash(const String &p_path) {
 		return nullptr;
 	}
 
-	return E->value.md5;
+	if (E->value.hash_algorithm != HashingContext::HASH_MD5) {
+		return nullptr;
+	}
+	return E->value.digest.ptrw();
+}
+
+Vector<uint8_t> PackedData::get_file_content_hash(const String &p_path, HashingContext::HashType &r_algorithm) {
+	HashMap<PathMD5, PackedFile, PathMD5>::Iterator E = files.find(_get_simplified_path(p_path));
+	if (!E) {
+		return Vector<uint8_t>();
+	}
+	r_algorithm = E->value.hash_algorithm;
+	return E->value.digest;
 }
 
 Vector<PackedData::PackedFile> PackedData::get_delta_patches(const String &p_path) const {
@@ -285,6 +305,8 @@ bool PackedSourcePCK::try_open_pack(const String &p_path, bool p_replace_files, 
 	}
 
 	int64_t pck_start_pos = f->get_position() - 4;
+	const uint64_t pack_length = f->get_length();
+	ERR_FAIL_COND_V_MSG(pack_length - pck_start_pos < 32, false, "Truncated pack header.");
 
 	// Read header.
 	uint32_t version = f->get_32();
@@ -292,7 +314,7 @@ bool PackedSourcePCK::try_open_pack(const String &p_path, bool p_replace_files, 
 	uint32_t ver_minor = f->get_32();
 	uint32_t ver_patch = f->get_32(); // Not used for validation.
 
-	ERR_FAIL_COND_V_MSG(version != PACK_FORMAT_VERSION_V4 && version != PACK_FORMAT_VERSION_V3 && version != PACK_FORMAT_VERSION_V2, false, vformat("Pack version unsupported: %d.", version));
+	ERR_FAIL_COND_V_MSG(version != PACK_FORMAT_VERSION_V5 && version != PACK_FORMAT_VERSION_V4 && version != PACK_FORMAT_VERSION_V3 && version != PACK_FORMAT_VERSION_V2, false, vformat("Pack version unsupported: %d.", version));
 	ERR_FAIL_COND_V_MSG(ver_major > GODOT_VERSION_MAJOR || (ver_major == GODOT_VERSION_MAJOR && ver_minor > GODOT_VERSION_MINOR), false, vformat("Pack created with a newer version of the engine: %d.%d.%d.", ver_major, ver_minor, ver_patch));
 
 	uint32_t pack_flags = f->get_32();
@@ -300,23 +322,32 @@ bool PackedSourcePCK::try_open_pack(const String &p_path, bool p_replace_files, 
 	bool rel_filebase = (pack_flags & PACK_REL_FILEBASE); // Note: Always enabled for V3.
 	bool sparse_bundle = (pack_flags & PACK_SPARSE_BUNDLE);
 	String salt;
+	HashingContext::HashType hash_algorithm = HashingContext::HASH_MD5;
 
 	uint64_t file_base = f->get_64();
-	if ((version == PACK_FORMAT_VERSION_V4) || (version == PACK_FORMAT_VERSION_V3) || (version == PACK_FORMAT_VERSION_V2 && rel_filebase)) {
+	if (version >= PACK_FORMAT_VERSION_V3 || rel_filebase) {
+		ERR_FAIL_COND_V_MSG(file_base > pack_length - pck_start_pos, false, "Invalid pack file base.");
 		file_base += pck_start_pos;
 	}
+	ERR_FAIL_COND_V_MSG(file_base > pack_length, false, "Invalid pack file base.");
 
-	if (version == PACK_FORMAT_VERSION_V3 || version == PACK_FORMAT_VERSION_V4) {
-		// V3/V4: Read directory offset and skip reserved part of the header.
-		uint64_t dir_offset = f->get_64() + pck_start_pos;
-		if (sparse_bundle && enc_directory && version == PACK_FORMAT_VERSION_V4) {
-			// V4: Read encrypted directory salt.
+	if (version >= PACK_FORMAT_VERSION_V3) {
+		ERR_FAIL_COND_V_MSG(pack_length - pck_start_pos < 104, false, "Truncated pack header.");
+		uint64_t dir_offset = f->get_64();
+		ERR_FAIL_COND_V_MSG(dir_offset < 104 || dir_offset > pack_length - pck_start_pos - 4, false, "Invalid pack directory offset.");
+		if (sparse_bundle && enc_directory && version >= PACK_FORMAT_VERSION_V4) {
+			// V4/V5: Read encrypted directory salt.
 			Vector<uint8_t> salt_data = f->get_buffer(32);
 			salt.append_latin1(Span((const char *)salt_data.ptr(), salt_data.size()));
 		}
-		f->seek(dir_offset);
+		if (version == PACK_FORMAT_VERSION_V5) {
+			f->seek(pck_start_pos + 72);
+			ERR_FAIL_COND_V_MSG(ContentHash::from_format_id(f->get_32(), hash_algorithm) != OK, false, "Unsupported pack content hash algorithm.");
+		}
+		f->seek(dir_offset + pck_start_pos);
 	} else if (version == PACK_FORMAT_VERSION_V2) {
 		// V2: Directory directly after the header.
+		ERR_FAIL_COND_V_MSG(pack_length - pck_start_pos < 100, false, "Truncated pack header.");
 		for (int i = 0; i < 16; i++) {
 			f->get_32(); // Reserved.
 		}
@@ -324,6 +355,7 @@ bool PackedSourcePCK::try_open_pack(const String &p_path, bool p_replace_files, 
 
 	// Read directory.
 	int file_count = f->get_32();
+	ERR_FAIL_COND_V_MSG(file_count < 0, false, "Invalid pack file count.");
 	if (enc_directory) {
 		Ref<FileAccessEncrypted> fae;
 		fae.instantiate();
@@ -349,24 +381,52 @@ bool PackedSourcePCK::try_open_pack(const String &p_path, bool p_replace_files, 
 		f = fae;
 	}
 
+	struct DirectoryEntry {
+		String path;
+		uint64_t offset = 0;
+		uint64_t size = 0;
+		Vector<uint8_t> digest;
+		uint32_t flags = 0;
+	};
+	Vector<DirectoryEntry> entries;
+	const int digest_size = ContentHash::get_digest_size(hash_algorithm);
+	const uint64_t entry_metadata_size = 20 + digest_size;
+	ERR_FAIL_COND_V_MSG((uint64_t)file_count > (f->get_length() - f->get_position()) / (4 + entry_metadata_size), false, "Truncated pack directory.");
 	for (int i = 0; i < file_count; i++) {
+		ERR_FAIL_COND_V_MSG(f->get_length() - f->get_position() < 4 + entry_metadata_size, false, "Truncated pack directory entry.");
 		uint32_t sl = f->get_32();
+		ERR_FAIL_COND_V_MSG(sl >= INT32_MAX || sl > f->get_length() - f->get_position() - entry_metadata_size, false, "Invalid pack path length.");
 		CharString cs;
 		cs.resize_uninitialized(sl + 1);
-		f->get_buffer((uint8_t *)cs.ptr(), sl);
+		ERR_FAIL_COND_V_MSG(f->get_buffer((uint8_t *)cs.ptr(), sl) != sl, false, "Truncated pack path.");
 		cs[sl] = 0;
 
-		String path = String::utf8(cs.ptr(), sl);
-		uint64_t ofs = f->get_64();
-		uint64_t size = f->get_64();
-		uint8_t md5[16];
-		f->get_buffer(md5, 16);
-		uint32_t flags = f->get_32();
+		DirectoryEntry entry;
+		uint32_t path_length = 0;
+		while (path_length < sl && cs[path_length] != 0) {
+			path_length++;
+		}
+		for (uint32_t j = path_length; j < sl; j++) {
+			ERR_FAIL_COND_V_MSG(cs[j] != 0, false, "Invalid pack path padding.");
+		}
+		entry.path = String::utf8(cs.ptr(), path_length);
+		entry.offset = f->get_64();
+		entry.size = f->get_64();
+		entry.digest.resize(digest_size);
+		ERR_FAIL_COND_V_MSG(f->get_buffer(entry.digest.ptrw(), digest_size) != (uint64_t)digest_size, false, "Truncated pack content hash.");
+		entry.flags = f->get_32();
+		if (!sparse_bundle && !(entry.flags & PACK_FILE_REMOVAL)) {
+			ERR_FAIL_COND_V_MSG(entry.offset > pack_length - file_base || entry.size > pack_length - file_base - entry.offset, false, "Pack file entry is out of bounds.");
+		}
+		entries.push_back(entry);
+	}
 
-		if (flags & PACK_FILE_REMOVAL) { // The file was removed.
-			PackedData::get_singleton()->remove_path(path);
+	// Validate the complete directory before changing mounted resources.
+	for (const DirectoryEntry &entry : entries) {
+		if (entry.flags & PACK_FILE_REMOVAL) { // The file was removed.
+			PackedData::get_singleton()->remove_path(entry.path);
 		} else {
-			PackedData::get_singleton()->add_path(p_path, path, file_base + ofs, size, md5, this, p_replace_files, (flags & PACK_FILE_ENCRYPTED), sparse_bundle, (flags & PACK_FILE_DELTA), salt);
+			PackedData::get_singleton()->add_path(p_path, entry.path, file_base + entry.offset, entry.size, entry.digest, hash_algorithm, this, p_replace_files, (entry.flags & PACK_FILE_ENCRYPTED), sparse_bundle, (entry.flags & PACK_FILE_DELTA), salt);
 		}
 	}
 

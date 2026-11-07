@@ -30,7 +30,7 @@
 
 #include "pck_packer.h"
 
-#include "core/crypto/crypto_core.h"
+#include "core/io/content_hash.h"
 #include "core/io/file_access.h"
 #include "core/io/file_access_encrypted.h"
 #include "core/io/file_access_pack.h" // PACK_HEADER_MAGIC, PACK_FORMAT_VERSION
@@ -53,6 +53,19 @@ void PCKPacker::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("add_file_from_buffer", "target_path", "data", "encrypt"), &PCKPacker::add_file_from_buffer, DEFVAL(false));
 	ClassDB::bind_method(D_METHOD("add_file_removal", "target_path"), &PCKPacker::add_file_removal);
 	ClassDB::bind_method(D_METHOD("flush", "verbose"), &PCKPacker::flush, DEFVAL(false));
+	ClassDB::bind_method(D_METHOD("set_hash_algorithm", "algorithm"), &PCKPacker::set_hash_algorithm);
+	ClassDB::bind_method(D_METHOD("get_hash_algorithm"), &PCKPacker::get_hash_algorithm);
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "hash_algorithm", PROPERTY_HINT_ENUM, "MD5:0,SHA256:2,XXH128:3", PROPERTY_USAGE_DEFAULT | PROPERTY_USAGE_CLASS_IS_ENUM, "HashingContext.HashType"), "set_hash_algorithm", "get_hash_algorithm");
+}
+
+void PCKPacker::set_hash_algorithm(HashingContext::HashType p_algorithm) {
+	ERR_FAIL_COND_MSG(file.is_valid(), "The hash algorithm cannot change while a pack is open.");
+	ERR_FAIL_COND_MSG(ContentHash::to_format_id(p_algorithm) == UINT32_MAX, "Unsupported pack content hash algorithm.");
+	hash_algorithm = p_algorithm;
+}
+
+HashingContext::HashType PCKPacker::get_hash_algorithm() const {
+	return hash_algorithm;
 }
 
 Error PCKPacker::pck_start(const String &p_pck_path, int p_alignment, const String &p_key, bool p_encrypt_directory) {
@@ -92,7 +105,8 @@ Error PCKPacker::pck_start(const String &p_pck_path, int p_alignment, const Stri
 	alignment = p_alignment;
 
 	file->store_32(PACK_HEADER_MAGIC);
-	file->store_32(PACK_FORMAT_VERSION);
+	const uint32_t version = hash_algorithm == HashingContext::HASH_MD5 ? PACK_FORMAT_VERSION_V4 : PACK_FORMAT_VERSION_V5;
+	file->store_32(version);
 	file->store_32(GODOT_VERSION_MAJOR);
 	file->store_32(GODOT_VERSION_MINOR);
 	file->store_32(GODOT_VERSION_PATCH);
@@ -110,7 +124,8 @@ Error PCKPacker::pck_start(const String &p_pck_path, int p_alignment, const Stri
 	file->store_64(0); // Directory offset.
 
 	for (int i = 0; i < 16; i++) {
-		file->store_32(0); // Reserved.
+		// V5 uses the first word after the sparse bundle salt for its hash ID.
+		file->store_32(version == PACK_FORMAT_VERSION_V5 && i == 8 ? ContentHash::to_format_id(hash_algorithm) : 0);
 	}
 
 	// Align for first file.
@@ -140,7 +155,7 @@ Error PCKPacker::add_file_removal(const String &p_target_path) {
 	pf.size = 0;
 	pf.removal = true;
 
-	pf.md5.resize_initialized(16);
+	pf.digest.resize_initialized(ContentHash::get_digest_size(hash_algorithm));
 
 	files.push_back(pf);
 
@@ -174,14 +189,10 @@ Error PCKPacker::_add_file(const String &p_target_path, const String &p_source_p
 	pf.ofs = file->get_position();
 	pf.size = p_data.size();
 
-	{
-		unsigned char hash[16];
-		CryptoCore::md5(p_data.ptr(), p_data.size(), hash);
-		pf.md5.resize(16);
-		for (int i = 0; i < 16; i++) {
-			pf.md5.write[i] = hash[i];
-		}
-	}
+	ContentHash::Result hash;
+	Error hash_error = ContentHash::hash_buffer(p_data, hash_algorithm, hash);
+	ERR_FAIL_COND_V(hash_error != OK, hash_error);
+	pf.digest = hash.digest;
 	pf.encrypted = p_encrypt;
 
 	Ref<FileAccess> ftmp = file;
@@ -256,7 +267,7 @@ Error PCKPacker::flush(bool p_verbose) {
 
 		fhead->store_64(files[i].ofs - file_base);
 		fhead->store_64(files[i].size);
-		fhead->store_buffer(files[i].md5.ptr(), 16);
+		fhead->store_buffer(files[i].digest);
 
 		uint32_t flags = 0;
 		if (files[i].encrypted) {

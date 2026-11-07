@@ -33,10 +33,13 @@
 #ifdef GLES3_ENABLED
 
 #include "core/io/compression.h"
+#include "core/io/content_hash_policy.h"
 #include "core/io/dir_access.h"
+#include "core/io/marshalls.h"
 #include "core/string/string_builder.h"
 #include "drivers/gles3/rasterizer_util_gles3.h"
 #include "drivers/gles3/storage/config.h"
+#include "servers/rendering/shader_cache_key.h"
 
 #ifndef WEB_ENABLED
 #include "core/io/file_access.h"
@@ -154,7 +157,7 @@ void ShaderGLES3::_setup(const char *p_vertex_code, const char *p_fragment_code,
 	const String &version = String::utf8((const char *)glGetString(GL_VERSION));
 	tohash.append(version.is_empty() ? "unknown" : version);
 
-	base_sha256 = tohash.as_string().sha256_text();
+	cache_base_input = tohash.as_string();
 }
 
 RID ShaderGLES3::version_create() {
@@ -318,6 +321,7 @@ void ShaderGLES3::_get_uniform_locations(Version::Specialization &spec, Version 
 }
 
 void ShaderGLES3::_compile_specialization(Version::Specialization &spec, uint32_t p_variant, Version *p_version, uint64_t p_specialization) {
+	print_verbose(vformat("Shader source compilation: %s (variant %d, specialization %s).", name, p_variant, uitos(p_specialization)));
 	spec.id = glCreateProgram();
 	spec.ok = false;
 	GLint status;
@@ -566,17 +570,54 @@ bool ShaderGLES3::_load_from_cache(Version *p_version) {
 		return false;
 	}
 #endif
-	String sha1 = _version_get_sha1(p_version);
-	String path = shader_cache_dir.path_join(name).path_join(base_sha256).path_join(sha1) + ".cache";
+	if (_load_cache_file(p_version, _get_cache_file_path(p_version, cache_hash_algorithm))) {
+		print_verbose(vformat("Shader cache primary hit: %s.", name));
+		return true;
+	}
+	if (cache_hash_algorithm == HashingContext::HASH_XXH128 && _load_cache_file(p_version, _get_cache_file_path(p_version, HashingContext::HASH_SHA256))) {
+		print_verbose(vformat("Shader cache legacy hit: %s.", name));
+		// Program binaries were accepted by GL; no source compilation is needed.
+		if (shader_cache_dir_valid) {
+			_save_to_cache(p_version);
+		}
+		return true;
+	}
+	return false;
+#endif // WEB_ENABLED
+}
 
-	Ref<FileAccess> f = FileAccess::open(path, FileAccess::READ);
-	if (f.is_null()) {
+String ShaderGLES3::_get_cache_hash(HashingContext::HashType p_algorithm) {
+	ERR_FAIL_COND_V(p_algorithm != HashingContext::HASH_SHA256 && p_algorithm != HashingContext::HASH_XXH128, String());
+	String &cache_hash = p_algorithm == HashingContext::HASH_XXH128 ? cache_xxh128 : cache_sha256;
+	if (!cache_hash.is_empty()) {
+		return cache_hash;
+	}
+	Vector<CharString> variants;
+	for (int i = 0; i < variant_count; i++) {
+		variants.push_back(CharString(variant_defines[i]));
+	}
+	const String base_hash = ShaderCacheKey::hash_text(cache_base_input, p_algorithm);
+	cache_hash = ShaderCacheKey::hash_text(ShaderCacheKey::gles_group_input(base_hash, general_defines, variants), p_algorithm);
+	return cache_hash;
+}
+
+String ShaderGLES3::_get_cache_file_path(Version *p_version, HashingContext::HashType p_algorithm) {
+	return shader_cache_dir.path_join(ShaderCacheKey::relative_path(name, _get_cache_hash(p_algorithm), _version_get_sha1(p_version), ".cache", p_algorithm));
+}
+
+bool ShaderGLES3::_load_cache_file(Version *p_version, const String &p_path) {
+#ifdef WEB_ENABLED
+	return false;
+#else
+	Ref<FileAccess> f = FileAccess::open(p_path, FileAccess::READ);
+	if (f.is_null() || f->get_length() < 12) {
 		return false;
 	}
-
 	char header[5] = {};
 	f->get_buffer((uint8_t *)header, 4);
-	ERR_FAIL_COND_V(header != String(shader_file_header), false);
+	if (header != String(shader_file_header)) {
+		return false;
+	}
 
 	uint32_t file_version = f->get_32();
 	if (file_version != cache_file_version) {
@@ -584,33 +625,70 @@ bool ShaderGLES3::_load_from_cache(Version *p_version) {
 	}
 
 	int cache_variant_count = static_cast<int>(f->get_32());
-	ERR_FAIL_COND_V_MSG(cache_variant_count != variant_count, false, "shader cache variant count mismatch, expected " + itos(variant_count) + " got " + itos(cache_variant_count)); //should not happen but check
-
-	LocalVector<AHashMap<uint64_t, Version::Specialization>> variants;
+	if (cache_variant_count != variant_count) {
+		return false;
+	}
+	struct CachedSpecialization {
+		uint64_t key = 0;
+		uint32_t format = 0;
+		Vector<uint8_t> bytes;
+	};
+	LocalVector<LocalVector<CachedSpecialization>> cached_variants;
 	for (int i = 0; i < cache_variant_count; i++) {
-		uint32_t cache_specialization_count = f->get_32();
-		AHashMap<uint64_t, Version::Specialization> variant;
-		for (uint32_t j = 0; j < cache_specialization_count; j++) {
-			uint64_t specialization_key = f->get_64();
-			uint32_t variant_size = f->get_32();
+		if (f->get_length() - f->get_position() < 4) {
+			return false;
+		}
+		const uint32_t cached_specialization_count = f->get_32();
+		if (cached_specialization_count > (f->get_length() - f->get_position()) / 12) {
+			return false;
+		}
+		LocalVector<CachedSpecialization> cached_specializations;
+		HashSet<uint64_t> specialization_keys;
+		for (uint32_t j = 0; j < cached_specialization_count; j++) {
+			if (f->get_length() - f->get_position() < 12) {
+				return false;
+			}
+			CachedSpecialization specialization;
+			specialization.key = f->get_64();
+			if (specialization_keys.has(specialization.key)) {
+				return false;
+			}
+			const uint32_t variant_size = f->get_32();
 			if (variant_size == 0) {
 				continue;
 			}
-			uint32_t variant_format = f->get_32();
-			Vector<uint8_t> variant_bytes;
-			variant_bytes.resize(variant_size);
+			if (f->get_length() - f->get_position() < 4) {
+				return false;
+			}
+			specialization.format = f->get_32();
+			if (variant_size > f->get_length() - f->get_position()) {
+				return false;
+			}
+			specialization.bytes.resize(variant_size);
+			if (f->get_buffer(specialization.bytes.ptrw(), variant_size) != variant_size) {
+				return false;
+			}
+			cached_specializations.push_back(specialization);
+			specialization_keys.insert(specialization.key);
+		}
+		if (!specialization_keys.has(specialization_default_mask)) {
+			return false;
+		}
+		cached_variants.push_back(std::move(cached_specializations));
+	}
 
-			uint32_t br = f->get_buffer(variant_bytes.ptrw(), variant_size);
-
-			ERR_FAIL_COND_V(br != variant_size, false);
-
+	LocalVector<AHashMap<uint64_t, Version::Specialization>> variants;
+	bool all_valid = true;
+	for (int i = 0; i < cache_variant_count; i++) {
+		AHashMap<uint64_t, Version::Specialization> variant;
+		for (const CachedSpecialization &cached : cached_variants[i]) {
 			Version::Specialization specialization;
 
 			specialization.id = glCreateProgram();
 			if (feedback_count) {
 				Vector<const char *> feedback;
 				for (int feedback_index = 0; feedback_index < feedback_count; feedback_index++) {
-					if (feedbacks[feedback_index].specialization == 0 || (feedbacks[feedback_index].specialization & specialization_key)) {
+					if (feedbacks[feedback_index].specialization == 0 || (feedbacks[feedback_index].specialization & cached.key)) {
 						// Specialization for this feedback is enabled.
 						feedback.push_back(feedbacks[feedback_index].name);
 					}
@@ -620,22 +698,35 @@ bool ShaderGLES3::_load_from_cache(Version *p_version) {
 					glTransformFeedbackVaryings(specialization.id, feedback.size(), feedback.ptr(), GL_INTERLEAVED_ATTRIBS);
 				}
 			}
-			glProgramBinary(specialization.id, variant_format, variant_bytes.ptr(), variant_bytes.size());
+			glProgramBinary(specialization.id, cached.format, cached.bytes.ptr(), cached.bytes.size());
 
 			GLint link_status = 0;
 			glGetProgramiv(specialization.id, GL_LINK_STATUS, &link_status);
 			if (link_status != GL_TRUE) {
+				glDeleteProgram(specialization.id);
 				WARN_PRINT_ONCE("Failed to load cached shader, recompiling.");
-				return false;
+				all_valid = false;
+				break;
 			}
 
 			_get_uniform_locations(specialization, p_version);
 
 			specialization.ok = true;
 
-			variant.insert(specialization_key, specialization);
+			variant.insert(cached.key, specialization);
 		}
 		variants.push_back(std::move(variant));
+		if (!all_valid) {
+			break;
+		}
+	}
+	if (!all_valid) {
+		for (AHashMap<uint64_t, Version::Specialization> &variant : variants) {
+			for (const KeyValue<uint64_t, Version::Specialization> &specialization : variant) {
+				glDeleteProgram(specialization.value.id);
+			}
+		}
+		return false;
 	}
 	p_version->variants = variants;
 
@@ -653,43 +744,48 @@ void ShaderGLES3::_save_to_cache(Version *p_version) {
 		return;
 	}
 #endif
-	String sha1 = _version_get_sha1(p_version);
-	String path = shader_cache_dir.path_join(name).path_join(base_sha256).path_join(sha1) + ".cache";
-
-	Error error;
-	Ref<FileAccess> f = FileAccess::open(path, FileAccess::WRITE, &error);
-	ERR_FAIL_COND(f.is_null());
-	f->store_buffer((const uint8_t *)shader_file_header, 4);
-	f->store_32(cache_file_version);
-	f->store_32(variant_count);
+	const String path = _get_cache_file_path(p_version, cache_hash_algorithm);
+	PackedByteArray cache_bytes;
+	cache_bytes.resize(12);
+	memcpy(cache_bytes.ptrw(), shader_file_header, 4);
+	encode_uint32(cache_file_version, cache_bytes.ptrw() + 4);
+	encode_uint32(variant_count, cache_bytes.ptrw() + 8);
 
 	for (int i = 0; i < variant_count; i++) {
 		int cache_specialization_count = p_version->variants[i].size();
-		f->store_32(cache_specialization_count);
+		int64_t offset = cache_bytes.size();
+		cache_bytes.resize(offset + 4);
+		encode_uint32(cache_specialization_count, cache_bytes.ptrw() + offset);
 
 		for (KeyValue<uint64_t, ShaderGLES3::Version::Specialization> &kv : p_version->variants[i]) {
 			const uint64_t specialization_key = kv.key;
-			f->store_64(specialization_key);
+			offset = cache_bytes.size();
+			cache_bytes.resize(offset + 12);
+			encode_uint64(specialization_key, cache_bytes.ptrw() + offset);
+			encode_uint32(0, cache_bytes.ptrw() + offset + 8);
 
 			const Version::Specialization *specialization = &kv.value;
 			GLint program_size = 0;
 			glGetProgramiv(specialization->id, GL_PROGRAM_BINARY_LENGTH, &program_size);
 			if (program_size == 0) {
-				f->store_32(0);
 				continue;
 			}
 			PackedByteArray compiled_program;
 			compiled_program.resize(program_size);
 			GLenum binary_format = 0;
-			glGetProgramBinary(specialization->id, program_size, nullptr, &binary_format, compiled_program.ptrw());
-			if (program_size != compiled_program.size()) {
-				f->store_32(0);
+			GLsizei binary_size = 0;
+			glGetProgramBinary(specialization->id, program_size, &binary_size, &binary_format, compiled_program.ptrw());
+			if (binary_size <= 0 || binary_size > program_size) {
 				continue;
 			}
-			f->store_32(program_size);
-			f->store_32(binary_format);
-			f->store_buffer(compiled_program.ptr(), compiled_program.size());
+			cache_bytes.resize(offset + 16 + binary_size);
+			encode_uint32(binary_size, cache_bytes.ptrw() + offset + 8);
+			encode_uint32(binary_format, cache_bytes.ptrw() + offset + 12);
+			memcpy(cache_bytes.ptrw() + offset + 16, compiled_program.ptr(), binary_size);
 		}
+	}
+	if (ShaderCacheKey::write_file(path, cache_bytes) != OK) {
+		print_verbose(vformat("Unable to write shader cache %s.", path));
 	}
 #endif // WEB_ENABLED
 }
@@ -715,7 +811,7 @@ void ShaderGLES3::_clear_version(Version *p_version) {
 
 void ShaderGLES3::_initialize_version(Version *p_version) {
 	ERR_FAIL_COND(p_version->variants.size() > 0);
-	bool use_cache = shader_cache_dir_valid && !(feedback_count > 0 && GLES3::Config::get_singleton()->disable_transform_feedback_shader_cache);
+	bool use_cache = !shader_cache_dir.is_empty() && !(feedback_count > 0 && GLES3::Config::get_singleton()->disable_transform_feedback_shader_cache);
 	if (use_cache && _load_from_cache(p_version)) {
 		return;
 	}
@@ -726,7 +822,7 @@ void ShaderGLES3::_initialize_version(Version *p_version) {
 		_compile_specialization(spec, i, p_version, specialization_default_mask);
 		p_version->variants[i].insert(specialization_default_mask, spec);
 	}
-	if (use_cache) {
+	if (use_cache && shader_cache_dir_valid) {
 		_save_to_cache(p_version);
 	}
 }
@@ -776,6 +872,7 @@ bool ShaderGLES3::version_free(RID p_version) {
 bool ShaderGLES3::shader_cache_cleanup_on_start = false;
 
 ShaderGLES3::ShaderGLES3() {
+	cache_hash_algorithm = ContentHashPolicy::get_shader_algorithm();
 }
 
 void ShaderGLES3::initialize(const String &p_general_defines, int p_base_texture_index) {
@@ -785,38 +882,11 @@ void ShaderGLES3::initialize(const String &p_general_defines, int p_base_texture
 	_init();
 
 	if (shader_cache_dir != String()) {
-		StringBuilder hash_build;
-
-		hash_build.append("[base_hash]");
-		hash_build.append(base_sha256);
-		hash_build.append("[general_defines]");
-		hash_build.append(general_defines.get_data());
-		for (int i = 0; i < variant_count; i++) {
-			hash_build.append("[variant_defines:" + itos(i) + "]");
-			hash_build.append(variant_defines[i]);
-		}
-
-		base_sha256 = hash_build.as_string().sha256_text();
-
-		Ref<DirAccess> d = DirAccess::open(shader_cache_dir);
-		ERR_FAIL_COND(d.is_null());
-		if (d->change_dir(name) != OK) {
-			Error err = d->make_dir(name);
-			ERR_FAIL_COND(err != OK);
-			d->change_dir(name);
-		}
-
-		//erase other versions?
-		if (shader_cache_cleanup_on_start) {
-		}
-		//
-		if (d->change_dir(base_sha256) != OK) {
-			Error err = d->make_dir(base_sha256);
-			ERR_FAIL_COND(err != OK);
-		}
-		shader_cache_dir_valid = true;
-
-		print_verbose("Shader '" + name + "' SHA256: " + base_sha256);
+		const String cache_hash = _get_cache_hash(cache_hash_algorithm);
+		const String relative_directory = ShaderCacheKey::relative_path(name, cache_hash, String(), String(), cache_hash_algorithm);
+		const Error err = DirAccess::make_dir_recursive_absolute(shader_cache_dir.path_join(relative_directory));
+		shader_cache_dir_valid = err == OK || err == ERR_ALREADY_EXISTS;
+		print_verbose("Shader '" + name + "' " + (cache_hash_algorithm == HashingContext::HASH_XXH128 ? "XXH128: " : "SHA256: ") + cache_hash);
 	}
 
 	GLES3::Config *config = GLES3::Config::get_singleton();

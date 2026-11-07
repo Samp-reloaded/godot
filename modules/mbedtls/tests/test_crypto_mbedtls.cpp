@@ -64,6 +64,23 @@ void hmac_context_digest_test(HashingContext::HashType ht, String expected_hex) 
 	CHECK(hex == expected_hex);
 }
 
+void hmac_reject_non_crypto_hash_test() {
+	HMACContextMbedTLS ctx;
+	CryptoMbedTLS crypto;
+	const PackedByteArray key = String("supersecretkey").to_utf8_buffer();
+	const PackedByteArray message = String("Return of the MAC!").to_utf8_buffer();
+
+	ERR_PRINT_OFF;
+	CHECK(ctx.start(HashingContext::HASH_XXH128, key) == ERR_INVALID_PARAMETER);
+	CHECK(crypto.hmac_digest(HashingContext::HASH_XXH128, key, message).is_empty());
+	ERR_PRINT_ON;
+
+	REQUIRE(ctx.start(HashingContext::HASH_SHA256, key) == OK);
+	REQUIRE(ctx.update(message) == OK);
+	const PackedByteArray digest = ctx.finish();
+	CHECK(String::hex_encode_buffer(digest.ptr(), digest.size()) == "fe442023f8a7d36a810e1e7cd8a8e2816457f350a008fbf638296afa12085e59");
+}
+
 Ref<CryptoKey> load_key(const String &p_key_path, bool p_public_only) {
 	Ref<CryptoKey> key(memnew(CryptoKeyMbedTLS));
 	REQUIRE(key.is_valid());
@@ -144,6 +161,28 @@ void crypto_sign_verify_test(const String &p_in_priv_path, const String &p_in_pu
 	CHECK(signature.size() > 0);
 	bool valid = c->verify(p_hash_type, p_hash, signature, pub);
 	CHECK(valid);
+}
+
+void crypto_reject_non_crypto_hash_test(const String &p_in_priv_path, const String &p_in_pub_path) {
+	const Ref<CryptoKey> priv = load_key(p_in_priv_path, false);
+	const Ref<CryptoKey> pub = load_key(p_in_pub_path, true);
+	CryptoMbedTLS crypto;
+	const String message = "Non-cryptographic hashes must not be signed.";
+	const PackedByteArray hash = message.md5_buffer();
+	const PackedByteArray signature = crypto.sign(HashingContext::HASH_MD5, hash, priv);
+	REQUIRE_FALSE(signature.is_empty());
+	REQUIRE(crypto.verify(HashingContext::HASH_MD5, hash, signature, pub));
+
+	// The digest size also fits MD5, so rejection must depend on the algorithm.
+	ERR_PRINT_OFF;
+	CHECK(crypto.sign(HashingContext::HASH_XXH128, hash, priv).is_empty());
+	CHECK_FALSE(crypto.verify(HashingContext::HASH_XXH128, hash, signature, pub));
+	ERR_PRINT_ON;
+
+	const PackedByteArray sha256_hash = message.sha256_buffer();
+	const PackedByteArray sha256_signature = crypto.sign(HashingContext::HASH_SHA256, sha256_hash, priv);
+	REQUIRE_FALSE(sha256_signature.is_empty());
+	CHECK(crypto.verify(HashingContext::HASH_SHA256, sha256_hash, sha256_signature, pub));
 }
 
 void crypto_verify_test(const String &p_in_pub_path, HashingContext::HashType p_hash_type, const Vector<uint8_t> &p_hash, const Vector<uint8_t> &p_signature, bool p_expected) {

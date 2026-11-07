@@ -40,7 +40,8 @@ public:
 	enum HashType : int32_t {
 		HASH_MD5,
 		HASH_SHA1,
-		HASH_SHA256
+		HASH_SHA256,
+		HASH_XXH128
 	};
 
 private:
@@ -53,6 +54,8 @@ protected:
 	void _delete_ctx();
 
 public:
+	static PackedByteArray hash_buffer(const PackedByteArray &p_data, HashType p_type);
+
 	Error start(HashType p_type);
 	Error update(const PackedByteArray &p_chunk);
 	PackedByteArray finish();

@@ -20,6 +20,7 @@
 		[/csharp]
 		[/codeblocks]
 		The above [PCKPacker] creates package [code]test.pck[/code], then adds a file named [code]text.txt[/code] at the root of the package.
+		By default, packages use MD5 content hashes and PCK format version 4. To use XXH128, set [member hash_algorithm] to [constant HashingContext.HASH_XXH128] before calling [method pck_start]. SHA-256 and XXH128 use PCK format version 5, which requires a runtime or export template supporting that format.
 		[b]Note:[/b] PCK is Godot's own pack file format. To create ZIP archives that can be read by any program, use [ZIPPacker] instead.
 	</description>
 	<tutorials>
@@ -69,4 +70,12 @@
 			</description>
 		</method>
 	</methods>
+	<members>
+		<member name="hash_algorithm" type="int" setter="set_hash_algorithm" getter="get_hash_algorithm" enum="HashingContext.HashType" default="0">
+			The algorithm used to hash file contents in the package. Supported values are [constant HashingContext.HASH_MD5], [constant HashingContext.HASH_SHA256], and [constant HashingContext.HASH_XXH128]. SHA-1 is not supported.
+			Set this property before calling [method pck_start]. The algorithm cannot be changed while a package is being written. The default remains MD5 independently of [member ProjectSettings.filesystem/content_hashing/algorithm]; select another algorithm explicitly when creating packages at runtime.
+			MD5 writes PCK format version 4. SHA-256 and XXH128 write format version 5. Adding a separate MD5 hash would not make version 5 readable by older runtimes; use MD5 and version 4 when compatibility with those runtimes is required.
+			[b]Note:[/b] XXH128 detects changes to content but does not provide cryptographic authentication. This property does not change the encryption format.
+		</member>
+	</members>
 </class>

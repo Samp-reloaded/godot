@@ -35,6 +35,7 @@ STATIC_ASSERT_INCOMPLETE_TYPE(class, Dictionary);
 STATIC_ASSERT_INCOMPLETE_TYPE(class, Object);
 
 #include "core/crypto/crypto_core.h"
+#include "core/crypto/xxhash.h"
 #include "core/io/ip_address.h"
 #include "core/math/color.h"
 #include "core/math/math_funcs.h"
@@ -2806,6 +2807,14 @@ String String::sha256_text() const {
 	return String::hex_encode_buffer(hash, 32);
 }
 
+String String::xxh128_text() const {
+	CharString cs = utf8();
+	unsigned char hash[16];
+	Error err = XXHash128::hash(reinterpret_cast<const uint8_t *>(cs.ptr()), cs.length(), hash);
+	ERR_FAIL_COND_V(err != OK, String());
+	return String::hex_encode_buffer(hash, 16);
+}
+
 Vector<uint8_t> String::md5_buffer() const {
 	CharString cs = utf8();
 	unsigned char hash[16];
@@ -2846,6 +2855,15 @@ Vector<uint8_t> String::sha256_buffer() const {
 	for (int i = 0; i < 32; i++) {
 		ret_ptrw[i] = hash[i];
 	}
+	return ret;
+}
+
+Vector<uint8_t> String::xxh128_buffer() const {
+	CharString cs = utf8();
+	Vector<uint8_t> ret;
+	ret.resize_uninitialized(16);
+	Error err = XXHash128::hash(reinterpret_cast<const uint8_t *>(cs.ptr()), cs.length(), ret.ptrw());
+	ERR_FAIL_COND_V(err != OK, Vector<uint8_t>());
 	return ret;
 }
 

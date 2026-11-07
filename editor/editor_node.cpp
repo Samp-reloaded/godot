@@ -35,6 +35,7 @@
 #include "core/extension/gdextension_manager.h"
 #include "core/input/input.h"
 #include "core/io/config_file.h"
+#include "core/io/content_hash_policy.h"
 #include "core/io/file_access.h"
 #include "core/io/image.h"
 #include "core/io/missing_resource.h"
@@ -159,10 +160,13 @@
 #include "scene/2d/node_2d.h"
 #include "scene/3d/bone_attachment_3d.h"
 #include "scene/animation/animation_tree.h"
+#include "scene/gui/box_container.h"
+#include "scene/gui/check_box.h"
 #include "scene/gui/color_picker.h"
 #include "scene/gui/control.h"
 #include "scene/gui/dialogs.h"
 #include "scene/gui/file_dialog.h"
+#include "scene/gui/label.h"
 #include "scene/gui/menu_bar.h"
 #include "scene/gui/menu_button.h"
 #include "scene/gui/panel.h"
@@ -941,7 +945,9 @@ void EditorNode::_notification(int p_what) {
 		} break;
 
 		case NOTIFICATION_POSTINITIALIZE: {
-			EditorHelp::generate_doc();
+			// Headless editors do not load script documentation. Avoid queuing a
+			// deferred cache load which could otherwise outlive a short CLI run.
+			EditorHelp::generate_doc(true, !cmdline_mode);
 #if defined(MODULE_GDSCRIPT_ENABLED) || defined(MODULE_MONO_ENABLED)
 			EditorHelpHighlighter::create_singleton();
 #endif
@@ -982,6 +988,7 @@ void EditorNode::_notification(int p_what) {
 				EditorFileSystem::get_singleton()->connect("filesystem_changed", callable_mp(this, &EditorNode::_execute_upgrades), CONNECT_ONE_SHOT);
 				EditorFileSystem::get_singleton()->scan();
 			}
+			_process_content_hash_migration();
 
 			if (settings_overrides_changed) {
 				EditorSettings::get_singleton()->notify_changes();
@@ -1093,9 +1100,13 @@ void EditorNode::_notification(int p_what) {
 			if (!cmdline_mode) {
 				const String project_settings_path = ProjectSettings::get_singleton()->get_resource_path().path_join("project.godot");
 				// Check the file's size in bytes as an optimization. If it's under 10 bytes, the file is assumed to be empty.
-				if (FileAccess::get_size(project_settings_path) < 10) {
+				if (new_project_defaults_pending || FileAccess::get_size(project_settings_path) < 10) {
 					const HashMap<String, Variant> initial_settings = get_initial_settings();
 					for (const KeyValue<String, Variant> &initial_setting : initial_settings) {
+						if (new_project_defaults_pending && (initial_setting.key.begins_with("filesystem/content_hashing/") || initial_setting.key == "rendering/shader_compiler/shader_cache/hash_algorithm")) {
+							// Hash defaults and explicit CLI overrides were resolved before renderer startup.
+							continue;
+						}
 						ProjectSettings::get_singleton()->set_setting(initial_setting.key, initial_setting.value);
 					}
 				}
@@ -1394,6 +1405,9 @@ void EditorNode::_resources_changed(const Vector<String> &p_resources) {
 }
 
 void EditorNode::_fs_changed() {
+	if (is_content_hash_migration_pending()) {
+		return;
+	}
 	for (FileDialog *E : file_dialogs) {
 		E->invalidate();
 	}
@@ -1495,6 +1509,82 @@ void EditorNode::_fs_changed() {
 	}
 }
 
+void EditorNode::_process_content_hash_migration() {
+	EditorFileSystem *file_system = EditorFileSystem::get_singleton();
+	if (!content_hash_migration_requested || content_hash_migration_running || !content_hash_startup_ready || file_system->is_scanning()) {
+		return;
+	}
+	content_hash_migration_requested = false;
+	content_hash_migration_running = true;
+	print_verbose("Content hash migration: validating existing imports.");
+	Error err = file_system->migrate_content_hashes();
+	print_verbose(vformat("Content hash migration: finished with error %d.", err));
+	content_hash_migration_running = false;
+	if (err != OK) {
+		ERR_PRINT(vformat("Content hash migration failed (error %d). It will be retried on the next scan.", err));
+		if (cmdline_mode) {
+			OS::get_singleton()->set_exit_code(EXIT_FAILURE);
+			// --import owns its exit timing, including an explicit --quit-after.
+			// Do not tear down the editor from a nested progress iteration.
+			if (OS::get_singleton()->get_cmdline_args().find("--import") == nullptr) {
+				_exit_editor(EXIT_FAILURE);
+			}
+		} else {
+			show_warning(TTR("Content hash migration could not complete. Check the Output panel for details. Existing import data has been retained where possible."));
+		}
+	} else {
+		_fs_changed();
+	}
+}
+
+void EditorNode::_show_content_hash_migration_dialog() {
+	if (cmdline_mode || is_content_hash_migration_pending() || ContentHashPolicy::from_project_settings().content_algorithm != HashingContext::HASH_MD5 ||
+			(bool)EditorSettings::get_singleton()->get_project_metadata("content_hashing", "migration_offered", false)) {
+		return;
+	}
+	if (!content_hash_migration_dialog) {
+		content_hash_migration_dialog = memnew(ConfirmationDialog);
+		content_hash_migration_dialog->set_title(TTR("Content Hashing"));
+		VBoxContainer *content = memnew(VBoxContainer);
+		content_hash_migration_dialog->add_child(content);
+		Label *message = memnew(Label);
+		message->set_text(TTR("Use XXH128 for asset fingerprints? Unchanged assets can keep their existing imported data. The shader cache algorithm is configured separately in Project Settings."));
+		message->set_custom_minimum_size(Vector2(520 * EDSCALE, 0));
+		message->set_autowrap_mode(TextServer::AUTOWRAP_WORD_SMART);
+		content->add_child(message);
+		content_hash_migration_dialog->set_ok_button_text(TTR("Use XXH128"));
+		content_hash_migration_dialog->get_cancel_button()->set_text(TTR("Keep MD5"));
+		content_hash_legacy_md5 = memnew(CheckBox);
+		content_hash_legacy_md5->set_text(TTR("Keep MD5 fingerprints for older editors"));
+		content->add_child(content_hash_legacy_md5);
+		content_hash_migration_dialog->connect(SceneStringName(confirmed), callable_mp(this, &EditorNode::_accept_content_hash_migration));
+		content_hash_migration_dialog->connect(SNAME("canceled"), callable_mp(this, &EditorNode::_decline_content_hash_migration));
+		gui_base->add_child(content_hash_migration_dialog);
+	}
+	content_hash_legacy_md5->set_pressed(ContentHashPolicy::from_project_settings().generate_legacy_md5);
+	content_hash_migration_dialog->popup_centered();
+}
+
+void EditorNode::_accept_content_hash_migration() {
+	ProjectSettings *settings = ProjectSettings::get_singleton();
+	const bool previous_legacy_md5 = ContentHashPolicy::from_project_settings().generate_legacy_md5;
+	settings->set_setting("filesystem/content_hashing/algorithm", HashingContext::HASH_XXH128);
+	settings->set_setting("filesystem/content_hashing/generate_legacy_md5", content_hash_legacy_md5->is_pressed());
+	if (settings->save() != OK) {
+		settings->set_setting("filesystem/content_hashing/algorithm", HashingContext::HASH_MD5);
+		settings->set_setting("filesystem/content_hashing/generate_legacy_md5", previous_legacy_md5);
+		show_warning(TTR("Could not save the content hashing settings."));
+		return;
+	}
+	_decline_content_hash_migration();
+	request_content_hash_migration();
+}
+
+void EditorNode::_decline_content_hash_migration() {
+	EditorSettings::get_singleton()->set_project_metadata("content_hashing", "migration_offered", true);
+	EditorSettings::get_singleton()->save_project_metadata();
+}
+
 void EditorNode::_resources_reimporting(const Vector<String> &p_resources) {
 	// This will copy all the modified properties of the nodes into 'scenes_modification_table'
 	// before they are actually reimported. It's important to do this before the reimportation
@@ -1572,12 +1662,14 @@ void EditorNode::_resources_reimported(const Vector<String> &p_resources) {
 void EditorNode::_sources_changed(bool p_exist) {
 	if (waiting_for_first_scan) {
 		waiting_for_first_scan = false;
+		callable_mp(this, &EditorNode::_show_content_hash_migration_dialog).call_deferred();
 
 		OS::get_singleton()->benchmark_end_measure("Editor", "First Scan");
 
 		for (const String &arg : OS::get_singleton()->get_cmdline_args()) {
 			if (arg == "--run-upgrade-tool") {
 				project_upgrade_tool->prepare_upgrade();
+				content_hash_startup_ready = true;
 				return;
 			}
 		}
@@ -1618,6 +1710,7 @@ void EditorNode::_sources_changed(bool p_exist) {
 
 		get_tree()->create_timer(1.0f)->connect("timeout", callable_mp(this, &EditorNode::_remove_lock_file));
 	}
+	content_hash_startup_ready = true;
 }
 
 void EditorNode::_remove_lock_file() {
@@ -8516,11 +8609,14 @@ HashMap<String, Variant> EditorNode::get_initial_settings() {
 	HashMap<String, Variant> settings;
 	settings["display/window/stretch/aspect"] = "expand";
 	settings["display/window/stretch/mode"] = "canvas_items";
+	settings["filesystem/content_hashing/algorithm"] = HashingContext::HASH_XXH128;
+	settings["filesystem/content_hashing/generate_legacy_md5"] = false;
 	settings["gui/common/auto_focus_strategy"] = Control::AutoFocusStrategy::STRATEGY_BALLOON;
 	settings["input_devices/joypads/ignore_joypad_on_unfocused_application"] = true;
 	settings["physics/3d/physics_engine"] = PhysicsServer3DManager::JOLT_PHYSICS_NAME;
 	settings["rendering/rendering_device/driver.windows"] = "d3d12";
 	settings["rendering/lights_and_shadows/multi_bounce_occlusion/enabled"] = true;
+	settings["rendering/shader_compiler/shader_cache/hash_algorithm"] = HashingContext::HASH_XXH128;
 	return settings;
 }
 

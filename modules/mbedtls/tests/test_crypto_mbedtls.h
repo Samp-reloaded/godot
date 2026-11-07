@@ -57,6 +57,12 @@ TEST_CASE("[HMACContext] HMAC digest") {
 	hmac_context_digest_test(HashingContext::HashType::HASH_SHA1, "a0ac4cd68a2f4812c355983d94e8d025afe7dddf");
 }
 
+void hmac_reject_non_crypto_hash_test();
+
+TEST_CASE("[HMACContext] Reject XXH128 and preserve context usability") {
+	hmac_reject_non_crypto_hash_test();
+}
+
 // CryptoKey
 void crypto_key_public_only_test(const String &p_key_path, bool public_only);
 
@@ -117,6 +123,12 @@ TEST_CASE("[Crypto] CryptoKey RSA generate/save/load") {
 void crypto_sign_verify_test(const String &p_in_priv_path, const String &p_in_pub_path, HashingContext::HashType p_hash_type, const Vector<uint8_t> &p_hash);
 
 void crypto_generate_sign_verify_test(HashingContext::HashType p_hash_type, const Vector<uint8_t> &p_hash);
+
+void crypto_reject_non_crypto_hash_test(const String &p_in_priv_path, const String &p_in_pub_path);
+
+TEST_CASE("[Crypto] Reject XXH128 for signatures") {
+	crypto_reject_non_crypto_hash_test(TestUtils::get_data_path("crypto/in.key"), TestUtils::get_data_path("crypto/in.pub"));
+}
 
 TEST_CASE("[Crypto] RSA generate/sign/verify") {
 	const String msg("Some message to sign.");

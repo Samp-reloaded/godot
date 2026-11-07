@@ -1324,6 +1324,21 @@ Files extracted from upstream source:
 - `LICENSE`
 
 
+## xxhash
+
+- Upstream: https://github.com/Cyan4973/xxHash
+- Version: 0.8.3 (e626a72bc2321cd320e953a0ccf1584cad60f363)
+- License: BSD-2-Clause
+
+Files extracted from upstream source:
+
+- `xxhash.{c,h}`
+- `LICENSE`
+
+The library is built with the `XXH_NAMESPACE=GODOT_` definition to avoid symbol
+conflicts with the separate xxHash implementation bundled with Zstd.
+
+
 ## zlib
 
 - Upstream: https://github.com/madler/zlib

@@ -1442,6 +1442,30 @@ namespace Godot
         }
 
         /// <summary>
+        /// Returns the canonical XXH3 128-bit hash of the string's UTF-8 bytes.
+        /// This non-cryptographic hash is suitable for detecting content changes.
+        /// </summary>
+        /// <seealso cref="Xxh128Text(string)"/>
+        /// <param name="instance">The string to hash.</param>
+        /// <returns>The 16-byte hash in big-endian order.</returns>
+        public static byte[] Xxh128Buffer(this string instance)
+        {
+            return HashingContext.HashBuffer(Encoding.UTF8.GetBytes(instance), HashingContext.HashType.Xxh128);
+        }
+
+        /// <summary>
+        /// Returns the XXH3 128-bit hash of the string's UTF-8 bytes as lowercase hexadecimal.
+        /// This non-cryptographic hash is suitable for detecting content changes.
+        /// </summary>
+        /// <seealso cref="Xxh128Buffer(string)"/>
+        /// <param name="instance">The string to hash.</param>
+        /// <returns>The 32-character hexadecimal hash.</returns>
+        public static string Xxh128Text(this string instance)
+        {
+            return instance.Xxh128Buffer().HexEncode();
+        }
+
+        /// <summary>
         /// Returns the similarity index of the text compared to this string.
         /// 1 means totally similar and 0 means totally dissimilar.
         /// </summary>

@@ -31,21 +31,40 @@
 #include "hashing_context.h"
 
 #include "core/crypto/crypto_core.h"
+#include "core/crypto/xxhash.h"
+#include "core/io/content_hash.h"
 #include "core/object/class_db.h"
+
+PackedByteArray HashingContext::hash_buffer(const PackedByteArray &p_data, HashType p_type) {
+	ContentHash::Result result;
+	Error err = ContentHash::hash_buffer(p_data, p_type, result);
+	ERR_FAIL_COND_V(err != OK, PackedByteArray());
+	return result.digest;
+}
 
 Error HashingContext::start(HashType p_type) {
 	ERR_FAIL_COND_V(ctx != nullptr, ERR_ALREADY_IN_USE);
 	_create_ctx(p_type);
 	ERR_FAIL_NULL_V(ctx, ERR_UNAVAILABLE);
+	Error err = ERR_UNAVAILABLE;
 	switch (type) {
 		case HASH_MD5:
-			return ((CryptoCore::MD5Context *)ctx)->start();
+			err = ((CryptoCore::MD5Context *)ctx)->start();
+			break;
 		case HASH_SHA1:
-			return ((CryptoCore::SHA1Context *)ctx)->start();
+			err = ((CryptoCore::SHA1Context *)ctx)->start();
+			break;
 		case HASH_SHA256:
-			return ((CryptoCore::SHA256Context *)ctx)->start();
+			err = ((CryptoCore::SHA256Context *)ctx)->start();
+			break;
+		case HASH_XXH128:
+			err = ((XXHash128 *)ctx)->start();
+			break;
 	}
-	return ERR_UNAVAILABLE;
+	if (err != OK) {
+		_delete_ctx();
+	}
+	return err;
 }
 
 Error HashingContext::update(const PackedByteArray &p_chunk) {
@@ -60,6 +79,8 @@ Error HashingContext::update(const PackedByteArray &p_chunk) {
 			return ((CryptoCore::SHA1Context *)ctx)->update(&r[0], len);
 		case HASH_SHA256:
 			return ((CryptoCore::SHA256Context *)ctx)->update(&r[0], len);
+		case HASH_XXH128:
+			return ((XXHash128 *)ctx)->update(&r[0], len);
 	}
 	return ERR_UNAVAILABLE;
 }
@@ -81,6 +102,10 @@ PackedByteArray HashingContext::finish() {
 			out.resize(32);
 			err = ((CryptoCore::SHA256Context *)ctx)->finish(out.ptrw());
 			break;
+		case HASH_XXH128:
+			out.resize(16);
+			err = ((XXHash128 *)ctx)->finish(out.ptrw());
+			break;
 	}
 	_delete_ctx();
 	ERR_FAIL_COND_V(err != OK, PackedByteArray());
@@ -99,6 +124,9 @@ void HashingContext::_create_ctx(HashType p_type) {
 		case HASH_SHA256:
 			ctx = memnew(CryptoCore::SHA256Context);
 			break;
+		case HASH_XXH128:
+			ctx = memnew(XXHash128);
+			break;
 		default:
 			ctx = nullptr;
 	}
@@ -115,17 +143,22 @@ void HashingContext::_delete_ctx() {
 		case HASH_SHA256:
 			memdelete((CryptoCore::SHA256Context *)ctx);
 			break;
+		case HASH_XXH128:
+			memdelete((XXHash128 *)ctx);
+			break;
 	}
 	ctx = nullptr;
 }
 
 void HashingContext::_bind_methods() {
+	ClassDB::bind_static_method("HashingContext", D_METHOD("hash_buffer", "data", "type"), &HashingContext::hash_buffer);
 	ClassDB::bind_method(D_METHOD("start", "type"), &HashingContext::start);
 	ClassDB::bind_method(D_METHOD("update", "chunk"), &HashingContext::update);
 	ClassDB::bind_method(D_METHOD("finish"), &HashingContext::finish);
 	BIND_ENUM_CONSTANT(HASH_MD5);
 	BIND_ENUM_CONSTANT(HASH_SHA1);
 	BIND_ENUM_CONSTANT(HASH_SHA256);
+	BIND_ENUM_CONSTANT(HASH_XXH128);
 }
 
 HashingContext::~HashingContext() {

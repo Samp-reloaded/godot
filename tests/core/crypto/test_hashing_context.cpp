@@ -33,6 +33,7 @@
 TEST_FORCE_LINK(test_hashing_context)
 
 #include "core/crypto/hashing_context.h"
+#include "core/io/content_hash.h"
 
 namespace TestHashingContext {
 
@@ -157,6 +158,82 @@ TEST_CASE("[HashingContext] Invalid use of finish") {
 			ctx.finish() == PackedByteArray(),
 			"Calling 'finish' before 'start' should return an empty byte array.");
 	ERR_PRINT_ON;
+}
+
+TEST_CASE("[HashingContext] XXH128 canonical vectors and context reuse") {
+	CHECK(int(HashingContext::HASH_MD5) == 0);
+	CHECK(int(HashingContext::HASH_SHA1) == 1);
+	CHECK(int(HashingContext::HASH_SHA256) == 2);
+	CHECK(int(HashingContext::HASH_XXH128) == 3);
+
+	CHECK(ContentHash::hex(HashingContext::hash_buffer(PackedByteArray(), HashingContext::HASH_XXH128)) == "99aa06d3014798d86001c324468d497f");
+	CHECK(ContentHash::hex(HashingContext::hash_buffer(String("abc").to_utf8_buffer(), HashingContext::HASH_XXH128)) == "06b05ab6733a618578af5f94892f3950");
+
+	HashingContext context;
+	REQUIRE(context.start(HashingContext::HASH_XXH128) == OK);
+	REQUIRE(context.update(String("a").to_utf8_buffer()) == OK);
+	REQUIRE(context.update(String("bc").to_utf8_buffer()) == OK);
+	CHECK(ContentHash::hex(context.finish()) == "06b05ab6733a618578af5f94892f3950");
+
+	REQUIRE(context.start(HashingContext::HASH_XXH128) == OK);
+	CHECK(ContentHash::hex(context.finish()) == "99aa06d3014798d86001c324468d497f");
+
+	REQUIRE(context.start(HashingContext::HASH_SHA256) == OK);
+	CHECK(ContentHash::hex(context.finish()) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+	CHECK(ContentHash::hex(HashingContext::hash_buffer(PackedByteArray(), HashingContext::HASH_SHA1)) == "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+}
+
+TEST_CASE("[HashingContext] XXH128 retains existing error semantics") {
+	HashingContext context;
+	REQUIRE(context.start(HashingContext::HASH_XXH128) == OK);
+	ERR_PRINT_OFF;
+	CHECK(context.start(HashingContext::HASH_MD5) == ERR_ALREADY_IN_USE);
+	CHECK(context.update(PackedByteArray()) == FAILED);
+	ERR_PRINT_ON;
+	REQUIRE(context.update(String("abc").to_utf8_buffer()) == OK);
+	CHECK(ContentHash::hex(context.finish()) == "06b05ab6733a618578af5f94892f3950");
+
+	ERR_PRINT_OFF;
+	CHECK(HashingContext::hash_buffer(String("abc").to_utf8_buffer(), static_cast<HashingContext::HashType>(99)).is_empty());
+	CHECK(context.start(static_cast<HashingContext::HashType>(99)) == ERR_UNAVAILABLE);
+	ERR_PRINT_ON;
+	REQUIRE(context.start(HashingContext::HASH_XXH128) == OK);
+	CHECK(ContentHash::hex(context.finish()) == "99aa06d3014798d86001c324468d497f");
+}
+
+TEST_CASE("[HashingContext] XXH128 streaming matches independent vectors across block sizes") {
+	struct Golden {
+		int size;
+		const char *digest;
+	};
+	const Golden vectors[] = {
+		{ 16, "72950631827607e2842812cc870dcae2" },
+		{ 17, "685bc458b37d057fc06e233df7729217" },
+		{ 128, "14792fc3af88dc6c05321a0b64d67b41" },
+		{ 129, "dd5e74ac6b45f54ebc30b63382b09a3b" },
+		{ 240, "65b5be86da5540e7c92b68e16f83bbb6" },
+		{ 241, "1da1cb61bcb8a2a102e8cd95421c6d02" },
+		{ 1024, "d0ac1f7b93bf57b9e5d78bafa45b2aa5" },
+		{ 65536, "f5e7bc5d3d8675bfaaae63800707a868" },
+		{ 65537, "0924e7a3a30e818770331d53d92bbc56" },
+	};
+	const int block_sizes[] = { 1, 17, 241, 4096, 65536 };
+	for (const Golden &golden : vectors) {
+		PackedByteArray data;
+		data.resize(golden.size);
+		for (int i = 0; i < golden.size; i++) {
+			data.set(i, uint8_t(i % 251));
+		}
+		CHECK(ContentHash::hex(HashingContext::hash_buffer(data, HashingContext::HASH_XXH128)) == golden.digest);
+		for (int block_size : block_sizes) {
+			HashingContext context;
+			REQUIRE(context.start(HashingContext::HASH_XXH128) == OK);
+			for (int offset = 0; offset < data.size(); offset += block_size) {
+				REQUIRE(context.update(data.slice(offset, MIN(offset + block_size, data.size()))) == OK);
+			}
+			CHECK(ContentHash::hex(context.finish()) == golden.digest);
+		}
+	}
 }
 
 } // namespace TestHashingContext
