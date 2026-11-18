@@ -37,6 +37,7 @@
 #include "core/math/audio_frame.h"
 #include "core/object/class_db.h"
 #include "core/os/os.h"
+#include "core/profiling/execution_detail_profile.h"
 #include "core/string/string_name.h"
 #include "core/templates/pair.h"
 #include "scene/scene_string_names.h"
@@ -1549,8 +1550,10 @@ void AudioServer::init() {
 }
 
 void AudioServer::update() {
+	GodotProfileExecutionZone("godot_lifecycle", "AudioServer::update_exact");
 #ifdef DEBUG_ENABLED
 	if (EngineDebugger::is_profiling(SNAME("servers"))) {
+		GodotProfileExecutionZone("godot_lifecycle", "AudioServer::debugger_collect_audio_profile");
 		// Driver time includes server time + effects times
 		// Server time includes effects times
 		uint64_t driver_time = AudioDriver::get_singleton()->get_profiling_time();
@@ -1596,47 +1599,69 @@ void AudioServer::update() {
 		EngineDebugger::profiler_add_frame_data("servers", values);
 	}
 
-	// Reset profiling times
-	for (int i = buses.size() - 1; i >= 0; i--) {
-		Bus *bus = buses[i];
-		if (bus->bypass) {
-			continue;
-		}
-
-		for (int j = 0; j < bus->effects.size(); j++) {
-			if (!bus->effects[j].enabled) {
+	{
+		GodotProfileExecutionZone("godot_lifecycle", "AudioServer::reset_debug_audio_profile");
+		// Reset profiling times
+		for (int i = buses.size() - 1; i >= 0; i--) {
+			Bus *bus = buses[i];
+			if (bus->bypass) {
 				continue;
 			}
 
-			bus->effects.write[j].prof_time = 0;
-		}
-	}
+			for (int j = 0; j < bus->effects.size(); j++) {
+				if (!bus->effects[j].enabled) {
+					continue;
+				}
 
-	AudioDriver::get_singleton()->reset_profiling_time();
-	prof_time.set(0);
+				bus->effects.write[j].prof_time = 0;
+			}
+		}
+
+		AudioDriver::get_singleton()->reset_profiling_time();
+		prof_time.set(0);
+	}
 #endif
 
-	for (CallbackItem *ci : update_callback_list) {
-		ci->callback(ci->userdata);
+	{
+		GodotProfileExecutionZone("godot_lifecycle", "AudioServer::dispatch_update_callbacks");
+		for (CallbackItem *ci : update_callback_list) {
+			ci->callback(ci->userdata);
+		}
 	}
 
 	_cleanup_lists();
 }
 
 void AudioServer::_cleanup_lists() {
-	mix_callback_list.maybe_cleanup();
-	update_callback_list.maybe_cleanup();
-	listener_changed_callback_list.maybe_cleanup();
-	playback_list.maybe_cleanup();
-	for (AudioStreamPlaybackBusDetails *bus_details : bus_details_graveyard_frame_old) {
-		bus_details_graveyard_frame_old.erase(bus_details, [](AudioStreamPlaybackBusDetails *d) { delete d; });
+	GodotProfileExecutionZone("godot_lifecycle", "AudioServer::cleanup_lists");
+	{
+		GodotProfileExecutionZone("godot_lifecycle", "AudioServer::reclaim_callbacks");
+		mix_callback_list.maybe_cleanup();
+		update_callback_list.maybe_cleanup();
+		listener_changed_callback_list.maybe_cleanup();
 	}
-	for (AudioStreamPlaybackBusDetails *bus_details : bus_details_graveyard) {
-		bus_details_graveyard_frame_old.insert(bus_details);
-		bus_details_graveyard.erase(bus_details);
+	{
+		GodotProfileExecutionZone("godot_lifecycle", "AudioServer::reclaim_playbacks");
+		playback_list.maybe_cleanup();
 	}
-	bus_details_graveyard.maybe_cleanup();
-	bus_details_graveyard_frame_old.maybe_cleanup();
+	{
+		GodotProfileExecutionZone("godot_lifecycle", "AudioServer::retire_old_bus_details");
+		for (AudioStreamPlaybackBusDetails *bus_details : bus_details_graveyard_frame_old) {
+			bus_details_graveyard_frame_old.erase(bus_details, [](AudioStreamPlaybackBusDetails *d) { delete d; });
+		}
+	}
+	{
+		GodotProfileExecutionZone("godot_lifecycle", "AudioServer::rotate_bus_details");
+		for (AudioStreamPlaybackBusDetails *bus_details : bus_details_graveyard) {
+			bus_details_graveyard_frame_old.insert(bus_details);
+			bus_details_graveyard.erase(bus_details);
+		}
+	}
+	{
+		GodotProfileExecutionZone("godot_lifecycle", "AudioServer::reclaim_bus_details");
+		bus_details_graveyard.maybe_cleanup();
+		bus_details_graveyard_frame_old.maybe_cleanup();
+	}
 }
 
 void AudioServer::load_default_bus_layout() {

@@ -30,6 +30,8 @@
 
 #include "jolt_physics_server_3d.h"
 
+#include "core/profiling/execution_detail_profile.h"
+
 #include "joints/jolt_cone_twist_joint_3d.h"
 #include "joints/jolt_generic_6dof_joint_3d.h"
 #include "joints/jolt_hinge_joint_3d.h"
@@ -1582,6 +1584,7 @@ bool JoltPhysicsServer3D::joint_is_disabled_collisions_between_bodies(RID p_join
 }
 
 void JoltPhysicsServer3D::free_rid(RID p_rid) {
+	GodotProfileExecutionZone("godot_jolt_queries", "JoltPhysicsServer3D::free_rid_execute");
 	if (JoltShape3D *shape = shape_owner.get_or_null(p_rid)) {
 		free_shape(shape);
 	} else if (JoltBody3D *body = body_owner.get_or_null(p_rid)) {
@@ -1621,6 +1624,7 @@ void JoltPhysicsServer3D::finish() {
 }
 
 void JoltPhysicsServer3D::step(real_t p_step) {
+	GodotProfileZone("JoltServer/step");
 	if (!active) {
 		return;
 	}
@@ -1635,6 +1639,7 @@ void JoltPhysicsServer3D::step(real_t p_step) {
 }
 
 void JoltPhysicsServer3D::sync() {
+	GodotProfileZone("JoltServer/sync");
 	doing_sync = true;
 }
 
@@ -1643,6 +1648,7 @@ void JoltPhysicsServer3D::end_sync() {
 }
 
 void JoltPhysicsServer3D::flush_queries() {
+	GodotProfileZone("JoltServer/flush_queries");
 	if (!active) {
 		return;
 	}

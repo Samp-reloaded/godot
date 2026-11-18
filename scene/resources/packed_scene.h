@@ -212,6 +212,12 @@ public:
 	Ref<Resource> get_sub_resource(const String &p_path);
 	Vector<Ref<Resource>> get_sub_resources();
 
+	// Narrow, value-only canonical world topology. These helpers never instantiate nodes.
+	Error set_canonical_topology_descriptor(const PackedInt32Array &p_parents, const PackedStringArray &p_names,
+			const PackedInt32Array &p_kinds, const Array &p_transforms, const PackedByteArray &p_visible,
+			const PackedStringArray &p_metadata);
+	Dictionary get_canonical_topology_descriptor() const;
+
 	//build API
 
 	int add_name(const StringName &p_name);

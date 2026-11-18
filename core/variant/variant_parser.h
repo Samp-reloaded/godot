@@ -46,6 +46,7 @@ public:
 
 	protected:
 		bool readahead_enabled = true;
+		uint32_t get_buffered_character_count() const { return readahead_pointer < readahead_filled ? readahead_filled - readahead_pointer : 0; }
 		virtual uint32_t _read_buffer(char32_t *p_buffer, uint32_t p_num_chars) = 0;
 		virtual bool _is_eof() const = 0;
 
@@ -67,6 +68,7 @@ public:
 	public:
 		Ref<FileAccess> f;
 
+		uint64_t get_position() const;
 		virtual bool is_utf8() const override;
 
 		StreamFile(bool p_readahead_enabled = true) { readahead_enabled = p_readahead_enabled; }

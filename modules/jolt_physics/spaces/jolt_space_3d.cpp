@@ -30,6 +30,9 @@
 
 #include "jolt_space_3d.h"
 
+#include "core/profiling/execution_detail_profile.h"
+#include "core/profiling/profiling.h"
+
 #include "../joints/jolt_joint_3d.h"
 #include "../jolt_physics_server_3d.h"
 #include "../jolt_project_settings.h"
@@ -64,6 +67,7 @@ constexpr double SPACE_DEFAULT_SOLVER_ITERATIONS = 8;
 } // namespace
 
 void JoltSpace3D::_pre_step(float p_step) {
+	GodotProfileZone("Jolt/_pre_step");
 	flush_pending_objects();
 
 	while (needs_optimization_list.first()) {
@@ -97,6 +101,7 @@ void JoltSpace3D::_pre_step(float p_step) {
 }
 
 void JoltSpace3D::_post_step(float p_step) {
+	GodotProfileZone("Jolt/_post_step");
 	// We only want a listener during the step, as it will otherwise be called when pending bodies are flushed, which causes issues (e.g. GH-115322).
 	physics_system->SetBodyActivationListener(nullptr);
 
@@ -188,12 +193,21 @@ JoltSpace3D::~JoltSpace3D() {
 }
 
 void JoltSpace3D::step(float p_step) {
+	GodotProfileZone("Jolt/step");
 	stepping = true;
 	last_step = p_step;
 
 	_pre_step(p_step);
 
-	const JPH::EPhysicsUpdateError update_error = physics_system->Update(p_step, 1, temp_allocator, job_system);
+	JPH::EPhysicsUpdateError update_error;
+	{
+		GodotProfileExecutionZone("godot_jolt_jobs", "Jolt PhysicsSystem::Update");
+		update_error = physics_system->Update(p_step, 1, temp_allocator, job_system);
+	}
+#ifdef GODOT_USE_PERFETTO
+	TRACE_EVENT_INSTANT("godot_jolt_jobs", "Jolt simulation result", "active_rigid_bodies",
+			physics_system->GetNumActiveBodies(JPH::EBodyType::RigidBody), "error_flags", uint32_t(update_error));
+#endif
 
 	if ((update_error & JPH::EPhysicsUpdateError::ManifoldCacheFull) != JPH::EPhysicsUpdateError::None) {
 		WARN_PRINT_ONCE(vformat("Jolt Physics manifold cache exceeded capacity and contacts were ignored. "
@@ -222,16 +236,23 @@ void JoltSpace3D::step(float p_step) {
 }
 
 void JoltSpace3D::call_queries() {
-	while (body_call_queries_list.first()) {
-		JoltBody3D *body = body_call_queries_list.first()->self();
-		body_call_queries_list.remove(body_call_queries_list.first());
-		body->call_queries();
+	GodotProfileZone("Jolt/call_queries");
+	{
+		GodotProfileExecutionZone("godot_jolt_queries", "Jolt flush body callbacks");
+		while (body_call_queries_list.first()) {
+			JoltBody3D *body = body_call_queries_list.first()->self();
+			body_call_queries_list.remove(body_call_queries_list.first());
+			body->call_queries();
+		}
 	}
 
-	while (area_call_queries_list.first()) {
-		JoltArea3D *body = area_call_queries_list.first()->self();
-		area_call_queries_list.remove(area_call_queries_list.first());
-		body->call_queries();
+	{
+		GodotProfileExecutionZone("godot_jolt_queries", "Jolt flush area callbacks");
+		while (area_call_queries_list.first()) {
+			JoltArea3D *body = area_call_queries_list.first()->self();
+			area_call_queries_list.remove(area_call_queries_list.first());
+			body->call_queries();
+		}
 	}
 }
 
@@ -427,17 +448,23 @@ JPH::Body *JoltSpace3D::add_object(const JoltObject3D &p_object, const JPH::Soft
 }
 
 void JoltSpace3D::remove_object(const JPH::BodyID &p_jolt_id) {
+	GodotProfileExecutionZone("godot_jolt_queries", "JoltSpace3D::remove_object");
 	JPH::BodyInterface &body_iface = get_body_iface();
 
 	if (!pending_objects_sleeping.erase_unordered(p_jolt_id) && !pending_objects_awake.erase_unordered(p_jolt_id)) {
+		GodotProfileExecutionZone("godot_jolt_queries", "Jolt broadphase/RemoveBody");
 		body_iface.RemoveBody(p_jolt_id);
 	}
 
-	body_iface.DestroyBody(p_jolt_id);
+	{
+		GodotProfileExecutionZone("godot_jolt_queries", "Jolt body/DestroyBody");
+		body_iface.DestroyBody(p_jolt_id);
+	}
 
 	// If we're never going to step this space, like in the editor viewport, we need to manually clean up Jolt's broad phase instead, otherwise performance can degrade when doing things like switching scenes.
 	// We'll never actually have zero bodies in any space though, since we always have the default area, so we check if there's one or fewer left instead.
 	if (!JoltPhysicsServer3D::get_singleton()->is_active() && physics_system->GetNumBodies() <= 1) {
+		GodotProfileExecutionZone("godot_jolt_queries", "Jolt broadphase/OptimizeBroadPhase");
 		physics_system->OptimizeBroadPhase();
 	}
 }
@@ -446,6 +473,7 @@ void JoltSpace3D::flush_pending_objects() {
 	if (pending_objects_sleeping.is_empty() && pending_objects_awake.is_empty()) {
 		return;
 	}
+	GodotProfileExecutionZone("godot_jolt_queries", "Jolt broadphase/flush_pending_objects");
 
 	// We only care about locking within this method, because it's called when performing queries, which aren't covered by `PhysicsServer3DWrapMT`.
 	MutexLock pending_objects_lock(pending_objects_mutex);

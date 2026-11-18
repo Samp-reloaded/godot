@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "nav_map_builder_3d.h"
+#include "core/profiling/execution_detail_profile.h"
 
 #include "../nav_link_3d.h"
 #include "nav_map_iteration_3d.h"
@@ -52,6 +53,11 @@ PointKey NavMapBuilder3D::get_point_key(const Vector3 &p_pos, const Vector3 &p_c
 }
 
 void NavMapBuilder3D::build_navmap_iteration(NavMapIterationBuild3D &r_build) {
+#ifdef GODOT_USE_PERFETTO
+	TRACE_EVENT("godot_navigation", "NavMapBuilder3D::build_navmap_iteration", "map_rid", r_build.map_iteration->profile_map_rid,
+			"map_iteration", r_build.map_iteration->profile_iteration,
+			"regions", r_build.map_iteration->region_iterations.size(), "links", r_build.map_iteration->link_iterations.size());
+#endif
 	PerformanceData &performance_data = r_build.performance_data;
 
 	performance_data.pm_polygon_count = 0;
@@ -74,6 +80,7 @@ void NavMapBuilder3D::build_navmap_iteration(NavMapIterationBuild3D &r_build) {
 }
 
 void NavMapBuilder3D::_build_step_gather_region_polygons(NavMapIterationBuild3D &r_build) {
+	GodotProfileExecutionZone("godot_navigation", "NavMapBuilder3D::_build_step_gather_region_polygons");
 	PerformanceData &performance_data = r_build.performance_data;
 	NavMapIteration3D *map_iteration = r_build.map_iteration;
 
@@ -98,9 +105,12 @@ void NavMapBuilder3D::_build_step_gather_region_polygons(NavMapIterationBuild3D 
 
 	performance_data.pm_polygon_count = polygon_count;
 	r_build.polygon_count = polygon_count;
+	GodotProfileExecutionZone("godot_navigation", "NavMapBuilder3D::build_polygon_index");
+	map_iteration->polygon_index.build(*map_iteration, polygon_count);
 }
 
 void NavMapBuilder3D::_build_step_find_edge_connection_pairs(NavMapIterationBuild3D &r_build) {
+	GodotProfileExecutionZone("godot_navigation", "NavMapBuilder3D::_build_step_find_edge_connection_pairs");
 	PerformanceData &performance_data = r_build.performance_data;
 	NavMapIteration3D *map_iteration = r_build.map_iteration;
 	int polygon_count = r_build.polygon_count;
@@ -188,6 +198,7 @@ void NavMapBuilder3D::_build_step_merge_edge_connection_pairs(NavMapIterationBui
 }
 
 void NavMapBuilder3D::_build_step_edge_connection_margin_connections(NavMapIterationBuild3D &r_build) {
+	GodotProfileExecutionZone("godot_navigation", "NavMapBuilder3D::_build_step_edge_connection_margin_connections");
 	PerformanceData &performance_data = r_build.performance_data;
 	NavMapIteration3D *map_iteration = r_build.map_iteration;
 
@@ -397,34 +408,27 @@ void NavMapBuilder3D::_build_update_map_iteration(NavMapIterationBuild3D &r_buil
 
 	map_iteration->navmesh_polygon_count = r_build.polygon_count;
 
-	uint32_t navmesh_polygon_count = r_build.polygon_count;
-	uint32_t total_polygon_count = navmesh_polygon_count;
+	const uint32_t total_polygon_count = r_build.polygon_count;
+	AHashMap<const Polygon *, uint32_t> &polygon_ids = map_iteration->polygon_ids;
+	polygon_ids.reserve(total_polygon_count);
+	uint32_t polygon_id = 0;
+	for (const Ref<NavRegionIteration3D> &region : map_iteration->region_iterations) {
+		for (const Polygon &polygon : region->get_navmesh_polygons()) {
+			polygon_ids[&polygon] = polygon_id++;
+		}
+	}
+	for (const Polygon &polygon : map_iteration->navlink_polygons) {
+		polygon_ids[&polygon] = polygon_id++;
+	}
+	DEV_ASSERT(polygon_ids.size() == total_polygon_count);
 
 	map_iteration->path_query_slots_mutex.lock();
 	for (NavMeshQueries3D::PathQuerySlot &p_path_query_slot : map_iteration->path_query_slots) {
 		p_path_query_slot.traversable_polys.clear();
-		p_path_query_slot.traversable_polys.reserve(navmesh_polygon_count * 0.25);
+		p_path_query_slot.traversable_polys.reserve(total_polygon_count / 4);
+		p_path_query_slot.touched_polygons.clear();
 		p_path_query_slot.path_corridor.clear();
-
 		p_path_query_slot.path_corridor.resize(total_polygon_count);
-
-		p_path_query_slot.poly_to_id.clear();
-		p_path_query_slot.poly_to_id.reserve(total_polygon_count);
-
-		int polygon_id = 0;
-		for (Ref<NavRegionIteration3D> &region : map_iteration->region_iterations) {
-			for (const Polygon &polygon : region->navmesh_polygons) {
-				p_path_query_slot.poly_to_id[&polygon] = polygon_id;
-				polygon_id++;
-			}
-		}
-
-		for (const Polygon &polygon : map_iteration->navlink_polygons) {
-			p_path_query_slot.poly_to_id[&polygon] = polygon_id;
-			polygon_id++;
-		}
-
-		DEV_ASSERT(p_path_query_slot.path_corridor.size() == p_path_query_slot.poly_to_id.size());
 	}
 
 	map_iteration->path_query_slots_mutex.unlock();

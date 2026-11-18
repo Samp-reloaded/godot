@@ -33,6 +33,7 @@
 #include "core/config/engine.h"
 #include "core/object/callable_mp.h"
 #include "core/object/class_db.h"
+#include "core/profiling/execution_detail_profile.h"
 #include "scene/resources/physics_material.h"
 
 void RigidBody3D::_body_enter_tree(ObjectID p_id) {
@@ -147,6 +148,7 @@ struct _RigidBodyInOut {
 };
 
 void RigidBody3D::_sync_body_state(PhysicsDirectBodyState3D *p_state) {
+	GodotProfileExecutionZone("godot_jolt_queries", "RigidBody3D::sync_physics_state");
 	Transform3D new_transform = p_state->get_transform();
 	if (likely(new_transform != get_global_transform())) {
 		set_ignore_transform_notification(true);
@@ -168,13 +170,17 @@ void RigidBody3D::_sync_body_state(PhysicsDirectBodyState3D *p_state) {
 }
 
 void RigidBody3D::_body_state_changed(PhysicsDirectBodyState3D *p_state) {
+	GodotProfileExecutionZone("godot_jolt_queries", "RigidBody3D::body_state_changed");
 	lock_callback();
 
-	if (GDVIRTUAL_IS_OVERRIDDEN(_integrate_forces)) {
+	if (integrate_forces_callback_enabled && GDVIRTUAL_IS_OVERRIDDEN(_integrate_forces)) {
 		_sync_body_state(p_state);
 
 		Transform3D old_transform = get_global_transform();
-		GDVIRTUAL_CALL(_integrate_forces, p_state);
+		{
+			GodotProfileExecutionZone("godot_jolt_queries", "RigidBody3D::integrate_forces_callback");
+			GDVIRTUAL_CALL(_integrate_forces, p_state);
+		}
 		Transform3D new_transform = get_global_transform();
 
 		if (new_transform != old_transform) {
@@ -187,6 +193,7 @@ void RigidBody3D::_body_state_changed(PhysicsDirectBodyState3D *p_state) {
 	_on_transform_changed();
 
 	if (contact_monitor) {
+		GodotProfileExecutionZone("godot_jolt_queries", "RigidBody3D::dispatch_contact_monitor");
 		contact_monitor->locked = true;
 
 		//untag all
@@ -510,6 +517,14 @@ bool RigidBody3D::is_using_custom_integrator() {
 	return custom_integrator;
 }
 
+void RigidBody3D::set_integrate_forces_callback_enabled(bool p_enabled) {
+	integrate_forces_callback_enabled = p_enabled;
+}
+
+bool RigidBody3D::is_integrate_forces_callback_enabled() const {
+	return integrate_forces_callback_enabled;
+}
+
 void RigidBody3D::set_sleeping(bool p_sleeping) {
 	sleeping = p_sleeping;
 	PhysicsServer3D::get_singleton()->body_set_state(get_rid(), PhysicsServer3D::BODY_STATE_SLEEPING, sleeping);
@@ -723,6 +738,8 @@ void RigidBody3D::_bind_methods() {
 
 	ClassDB::bind_method(D_METHOD("set_use_custom_integrator", "enable"), &RigidBody3D::set_use_custom_integrator);
 	ClassDB::bind_method(D_METHOD("is_using_custom_integrator"), &RigidBody3D::is_using_custom_integrator);
+	ClassDB::bind_method(D_METHOD("set_integrate_forces_callback_enabled", "enabled"), &RigidBody3D::set_integrate_forces_callback_enabled);
+	ClassDB::bind_method(D_METHOD("is_integrate_forces_callback_enabled"), &RigidBody3D::is_integrate_forces_callback_enabled);
 
 	ClassDB::bind_method(D_METHOD("set_contact_monitor", "enabled"), &RigidBody3D::set_contact_monitor);
 	ClassDB::bind_method(D_METHOD("is_contact_monitor_enabled"), &RigidBody3D::is_contact_monitor_enabled);

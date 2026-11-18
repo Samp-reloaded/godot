@@ -73,8 +73,7 @@ private:
 	HashMap<String, ExtResource> ext_resources;
 	HashMap<String, Ref<Resource>> int_resources;
 
-	int resources_total = 0;
-	int resource_current = 0;
+	uint64_t progress_file_length = 0;
 
 	String resource_type;
 	String script_class;
@@ -98,7 +97,7 @@ private:
 
 	Error _parse_sub_resource(VariantParser::Stream *p_stream, Ref<Resource> &r_res, int &line, String &r_err_str);
 	Error _parse_ext_resource(VariantParser::Stream *p_stream, Ref<Resource> &r_res, int &line, String &r_err_str);
-	void _count_resources();
+	void _update_progress();
 
 	struct DummyReadData {
 		bool no_placeholders = false;
@@ -130,8 +129,6 @@ public:
 	Ref<Resource> get_resource();
 	Error load();
 	Error set_uid(Ref<FileAccess> p_f, ResourceUID::ID p_uid);
-	int get_stage() const;
-	int get_stage_count() const;
 	void set_translation_remapped(bool p_remapped);
 
 	void open(Ref<FileAccess> p_f, bool p_skip_first_tag = false);

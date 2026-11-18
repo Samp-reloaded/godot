@@ -41,6 +41,8 @@ STATIC_ASSERT_INCOMPLETE_TYPE(class, RenderingServer);
 #include "core/object/class_db.h"
 #include "core/object/worker_thread_pool.h"
 #include "core/os/os.h"
+#include "core/profiling/execution_detail_profile.h"
+#include "core/profiling/scene_process_profile.h"
 #include "core/profiling/profiling.h"
 #include "scene/animation/tween.h"
 #include "scene/debugger/scene_debugger.h"
@@ -198,6 +200,7 @@ void SceneTree::remove_from_group(const StringName &p_group, Node *p_node) {
 }
 
 void SceneTree::flush_transform_notifications() {
+	GodotProfileExecutionZone("godot_scene_callbacks", "SceneTree::flush_transform_notifications");
 	_THREAD_SAFE_METHOD_
 
 	SelfList<Node> *n = xform_change_list.first();
@@ -318,6 +321,7 @@ void SceneTree::_flush_accessibility_changes() {
 }
 
 void SceneTree::_flush_ugc() {
+	GodotProfileExecutionZone("godot_scene_callbacks", "SceneTree::_flush_ugc");
 	ugc_locked = true;
 
 	while (unique_group_calls.size()) {
@@ -359,6 +363,7 @@ RequiredResult<Window> SceneTree::get_root() const {
 }
 
 void SceneTree::call_group_flagsp(uint32_t p_call_flags, const StringName &p_group, const StringName &p_function, const Variant **p_args, int p_argcount) {
+	GodotProfileExecutionZone("godot_scene_callbacks", "SceneTree::call_group_flagsp");
 	Vector<Node *> nodes_copy;
 
 	{
@@ -452,6 +457,7 @@ void SceneTree::call_group_flagsp(uint32_t p_call_flags, const StringName &p_gro
 }
 
 void SceneTree::notify_group_flags(uint32_t p_call_flags, const StringName &p_group, int p_notification) {
+	GodotProfileExecutionZone("godot_scene_callbacks", "SceneTree::notify_group_flags");
 	Vector<Node *> nodes_copy;
 	{
 		_THREAD_SAFE_METHOD_
@@ -1175,6 +1181,7 @@ bool SceneTree::is_suspended() const {
 }
 
 void SceneTree::_process_group(ProcessGroup *p_group, bool p_physics) {
+	GodotProfileExecutionZone("godot_scene_callbacks", "SceneTree::_process_group");
 	// When reading this function, keep in mind that this code must work in a way where
 	// if any node is removed, this needs to continue working.
 
@@ -1187,47 +1194,57 @@ void SceneTree::_process_group(ProcessGroup *p_group, bool p_physics) {
 
 	if (p_physics) {
 		if (p_group->physics_node_order_dirty) {
+			GodotProfileExecutionZone("godot_scene_callbacks", "SceneTree::_process_group/sort_physics");
 			nodes.sort_custom<Node::ComparatorWithPhysicsPriority>();
 			p_group->physics_node_order_dirty = false;
 		}
 	} else {
 		if (p_group->node_order_dirty) {
+			GodotProfileExecutionZone("godot_scene_callbacks", "SceneTree::_process_group/sort_idle");
 			nodes.sort_custom<Node::ComparatorWithPriority>();
 			p_group->node_order_dirty = false;
 		}
 	}
 
-	// Make a copy, so if nodes are added/removed from process, this does not break
-	Vector<Node *> nodes_copy = nodes;
+	{
+		GodotProfileExecutionZone("godot_scene_callbacks", "SceneTree::_process_group/dispatch");
+		GodotProfileSceneProcess(p_physics);
+		// Make a copy, so if nodes are added/removed from process, this does not break
+		Vector<Node *> nodes_copy = nodes;
 
-	uint32_t node_count = nodes_copy.size();
-	Node **nodes_ptr = (Node **)nodes_copy.ptr(); // Force cast, pointer will not change.
+		uint32_t node_count = nodes_copy.size();
+		Node **nodes_ptr = (Node **)nodes_copy.ptr(); // Force cast, pointer will not change.
 
-	for (uint32_t i = 0; i < node_count; i++) {
-		Node *n = nodes_ptr[i];
-		if (nodes_removed_on_group_call.has(n)) {
-			// Node may have been removed during process, skip it.
-			// Keep in mind removals can only happen on the main thread.
-			continue;
-		}
-
-		if (!n->can_process() || !n->is_inside_tree()) {
-			continue;
-		}
-
-		if (p_physics) {
-			if (n->is_physics_processing_internal()) {
-				n->notification(Node::NOTIFICATION_INTERNAL_PHYSICS_PROCESS);
+		for (uint32_t i = 0; i < node_count; i++) {
+			Node *n = nodes_ptr[i];
+			if (nodes_removed_on_group_call.has(n)) {
+				// Node may have been removed during process, skip it.
+				// Keep in mind removals can only happen on the main thread.
+				continue;
 			}
-			if (n->is_physics_processing()) {
-				n->notification(Node::NOTIFICATION_PHYSICS_PROCESS);
+
+			if (!n->can_process() || !n->is_inside_tree()) {
+				continue;
 			}
-		} else {
-			if (n->is_processing_internal()) {
-				n->notification(Node::NOTIFICATION_INTERNAL_PROCESS);
-			}
-			if (n->is_processing()) {
-				n->notification(Node::NOTIFICATION_PROCESS);
+
+			if (p_physics) {
+				if (n->is_physics_processing_internal()) {
+					n->notification(Node::NOTIFICATION_INTERNAL_PHYSICS_PROCESS);
+				}
+				if (n->is_physics_processing()) {
+					GodotProfileSceneProcessTarget(n);
+					n->notification(Node::NOTIFICATION_PHYSICS_PROCESS);
+					GodotProfileSceneProcessTarget(nullptr);
+				}
+			} else {
+				if (n->is_processing_internal()) {
+					n->notification(Node::NOTIFICATION_INTERNAL_PROCESS);
+				}
+				if (n->is_processing()) {
+					GodotProfileSceneProcessTarget(n);
+					n->notification(Node::NOTIFICATION_PROCESS);
+					GodotProfileSceneProcessTarget(nullptr);
+				}
 			}
 		}
 	}
@@ -1242,6 +1259,7 @@ void SceneTree::_process_groups_thread(uint32_t p_index, bool p_physics) {
 }
 
 void SceneTree::_process(bool p_physics) {
+	GodotProfileExecutionZone("godot_scene_callbacks", "SceneTree::_process");
 	if (process_groups_dirty) {
 		{
 			// First, remove dirty groups.
@@ -1624,11 +1642,13 @@ Vector<Node *> SceneTree::get_nodes_in_group(const StringName &p_group) {
 }
 
 void SceneTree::_flush_delete_queue() {
+	GodotProfileExecutionZone("godot_lifecycle", "SceneTree::_flush_delete_queue");
 	_THREAD_SAFE_METHOD_
 
 	while (delete_queue.size()) {
 		Object *obj = ObjectDB::get_instance(delete_queue.front()->get());
 		if (obj) {
+			GodotProfileExecutionZone("godot_lifecycle", "SceneTree::free_queued_object");
 			memdelete(obj);
 		}
 		delete_queue.pop_front();

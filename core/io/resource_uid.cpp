@@ -111,16 +111,21 @@ ResourceUID::ID ResourceUID::text_to_id(const String &p_text) const {
 }
 
 ResourceUID::ID ResourceUID::create_id() {
+	MutexLock lock(mutex);
 	// mbedTLS may not be fully initialized when the ResourceUID is created, so we
 	// need to lazily instantiate the random number generator.
 	if (crypto == nullptr) {
-		crypto = memnew(CryptoCore::RandomGenerator);
-		((CryptoCore::RandomGenerator *)crypto)->init();
+		CryptoCore::RandomGenerator *generator = memnew(CryptoCore::RandomGenerator);
+		const Error err = generator->init();
+		if (err != OK) {
+			memdelete(generator);
+			return INVALID_ID;
+		}
+		crypto = generator;
 	}
 
 	while (true) {
 		ID id = INVALID_ID;
-		MutexLock lock(mutex);
 		Error err = ((CryptoCore::RandomGenerator *)crypto)->get_random_bytes((uint8_t *)&id, sizeof(id));
 		ERR_FAIL_COND_V(err != OK, INVALID_ID);
 		id &= 0x7FFFFFFFFFFFFFFF;

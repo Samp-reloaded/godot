@@ -48,6 +48,42 @@ static void static_test(void *p_arg) {
 static void static_callable_test() {
 	counter[0].sub(2);
 }
+
+TEST_CASE("[WorkerThreadPool] Native batch publishes independent IDs before execution") {
+	struct Probe {
+		WorkerThreadPool::TaskID task_id = WorkerThreadPool::INVALID_TASK_ID;
+		SafeNumeric<WorkerThreadPool::TaskID> observed_id;
+		SafeNumeric<int> calls;
+	};
+	const auto run_task = +[](void *p_probe) {
+		Probe &probe = *static_cast<Probe *>(p_probe);
+		probe.observed_id.set(probe.task_id);
+		probe.calls.increment();
+	};
+
+	WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
+	for (uint32_t count : { 3u, 40u }) {
+		LocalVector<Probe> probes;
+		probes.resize(count);
+		LocalVector<WorkerThreadPool::NativeTaskSubmission> submissions;
+		submissions.resize_uninitialized(count);
+		for (uint32_t i = 0; i < count; i++) {
+			submissions[i] = { &probes[i], &probes[i].task_id };
+		}
+		pool->add_native_tasks(run_task, submissions, true);
+		for (uint32_t i = count; i > 0; i--) {
+			CHECK(pool->wait_for_task_completion(probes[i - 1].task_id) == OK);
+		}
+		for (uint32_t i = 0; i < count; i++) {
+			CHECK(probes[i].calls.get() == 1);
+			CHECK(probes[i].observed_id.get() == probes[i].task_id);
+			if (i > 0) {
+				CHECK(probes[i - 1].task_id < probes[i].task_id);
+			}
+		}
+	}
+}
+
 TEST_CASE("[WorkerThreadPool] Process threads using individual tasks") {
 	for (int iterations = 0; iterations < 500; iterations++) {
 		const int count = Math::pow(2.0f, Math::random(0.0f, 5.0f));

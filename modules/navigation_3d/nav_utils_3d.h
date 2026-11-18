@@ -122,7 +122,7 @@ struct NavigationPoly {
 	/// The entry position of this poly.
 	Vector3 entry;
 	/// The distance traveled until now (g cost).
-	real_t traveled_distance = 0.0;
+	real_t traveled_distance = FLT_MAX;
 	/// The distance to the destination (h cost).
 	real_t distance_to_destination = 0.0;
 

@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "nav_map_3d.h"
+#include "core/profiling/execution_detail_profile.h"
 
 #include "3d/nav_map_builder_3d.h"
 #include "3d/nav_mesh_queries_3d.h"
@@ -151,7 +152,17 @@ void NavMap3D::query_path(NavMeshQueries3D::NavMeshPathQueryTask3D &p_query_task
 
 	GET_MAP_ITERATION();
 
-	map_iteration.path_query_slots_semaphore.wait();
+#ifdef GODOT_USE_PERFETTO
+	TRACE_EVENT("godot_navigation", "NavMap3D::query_path", "map_rid", map_iteration.profile_map_rid,
+			"map_iteration", map_iteration.profile_iteration);
+#endif
+	{
+#ifdef GODOT_USE_PERFETTO
+		TRACE_EVENT("godot_navigation", "NavMap3D::wait_for_query_slot", "map_rid", map_iteration.profile_map_rid,
+				"map_iteration", map_iteration.profile_iteration);
+#endif
+		map_iteration.path_query_slots_semaphore.wait();
+	}
 
 	map_iteration.path_query_slots_mutex.lock();
 	for (NavMeshQueries3D::PathQuerySlot &p_path_query_slot : map_iteration.path_query_slots) {
@@ -339,15 +350,30 @@ void NavMap3D::_build_iteration() {
 	if (!iteration_dirty || iteration_building || iteration_ready) {
 		return;
 	}
+#ifdef GODOT_USE_PERFETTO
+	TRACE_EVENT("godot_navigation", "NavMap3D::_build_iteration", "map_rid", get_self().get_id(),
+			"map_iteration", iteration_id, "next_iteration", iteration_id % UINT32_MAX + 1,
+			"async", use_async_iterations, "regions", regions.size(), "links", links.size());
+#endif
 
 	// Get the next free iteration slot that should be potentially unused.
+#ifdef GODOT_USE_PERFETTO
+	TRACE_EVENT_BEGIN("godot_navigation", "NavMap3D::wait_for_build_slot_lock", "map_rid", get_self().get_id());
+#endif
 	iteration_slot_rwlock.read_lock();
+#ifdef GODOT_USE_PERFETTO
+	TRACE_EVENT_END("godot_navigation");
+#endif
 	NavMapIteration3D &next_map_iteration = iteration_slots[(iteration_slot_index + 1) % 2];
 	// Check if the iteration slot is truly free or still used by an external thread.
 	bool iteration_is_free = next_map_iteration.users.get() == 0;
 	iteration_slot_rwlock.read_unlock();
 
 	if (!iteration_is_free) {
+#ifdef GODOT_USE_PERFETTO
+		TRACE_EVENT_INSTANT("godot_navigation", "NavMap3D::build_deferred_readers", "map_rid", get_self().get_id(),
+				"map_iteration", iteration_id, "retained_iteration", next_map_iteration.profile_iteration);
+#endif
 		// A long running pathfinding thread or something is still reading
 		// from this older iteration and needs to finish first.
 		// Return and wait for the next sync cycle to check again.
@@ -371,6 +397,10 @@ void NavMap3D::_build_iteration() {
 	iteration_build.link_connection_radius = get_link_connection_radius();
 
 	next_map_iteration.clear();
+#ifdef GODOT_USE_PERFETTO
+	next_map_iteration.profile_map_rid = get_self().get_id();
+	next_map_iteration.profile_iteration = iteration_id % UINT32_MAX + 1;
+#endif
 
 	next_map_iteration.region_iterations.resize(regions.size());
 	next_map_iteration.link_iterations.resize(links.size());
@@ -394,6 +424,10 @@ void NavMap3D::_build_iteration() {
 
 	if (use_async_iterations) {
 		iteration_build_thread_task_id = WorkerThreadPool::get_singleton()->add_native_task(&NavMap3D::_build_iteration_threaded, &iteration_build, true, SNAME("NavMapBuilder3D"));
+#ifdef GODOT_USE_PERFETTO
+		TRACE_EVENT_INSTANT("godot_navigation", "NavMap3D::build_queued", "map_rid", next_map_iteration.profile_map_rid,
+				"map_iteration", next_map_iteration.profile_iteration, "task_id", iteration_build_thread_task_id);
+#endif
 	} else {
 		NavMapBuilder3D::build_navmap_iteration(iteration_build);
 
@@ -412,6 +446,11 @@ void NavMap3D::_sync_iteration() {
 	if (iteration_building || !iteration_ready) {
 		return;
 	}
+#ifdef GODOT_USE_PERFETTO
+	TRACE_EVENT("godot_navigation", "NavMap3D::_sync_iteration", "map_rid", get_self().get_id(),
+			"map_iteration", iteration_id % UINT32_MAX + 1,
+			"polygons", iteration_build.performance_data.pm_polygon_count);
+#endif
 
 	performance_data.pm_edge_connection_count = iteration_build.performance_data.pm_edge_connection_count;
 	performance_data.pm_edge_free_count = iteration_build.performance_data.pm_edge_free_count;
@@ -419,7 +458,14 @@ void NavMap3D::_sync_iteration() {
 	iteration_id = iteration_id % UINT32_MAX + 1;
 
 	// Finally ping-pong switch the iteration slot.
+#ifdef GODOT_USE_PERFETTO
+	TRACE_EVENT_BEGIN("godot_navigation", "NavMap3D::wait_for_publish_slot_lock", "map_rid", get_self().get_id(),
+			"map_iteration", iteration_id);
+#endif
 	iteration_slot_rwlock.write_lock();
+#ifdef GODOT_USE_PERFETTO
+	TRACE_EVENT_END("godot_navigation");
+#endif
 	uint32_t next_iteration_slot_index = (iteration_slot_index + 1) % 2;
 	iteration_slot_index = next_iteration_slot_index;
 	iteration_slot_rwlock.write_unlock();
@@ -428,6 +474,12 @@ void NavMap3D::_sync_iteration() {
 }
 
 void NavMap3D::sync() {
+#ifdef GODOT_USE_PERFETTO
+	TRACE_EVENT("godot_navigation", "NavMap3D::sync", "map_rid", get_self().get_id(),
+			"map_iteration", iteration_id, "settings_dirty", map_settings_dirty, "iteration_dirty", iteration_dirty,
+			"build_in_progress", iteration_building, "iteration_ready", iteration_ready,
+			"regions", regions.size(), "links", links.size(), "agents", agents.size(), "obstacles", obstacles.size());
+#endif
 	// Performance Monitor.
 	performance_data.pm_region_count = regions.size();
 	performance_data.pm_agent_count = agents.size();
@@ -443,7 +495,13 @@ void NavMap3D::sync() {
 	}
 	if (use_async_iterations && iteration_build_thread_task_id != WorkerThreadPool::INVALID_TASK_ID) {
 		if (WorkerThreadPool::get_singleton()->is_task_completed(iteration_build_thread_task_id)) {
-			WorkerThreadPool::get_singleton()->wait_for_task_completion(iteration_build_thread_task_id);
+			{
+#ifdef GODOT_USE_PERFETTO
+				TRACE_EVENT("godot_navigation", "NavMap3D::retire_build_task", "map_rid", get_self().get_id(),
+						"map_iteration", iteration_id % UINT32_MAX + 1, "task_id", iteration_build_thread_task_id);
+#endif
+				WorkerThreadPool::get_singleton()->wait_for_task_completion(iteration_build_thread_task_id);
+			}
 
 			iteration_build_thread_task_id = WorkerThreadPool::INVALID_TASK_ID;
 			iteration_building = false;
@@ -453,6 +511,10 @@ void NavMap3D::sync() {
 	if (iteration_ready) {
 		_sync_iteration();
 
+#ifdef GODOT_USE_PERFETTO
+		TRACE_EVENT("godot_navigation", "NavMap3D::emit_map_changed", "map_rid", get_self().get_id(),
+				"map_iteration", iteration_id);
+#endif
 		NavigationServer3D::get_singleton()->emit_signal(SNAME("map_changed"), get_self());
 	}
 
@@ -472,6 +534,7 @@ void NavMap3D::sync() {
 }
 
 void NavMap3D::_sync_avoidance() {
+	GodotProfileExecutionZone("godot_navigation", "NavMap3D::_sync_avoidance");
 	_sync_dirty_avoidance_update_requests();
 
 	if (obstacles_dirty || agents_dirty) {
@@ -608,6 +671,7 @@ void NavMap3D::compute_single_avoidance_step_3d(uint32_t index, NavAgent3D **age
 }
 
 void NavMap3D::step(double p_delta_time) {
+	GodotProfileExecutionZone("godot_navigation", "NavMap3D::step");
 	rvo_simulation_2d.setTimeStep(float(p_delta_time));
 	rvo_simulation_3d.setTimeStep(float(p_delta_time));
 
@@ -767,6 +831,7 @@ void NavMap3D::remove_obstacle_sync_dirty_request(SelfList<NavObstacle3D> *p_syn
 }
 
 void NavMap3D::_sync_dirty_map_update_requests() {
+	GodotProfileExecutionZone("godot_navigation", "NavMap3D::_sync_dirty_map_update_requests");
 	// If entire map settings changed make all regions dirty.
 	if (map_settings_dirty) {
 		for (NavRegion3D *region : regions) {
@@ -780,6 +845,10 @@ void NavMap3D::_sync_dirty_map_update_requests() {
 	for (SelfList<NavRegion3D> *element = sync_dirty_requests.regions.list.first(); element; element = element->next()) {
 		bool requires_map_update = element->self()->sync();
 		if (requires_map_update) {
+#ifdef GODOT_USE_PERFETTO
+			TRACE_EVENT_INSTANT("godot_navigation", "NavMap3D::region_changed", "map_rid", get_self().get_id(),
+					"map_iteration", iteration_id, "region_rid", element->self()->get_self().get_id());
+#endif
 			iteration_dirty = true;
 		}
 	}
@@ -790,6 +859,10 @@ void NavMap3D::_sync_dirty_map_update_requests() {
 	for (SelfList<NavLink3D> *element = sync_dirty_requests.links.list.first(); element; element = element->next()) {
 		bool requires_map_update = element->self()->sync();
 		if (requires_map_update) {
+#ifdef GODOT_USE_PERFETTO
+			TRACE_EVENT_INSTANT("godot_navigation", "NavMap3D::link_changed", "map_rid", get_self().get_id(),
+					"map_iteration", iteration_id, "link_rid", element->self()->get_self().get_id());
+#endif
 			iteration_dirty = true;
 		}
 	}
@@ -833,6 +906,7 @@ void NavMap3D::remove_region_async_thread_join_request(SelfList<NavRegion3D> *p_
 }
 
 void NavMap3D::_sync_async_tasks() {
+	GodotProfileExecutionZone("godot_navigation", "NavMap3D::_sync_async_tasks");
 	// Sync NavRegions that run async thread tasks.
 	RWLockWrite write_lock_regions(async_dirty_requests.regions.rwlock);
 	for (SelfList<NavRegion3D> *element = async_dirty_requests.regions.list.first(); element; element = element->next()) {

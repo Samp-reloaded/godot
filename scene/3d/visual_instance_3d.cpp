@@ -35,6 +35,7 @@ STATIC_ASSERT_INCOMPLETE_TYPE(class, RenderingServer);
 #include "core/object/callable_mp.h"
 #include "core/object/class_db.h"
 #include "core/os/os.h"
+#include "core/profiling/execution_detail_profile.h"
 #include "scene/main/scene_tree.h"
 #include "scene/resources/material.h"
 #include "servers/rendering/rendering_server.h"
@@ -89,8 +90,10 @@ void VisualInstance3D::fti_update_servers_xform() {
 void VisualInstance3D::_notification(int p_what) {
 	switch (p_what) {
 		case NOTIFICATION_ENTER_WORLD: {
-			ERR_FAIL_COND(get_world_3d().is_null());
-			RenderingServer::get_singleton()->instance_set_scenario(instance, get_world_3d()->get_scenario());
+			GodotProfileExecutionZone("godot_lifecycle", "VisualInstance3D::enter_world");
+			const Ref<World3D> world = get_world_3d();
+			ERR_FAIL_COND(world.is_null());
+			RenderingServer::get_singleton()->instance_set_scenario(instance, world->get_scenario());
 			_update_visibility();
 		} break;
 
@@ -112,6 +115,7 @@ void VisualInstance3D::_notification(int p_what) {
 		} break;
 
 		case NOTIFICATION_EXIT_WORLD: {
+			GodotProfileExecutionZone("godot_lifecycle", "VisualInstance3D::detach_world_request");
 			RenderingServer::get_singleton()->instance_set_scenario(instance, RID());
 			RenderingServer::get_singleton()->instance_attach_skeleton(instance, RID());
 			_set_vi_visible(false);
@@ -212,6 +216,10 @@ VisualInstance3D::VisualInstance3D() {
 
 VisualInstance3D::~VisualInstance3D() {
 	ERR_FAIL_NULL(RenderingServer::get_singleton());
+#ifdef GODOT_USE_PERFETTO
+	TRACE_EVENT("godot_lifecycle", "VisualInstance3D::free_rid_request",
+			"rid", instance.get_id(), "source file", __FILE__, "line number", __LINE__);
+#endif
 	RenderingServer::get_singleton()->free_rid(instance);
 }
 

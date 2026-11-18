@@ -38,6 +38,7 @@
 #include "core/object/message_queue.h"
 #include "core/object/script_language.h"
 #include "core/os/os.h"
+#include "core/profiling/execution_detail_profile.h"
 #include "core/string/print_string.h"
 #include "core/string/translation_server.h"
 #include "core/variant/typed_array.h"
@@ -181,6 +182,7 @@ bool Object::_predelete() {
 	// Destruction order starts with the most derived class, and progresses towards the base Object class:
 	// Script subclasses -> GDExtension subclasses -> C++ subclasses -> Object
 	if (script_instance) {
+		GodotProfileExecutionZone("godot_lifecycle", "Object::release_script_instance");
 		memdelete(script_instance);
 	}
 	script_instance = nullptr;
@@ -789,6 +791,7 @@ Variant Object::callp(const StringName &p_method, const Variant **p_args, int p_
 
 #endif
 		//must be here, must be before everything,
+		GodotProfileExecutionZone("godot_lifecycle", "Object::callp/free");
 		memdelete(this);
 		r_error.error = Callable::CallError::CALL_OK;
 		return Variant();
@@ -2358,6 +2361,7 @@ Object::~Object() {
 	_predelete_ok = true;
 
 	if (_instance_bindings != nullptr) {
+		GodotProfileExecutionZone("godot_lifecycle", "Object::release_instance_bindings");
 		for (uint32_t i = 0; i < _instance_binding_count; i++) {
 			if (_instance_bindings[i].free_callback) {
 				_instance_bindings[i].free_callback(_instance_bindings[i].token, this, _instance_bindings[i].binding);

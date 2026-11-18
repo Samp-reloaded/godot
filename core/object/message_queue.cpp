@@ -31,6 +31,7 @@
 #include "message_queue.h"
 
 #include "core/config/project_settings.h"
+#include "core/profiling/execution_detail_profile.h"
 
 #include <cstdio>
 
@@ -205,6 +206,7 @@ Error CallQueue::push_notification(ObjectID p_id, int p_notification) {
 }
 
 void CallQueue::_call_function(const Callable &p_callable, const Variant *p_args, int p_argcount, bool p_show_error) {
+	GodotProfileExecutionZone("godot_deferred", "CallQueue::_call_function");
 	const Variant **argptrs = nullptr;
 	if (p_argcount) {
 		argptrs = (const Variant **)alloca(sizeof(Variant *) * p_argcount);
@@ -222,6 +224,7 @@ void CallQueue::_call_function(const Callable &p_callable, const Variant *p_args
 }
 
 Error CallQueue::flush() {
+	GodotProfileExecutionZone("godot_deferred", "CallQueue::flush");
 	LOCK_MUTEX;
 
 	if (pages.is_empty()) {
@@ -268,11 +271,13 @@ Error CallQueue::flush() {
 			} break;
 			case TYPE_NOTIFICATION: {
 				if (target) {
+					GodotProfileExecutionZone("godot_deferred", "CallQueue::notification");
 					target->notification(message->notification);
 				}
 			} break;
 			case TYPE_SET: {
 				if (target) {
+					GodotProfileExecutionZone("godot_deferred", "CallQueue::set");
 					Variant *arg = (Variant *)(message + 1);
 					target->set(message->callable.get_method(), *arg);
 				}

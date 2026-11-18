@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "nav_mesh_generator_3d.h"
+#include "core/profiling/execution_detail_profile.h"
 
 #include "core/config/project_settings.h"
 #include "core/os/thread.h"
@@ -91,15 +92,35 @@ void NavMeshGenerator3D::sync() {
 		return;
 	}
 
+	GodotProfileExecutionZone("godot_navigation", "NavMeshGenerator3D::sync");
+#ifdef GODOT_USE_PERFETTO
+	TRACE_EVENT_BEGIN("godot_navigation", "NavMeshGenerator3D::wait_for_baking_lock");
+#endif
 	MutexLock baking_navmesh_lock(baking_navmesh_mutex);
+#ifdef GODOT_USE_PERFETTO
+	TRACE_EVENT_END("godot_navigation");
+#endif
 	{
+#ifdef GODOT_USE_PERFETTO
+		TRACE_EVENT_BEGIN("godot_navigation", "NavMeshGenerator3D::wait_for_generator_lock");
+#endif
 		MutexLock generator_task_lock(generator_task_mutex);
+#ifdef GODOT_USE_PERFETTO
+		TRACE_EVENT_END("godot_navigation");
+#endif
 
 		LocalVector<WorkerThreadPool::TaskID> finished_task_ids;
 
 		for (KeyValue<WorkerThreadPool::TaskID, NavMeshGeneratorTask3D *> &E : generator_tasks) {
 			if (WorkerThreadPool::get_singleton()->is_task_completed(E.key)) {
-				WorkerThreadPool::get_singleton()->wait_for_task_completion(E.key);
+#ifdef GODOT_USE_PERFETTO
+				TRACE_EVENT("godot_navigation", "NavMeshGenerator3D::publish_completed_bake", "task_id", E.key,
+						"mesh_id", uint64_t(E.value->navigation_mesh->get_instance_id()));
+#endif
+				{
+					GodotProfileExecutionZone("godot_navigation", "NavMeshGenerator3D::retire_bake_task");
+					WorkerThreadPool::get_singleton()->wait_for_task_completion(E.key);
+				}
 				finished_task_ids.push_back(E.key);
 
 				NavMeshGeneratorTask3D *generator_task = E.value;
@@ -107,9 +128,13 @@ void NavMeshGenerator3D::sync() {
 
 				baking_navmeshes.erase(generator_task->navigation_mesh);
 				if (generator_task->callback.is_valid()) {
+					GodotProfileExecutionZone("godot_navigation", "NavMeshGenerator3D::notify_bake_callback");
 					generator_emit_callback(generator_task->callback);
 				}
-				generator_task->navigation_mesh->emit_changed();
+				{
+					GodotProfileExecutionZone("godot_navigation", "NavMeshGenerator3D::emit_mesh_changed");
+					generator_task->navigation_mesh->emit_changed();
+				}
 				memdelete(generator_task);
 			}
 		}
@@ -279,6 +304,7 @@ void NavMeshGenerator3D::set_generator_parsers(const LocalVector<NavMeshGeometry
 }
 
 void NavMeshGenerator3D::generator_parse_source_geometry_data(const Ref<NavigationMesh> &p_navigation_mesh, Ref<NavigationMeshSourceGeometryData3D> p_source_geometry_data, Node *p_root_node) {
+	GodotProfileExecutionZone("godot_navigation", "NavMeshGenerator3D::generator_parse_source_geometry_data");
 	Vector<Node *> parse_nodes;
 
 	if (p_navigation_mesh->get_source_geometry_mode() == NavigationMesh::SOURCE_GEOMETRY_ROOT_NODE_CHILDREN) {
@@ -303,6 +329,10 @@ void NavMeshGenerator3D::generator_parse_source_geometry_data(const Ref<Navigati
 }
 
 void NavMeshGenerator3D::generator_bake_from_source_geometry_data(NavMeshGeneratorTask3D *p_generator_task) {
+#ifdef GODOT_USE_PERFETTO
+	TRACE_EVENT("godot_navigation", "NavMeshGenerator3D::generator_bake_from_source_geometry_data",
+			"mesh_id", uint64_t(p_generator_task->navigation_mesh->get_instance_id()));
+#endif
 	Ref<NavigationMesh> p_navigation_mesh = p_generator_task->navigation_mesh;
 	const Ref<NavigationMeshSourceGeometryData3D> &p_source_geometry_data = p_generator_task->source_geometry_data;
 

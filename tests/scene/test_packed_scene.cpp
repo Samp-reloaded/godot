@@ -32,10 +32,54 @@
 
 TEST_FORCE_LINK(test_packed_scene)
 
+#include "core/io/file_access.h"
 #include "core/object/callable_mp.h"
 #include "scene/resources/packed_scene.h"
+#include "scene/resources/resource_format_text.h"
+#include "tests/test_utils.h"
 
 namespace TestPackedScene {
+
+TEST_CASE("[PackedScene] Text loader completes progress only on success") {
+	ResourceFormatLoaderText loader;
+	String scene = "[gd_scene format=3]\n\n[node name=\"Root\" type=\"Node\"]\n";
+	for (int i = 0; i < 128; i++) {
+		scene += vformat("\n[node name=\"Child%d\" type=\"Node\" parent=\".\"]\n", i);
+	}
+	const String path = TestUtils::get_temp_path("text_loader_progress.tscn");
+
+	SUBCASE("All nodes are restored") {
+		Ref<FileAccess> file = FileAccess::open(path, FileAccess::WRITE);
+		REQUIRE(file.is_valid());
+		REQUIRE(file->store_string(scene));
+		file.unref();
+
+		float progress = 0.0f;
+		Error error = FAILED;
+		Ref<PackedScene> loaded = loader.load(path, "", &error, false, &progress, ResourceFormatLoader::CACHE_MODE_IGNORE);
+		REQUIRE(loaded.is_valid());
+		CHECK_EQ(error, OK);
+		CHECK_EQ(progress, 1.0f);
+		CHECK_EQ(loaded->get_state()->get_node_count(), 129);
+	}
+
+	SUBCASE("An invalid tag after the nodes fails") {
+		Ref<FileAccess> file = FileAccess::open(path, FileAccess::WRITE);
+		REQUIRE(file.is_valid());
+		REQUIRE(file->store_string(scene + "\n[unknown]\n"));
+		file.unref();
+
+		float progress = 0.0f;
+		Error error = OK;
+		ERR_PRINT_OFF;
+		Ref<Resource> loaded = loader.load(path, "", &error, false, &progress, ResourceFormatLoader::CACHE_MODE_IGNORE);
+		ERR_PRINT_ON;
+		CHECK(loaded.is_null());
+		CHECK_EQ(error, ERR_FILE_CORRUPT);
+		CHECK(progress > 0.0f);
+		CHECK(progress < 1.0f);
+	}
+}
 
 TEST_CASE("[PackedScene] Pack Scene and Retrieve State") {
 	// Create a scene to pack.

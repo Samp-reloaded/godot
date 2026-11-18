@@ -35,6 +35,7 @@
 #include "core/io/file_access_encrypted.h"
 #include "core/io/file_access_pack.h" // PACK_HEADER_MAGIC, PACK_FORMAT_VERSION
 #include "core/object/class_db.h"
+#include "core/profiling/execution_detail_profile.h"
 #include "core/version.h"
 
 static int _get_pad(int p_alignment, int p_n) {
@@ -56,6 +57,7 @@ void PCKPacker::_bind_methods() {
 }
 
 Error PCKPacker::pck_start(const String &p_pck_path, int p_alignment, const String &p_key, bool p_encrypt_directory) {
+	GodotProfileExecutionZone("godot_resources", "PCKPacker::start");
 	ERR_FAIL_COND_V_MSG((p_key.is_empty() || !p_key.is_valid_hex_number(false) || p_key.length() != 64), ERR_CANT_CREATE, "Invalid Encryption Key (must be 64 characters long).");
 	ERR_FAIL_COND_V_MSG(p_alignment <= 0, ERR_CANT_CREATE, "Invalid alignment, must be greater then 0.");
 
@@ -133,8 +135,7 @@ Error PCKPacker::add_file_removal(const String &p_target_path) {
 	ERR_FAIL_COND_V_MSG(file.is_null(), ERR_INVALID_PARAMETER, "File must be opened before use.");
 
 	File pf;
-	// Simplify path here and on every 'files' access so that paths that have extra '/'
-	// symbols or 'res://' in them still match the MD5 hash for the saved path.
+	// Normalize the target path the same way as the packed file index.
 	pf.path = p_target_path.simplify_path().trim_prefix("res://");
 	pf.ofs = file->get_position();
 	pf.size = 0;
@@ -148,13 +149,22 @@ Error PCKPacker::add_file_removal(const String &p_target_path) {
 }
 
 Error PCKPacker::add_file(const String &p_target_path, const String &p_source_path, bool p_encrypt) {
+	GodotProfileExecutionZone("godot_resources", "PCKPacker::add_file");
 	ERR_FAIL_COND_V_MSG(file.is_null(), ERR_INVALID_PARAMETER, "File must be opened before use.");
 
-	Ref<FileAccess> f = FileAccess::open(p_source_path, FileAccess::READ);
-	if (f.is_null()) {
-		return ERR_FILE_CANT_OPEN;
+	Ref<FileAccess> f;
+	Vector<uint8_t> data;
+	{
+		GodotProfileExecutionZone("godot_resources", "PCKPacker::read_source");
+		f = FileAccess::open(p_source_path, FileAccess::READ);
+		if (f.is_null()) {
+			return ERR_FILE_CANT_OPEN;
+		}
+		const uint64_t length = f->get_length();
+		ERR_FAIL_COND_V(length > uint64_t(INT64_MAX), ERR_FILE_CANT_READ);
+		data = f->get_buffer(length);
+		ERR_FAIL_COND_V(uint64_t(data.size()) != length, ERR_FILE_CANT_READ);
 	}
-	Vector<uint8_t> data = FileAccess::get_file_as_bytes(p_source_path);
 
 	return _add_file(p_target_path, p_source_path, data, p_encrypt);
 }
@@ -164,48 +174,41 @@ Error PCKPacker::add_file_from_buffer(const String &p_target_path, const Vector<
 }
 
 Error PCKPacker::_add_file(const String &p_target_path, const String &p_source_path, const Vector<uint8_t> &p_data, bool p_encrypt) {
+	GodotProfileExecutionBytes("godot_resources", "PCKPacker::write_entry", p_data.size());
 	ERR_FAIL_COND_V_MSG(file.is_null(), ERR_INVALID_PARAMETER, "File must be opened before use.");
 
 	File pf;
-	// Simplify path here and on every 'files' access so that paths that have extra '/'
-	// symbols or 'res://' in them still match the MD5 hash for the saved path.
+	// Normalize the target path the same way as the packed file index.
 	pf.path = p_target_path.simplify_path().trim_prefix("res://");
 	pf.src_path = p_source_path;
 	pf.ofs = file->get_position();
 	pf.size = p_data.size();
-
-	{
-		unsigned char hash[16];
-		CryptoCore::md5(p_data.ptr(), p_data.size(), hash);
-		pf.md5.resize(16);
-		for (int i = 0; i < 16; i++) {
-			pf.md5.write[i] = hash[i];
-		}
-	}
 	pf.encrypted = p_encrypt;
 
-	Ref<FileAccess> ftmp = file;
-
-	Ref<FileAccessEncrypted> fae;
+	Error err = pf.md5.resize(16);
+	ERR_FAIL_COND_V(err != OK, err);
 	if (p_encrypt) {
-		fae.instantiate();
-		ERR_FAIL_COND_V(fae.is_null(), ERR_CANT_CREATE);
-
-		Error err = fae->open_and_parse(file, key, FileAccessEncrypted::MODE_WRITE_AES256, false);
-		ERR_FAIL_COND_V(err != OK, ERR_CANT_CREATE);
-		ftmp = fae;
-	}
-
-	ftmp->store_buffer(p_data);
-
-	if (fae.is_valid()) {
-		ftmp.unref();
-		fae.unref();
+		GodotProfileExecutionZone("godot_resources", "PCKPacker::hash_encrypt_and_write_payload");
+		err = FileAccessEncrypted::store_encrypted(*file.ptr(), p_data, key, pf.md5.ptrw(), false);
+		ERR_FAIL_COND_V(err != OK, err);
+	} else {
+		{
+			GodotProfileExecutionZone("godot_resources", "PCKPacker::hash_payload_md5");
+			err = CryptoCore::md5(p_data.ptr(), p_data.size(), pf.md5.ptrw());
+		}
+		ERR_FAIL_COND_V(err != OK, err);
+		{
+			GodotProfileExecutionZone("godot_resources", "PCKPacker::write_payload");
+			ERR_FAIL_COND_V(!file->store_buffer(p_data), ERR_FILE_CANT_WRITE);
+		}
 	}
 
 	int pad = _get_pad(alignment, file->get_position());
-	for (int j = 0; j < pad; j++) {
-		file->store_8(0);
+	{
+		GodotProfileExecutionZone("godot_resources", "PCKPacker::align_payload");
+		for (int j = 0; j < pad; j++) {
+			ERR_FAIL_COND_V(!file->store_8(0), ERR_FILE_CANT_WRITE);
+		}
 	}
 
 	files.push_back(pf);
@@ -214,70 +217,86 @@ Error PCKPacker::_add_file(const String &p_target_path, const String &p_source_p
 }
 
 Error PCKPacker::flush(bool p_verbose) {
+	GodotProfileExecutionZone("godot_resources", "PCKPacker::flush");
 	ERR_FAIL_COND_V_MSG(file.is_null(), ERR_INVALID_PARAMETER, "File must be opened before use.");
-
-	int dir_padding = _get_pad(alignment, file->get_position());
-	for (int i = 0; i < dir_padding; i++) {
-		file->store_8(0);
-	}
-
-	// Write directory.
-	uint64_t dir_offset = file->get_position();
-	file->seek(dir_base_ofs);
-	file->store_64(dir_offset);
-	file->seek(dir_offset);
-
-	file->store_32(uint32_t(files.size()));
+#ifdef GODOT_USE_PERFETTO
+	TRACE_EVENT_INSTANT("godot_resources", "PCKPacker::directory_layout", "entries", files.size(), "encrypted", enc_dir, "alignment", alignment);
+#endif
 
 	Ref<FileAccessEncrypted> fae;
-	Ref<FileAccess> fhead = file;
+	Ref<FileAccess> fhead;
+	{
+		GodotProfileExecutionZone("godot_resources", "PCKPacker::prepare_directory");
+		int dir_padding = _get_pad(alignment, file->get_position());
+		for (int i = 0; i < dir_padding; i++) {
+			file->store_8(0);
+		}
 
-	if (enc_dir) {
-		fae.instantiate();
-		ERR_FAIL_COND_V(fae.is_null(), ERR_CANT_CREATE);
+		// Write directory.
+		uint64_t dir_offset = file->get_position();
+		file->seek(dir_base_ofs);
+		file->store_64(dir_offset);
+		file->seek(dir_offset);
 
-		Error err = fae->open_and_parse(file, key, FileAccessEncrypted::MODE_WRITE_AES256, false);
-		ERR_FAIL_COND_V(err != OK, ERR_CANT_CREATE);
+		file->store_32(uint32_t(files.size()));
 
-		fhead = fae;
+		fhead = file;
+
+		if (enc_dir) {
+			fae.instantiate();
+			ERR_FAIL_COND_V(fae.is_null(), ERR_CANT_CREATE);
+
+			Error err = fae->open_and_parse(file, key, FileAccessEncrypted::MODE_WRITE_AES256, false);
+			ERR_FAIL_COND_V(err != OK, ERR_CANT_CREATE);
+
+			fhead = fae;
+		}
 	}
 
-	const int file_num = files.size();
-	for (int i = 0; i < file_num; i++) {
-		CharString utf8_string = files[i].path.utf8();
-		int string_len = utf8_string.length();
-		int pad = _get_pad(4, string_len);
+	{
+		GodotProfileExecutionZone("godot_resources", "PCKPacker::write_directory_entries");
+		const int file_num = files.size();
+		for (int i = 0; i < file_num; i++) {
+			CharString utf8_string = files[i].path.utf8();
+			int string_len = utf8_string.length();
+			int pad = _get_pad(4, string_len);
 
-		fhead->store_32(uint32_t(string_len + pad));
-		fhead->store_buffer((const uint8_t *)utf8_string.get_data(), string_len);
-		for (int j = 0; j < pad; j++) {
-			fhead->store_8(0);
-		}
+			fhead->store_32(uint32_t(string_len + pad));
+			fhead->store_buffer((const uint8_t *)utf8_string.get_data(), string_len);
+			for (int j = 0; j < pad; j++) {
+				fhead->store_8(0);
+			}
 
-		fhead->store_64(files[i].ofs - file_base);
-		fhead->store_64(files[i].size);
-		fhead->store_buffer(files[i].md5.ptr(), 16);
+			fhead->store_64(files[i].ofs - file_base);
+			fhead->store_64(files[i].size);
+			fhead->store_buffer(files[i].md5.ptr(), 16);
 
-		uint32_t flags = 0;
-		if (files[i].encrypted) {
-			flags |= PACK_FILE_ENCRYPTED;
-		}
-		if (files[i].removal) {
-			flags |= PACK_FILE_REMOVAL;
-		}
-		fhead->store_32(flags);
+			uint32_t flags = 0;
+			if (files[i].encrypted) {
+				flags |= PACK_FILE_ENCRYPTED;
+			}
+			if (files[i].removal) {
+				flags |= PACK_FILE_REMOVAL;
+			}
+			fhead->store_32(flags);
 
-		if (p_verbose) {
-			print_line(vformat("[%d/%d - %d%%] PCKPacker flush: %s -> %s", i + 1, file_num, float(i + 1) / file_num * 100, files[i].src_path, files[i].path));
+			if (p_verbose) {
+				print_line(vformat("[%d/%d - %d%%] PCKPacker flush: %s -> %s", i + 1, file_num, float(i + 1) / file_num * 100, files[i].src_path, files[i].path));
+			}
 		}
 	}
 
 	if (fae.is_valid()) {
+		GodotProfileExecutionZone("godot_resources", "PCKPacker::finalize_encrypted_directory");
 		fhead.unref();
 		fae.unref();
 	}
 
-	file.unref();
+	{
+		GodotProfileExecutionZone("godot_resources", "PCKPacker::close_output");
+		file.unref();
+		fhead.unref();
+	}
 	return OK;
 }
 

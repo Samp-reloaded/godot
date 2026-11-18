@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "resource_importer_scene.h"
+#include "core/profiling/execution_detail_profile.h"
 
 #include "core/error/error_macros.h"
 #include "core/io/dir_access.h"
@@ -2722,6 +2723,7 @@ Array ResourceImporterScene::_get_skinned_pose_transforms(ImporterMeshInstance3D
 }
 
 Node *ResourceImporterScene::_generate_meshes(Node *p_node, const Dictionary &p_mesh_data, bool p_generate_lods, bool p_create_shadow_meshes, LightBakeMode p_light_bake_mode, float p_lightmap_texel_size, const Vector<uint8_t> &p_src_lightmap_cache, Vector<Vector<uint8_t>> &r_lightmap_caches) {
+	GodotProfileExecutionZone("godot_editor_import", "ResourceImporterScene::_generate_meshes");
 	ImporterMeshInstance3D *src_mesh_node = Object::cast_to<ImporterMeshInstance3D>(p_node);
 	if (src_mesh_node) {
 		//is mesh
@@ -3198,6 +3200,7 @@ Error ResourceImporterScene::_check_resource_save_paths(ResourceUID::ID p_source
 }
 
 Error ResourceImporterScene::import(ResourceUID::ID p_source_id, const String &p_source_file, const String &p_save_path, const HashMap<StringName, Variant> &p_options, List<String> *r_platform_variants, List<String> *r_gen_files, Variant *r_metadata) {
+	GodotProfileExecutionZone("godot_editor_import", "ResourceImporterScene::import");
 	const String &src_path = p_source_file;
 
 	Ref<EditorSceneFormatImporter> importer;
@@ -3269,7 +3272,11 @@ Error ResourceImporterScene::import(ResourceUID::ID p_source_id, const String &p
 	}
 
 	List<String> missing_deps; // for now, not much will be done with this
-	Node *scene = importer->import_scene(src_path, import_flags, p_options, &missing_deps, &err);
+	Node *scene;
+	{
+		GodotProfileExecutionZone("godot_editor_import", "SceneImporter::parse_source_scene");
+		scene = importer->import_scene(src_path, import_flags, p_options, &missing_deps, &err);
+	}
 	if (!scene || err != OK) {
 		return err;
 	}
@@ -3475,11 +3482,20 @@ Error ResourceImporterScene::import(ResourceUID::ID p_source_id, const String &p
 		ERR_FAIL_COND_V_MSG(err != OK, err, "Cannot save animation to file '" + p_save_path + ".res'.");
 	} else if (_scene_import_type == "PackedScene") {
 		Ref<PackedScene> packer = memnew(PackedScene);
-		packer->pack(scene);
+		{
+			GodotProfileExecutionZone("godot_editor_import", "SceneImporter::pack_scene");
+			packer->pack(scene);
+		}
 		print_verbose("Saving scene to: " + p_save_path + ".scn");
-		err = ResourceSaver::save(packer, p_save_path + ".scn", flags); //do not take over, let the changed files reload themselves
+		{
+			GodotProfileExecutionZone("godot_editor_import", "SceneImporter::save_scene");
+			err = ResourceSaver::save(packer, p_save_path + ".scn", flags); //do not take over, let the changed files reload themselves
+		}
 		ERR_FAIL_COND_V_MSG(err != OK, err, "Cannot save scene to file '" + p_save_path + ".scn'.");
-		EditorInterface::get_singleton()->make_scene_preview(p_source_file, scene, 1024);
+		{
+			GodotProfileExecutionZone("godot_editor_import", "SceneImporter::render_scene_preview");
+			EditorInterface::get_singleton()->make_scene_preview(p_source_file, scene, 1024);
+		}
 	} else if (_scene_import_type == "ArrayMesh") {
 		_save_scene_as_single_mesh(p_source_file, p_save_path, scene, p_options, flags);
 	} else if (_scene_import_type == "MeshLibrary") {
@@ -3488,7 +3504,10 @@ Error ResourceImporterScene::import(ResourceUID::ID p_source_id, const String &p
 		ERR_FAIL_V_MSG(ERR_FILE_UNRECOGNIZED, "Unknown scene import type: " + _scene_import_type);
 	}
 
-	memdelete(scene);
+	{
+		GodotProfileExecutionZone("godot_editor_import", "SceneImporter::free_temporary_scene");
+		memdelete(scene);
+	}
 
 	//this is not the time to reimport, wait until import process is done, import file is saved, etc.
 	//EditorNode::get_singleton()->reload_scene(p_source_file);

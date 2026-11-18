@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "scene_shader_forward_clustered.h"
+#include "core/profiling/execution_detail_profile.h"
 
 #include "core/config/project_settings.h"
 #include "core/math/math_defs.h"
@@ -593,9 +594,16 @@ void SceneShaderForwardClustered::MaterialData::set_next_pass(RID p_pass) {
 
 bool SceneShaderForwardClustered::MaterialData::update_parameters(const HashMap<StringName, Variant> &p_parameters, bool p_uniform_dirty, bool p_textures_dirty) {
 	if (shader_data->version.is_valid()) {
+		GodotProfileExecutionZone("godot_render", "ForwardClustered::update_material_parameters");
 		RID shader_rid = SceneShaderForwardClustered::singleton->shader.version_get_shader(shader_data->version, 0);
 
+#ifdef GODOT_USE_PERFETTO
+		TRACE_EVENT_BEGIN("godot_render", "ForwardClustered::wait_material_shader_lock");
+#endif
 		MutexLock lock(SceneShaderForwardClustered::singleton_mutex);
+#ifdef GODOT_USE_PERFETTO
+		TRACE_EVENT_END("godot_render");
+#endif
 		return update_parameters_uniform_set(p_parameters, p_uniform_dirty, p_textures_dirty, shader_data->uniforms, shader_data->ubo_offsets.ptr(), shader_data->texture_uniforms, shader_data->default_texture_params, shader_data->ubo_size, uniform_set, shader_rid, RenderForwardClustered::MATERIAL_UNIFORM_SET, true, true);
 	} else {
 		return false;

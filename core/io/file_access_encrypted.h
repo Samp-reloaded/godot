@@ -50,18 +50,20 @@ private:
 	Vector<uint8_t> key;
 	bool writing = false;
 	Ref<FileAccess> file;
-	uint64_t base = 0;
-	uint64_t length = 0;
 	Vector<uint8_t> data;
 	mutable uint64_t pos = 0;
 	mutable bool eofed = false;
 	bool use_magic = true;
 
 	void _close();
+	static Error _prepare_iv(const Vector<uint8_t> &p_iv, Vector<uint8_t> &r_iv);
+	static Error _store_encrypted(FileAccess &p_file, const Vector<uint8_t> &p_data, const Vector<uint8_t> &p_key, bool p_with_magic, const Vector<uint8_t> &p_iv, uint8_t r_md5[16]);
 
 	static CryptoCore::RandomGenerator *_fae_static_rng;
 
 public:
+	// Writes a complete encrypted record and returns the plaintext MD5 stored in its header.
+	static Error store_encrypted(FileAccess &p_file, const Vector<uint8_t> &p_data, const Vector<uint8_t> &p_key, uint8_t r_md5[16], bool p_with_magic = true, const Vector<uint8_t> &p_iv = Vector<uint8_t>());
 	Error open_and_parse(Ref<FileAccess> p_base, const Vector<uint8_t> &p_key, Mode p_mode, bool p_with_magic = true, const Vector<uint8_t> &p_iv = Vector<uint8_t>());
 	Error open_and_parse_password(Ref<FileAccess> p_base, const String &p_key, Mode p_mode);
 

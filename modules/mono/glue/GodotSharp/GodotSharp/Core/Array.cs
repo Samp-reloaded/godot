@@ -4,6 +4,7 @@ using System.Collections;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using System.Runtime.CompilerServices;
+using System.Threading;
 using Godot.NativeInterop;
 using System.Diagnostics;
 using System.ComponentModel;
@@ -30,6 +31,7 @@ namespace Godot.Collections
     {
         internal godot_array.movable NativeValue;
 
+        private int _disposed;
         private WeakReference<IDisposable>? _weakReferenceToSelf;
 
         /// <summary>
@@ -200,8 +202,13 @@ namespace Godot.Collections
 
         public void Dispose(bool disposing)
         {
-            // Always dispose `NativeValue` even if disposing is true
-            NativeValue.DangerousSelfRef.Dispose();
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                return;
+
+            // Keep the owned value on the stack during the native destructor call.
+            godot_array native = (godot_array)NativeValue;
+            NativeValue = default;
+            native.Dispose();
 
             if (_weakReferenceToSelf != null)
             {
@@ -257,6 +264,8 @@ namespace Godot.Collections
             godot_variant variantValue = (godot_variant)value.NativeVar;
             var self = (godot_array)NativeValue;
             NativeFuncs.godotsharp_array_fill(ref self, variantValue);
+            value.KeepAlive();
+            GC.KeepAlive(this);
         }
 
         /// <summary>
@@ -548,6 +557,8 @@ namespace Godot.Collections
             godot_variant variantValue = (godot_variant)item.NativeVar;
             var self = (godot_array)NativeValue;
             _ = NativeFuncs.godotsharp_array_add(ref self, variantValue);
+            item.KeepAlive();
+            GC.KeepAlive(this);
         }
 
         /// <summary>
@@ -686,7 +697,10 @@ namespace Godot.Collections
 
             godot_variant variantValue = (godot_variant)item.NativeVar;
             var self = (godot_array)NativeValue;
-            return NativeFuncs.godotsharp_array_binary_search(ref self, index, count, variantValue);
+            int result = NativeFuncs.godotsharp_array_binary_search(ref self, index, count, variantValue);
+            item.KeepAlive();
+            GC.KeepAlive(this);
+            return result;
         }
 
         /// <summary>
@@ -748,7 +762,10 @@ namespace Godot.Collections
 
             godot_variant variantValue = (godot_variant)item.NativeVar;
             var self = (godot_array)NativeValue;
-            return NativeFuncs.godotsharp_array_index_of(ref self, variantValue);
+            int result = NativeFuncs.godotsharp_array_index_of(ref self, variantValue);
+            item.KeepAlive();
+            GC.KeepAlive(this);
+            return result;
         }
 
         /// <summary>
@@ -773,7 +790,10 @@ namespace Godot.Collections
 
             godot_variant variantValue = (godot_variant)item.NativeVar;
             var self = (godot_array)NativeValue;
-            return NativeFuncs.godotsharp_array_index_of(ref self, variantValue, index);
+            int result = NativeFuncs.godotsharp_array_index_of(ref self, variantValue, index);
+            item.KeepAlive();
+            GC.KeepAlive(this);
+            return result;
         }
 
         /// <summary>
@@ -792,7 +812,10 @@ namespace Godot.Collections
 
             godot_variant variantValue = (godot_variant)item.NativeVar;
             var self = (godot_array)NativeValue;
-            return NativeFuncs.godotsharp_array_last_index_of(ref self, variantValue, Count - 1);
+            int result = NativeFuncs.godotsharp_array_last_index_of(ref self, variantValue, Count - 1);
+            item.KeepAlive();
+            GC.KeepAlive(this);
+            return result;
         }
 
         /// <summary>
@@ -818,7 +841,10 @@ namespace Godot.Collections
 
             godot_variant variantValue = (godot_variant)item.NativeVar;
             var self = (godot_array)NativeValue;
-            return NativeFuncs.godotsharp_array_last_index_of(ref self, variantValue, index);
+            int result = NativeFuncs.godotsharp_array_last_index_of(ref self, variantValue, index);
+            item.KeepAlive();
+            GC.KeepAlive(this);
+            return result;
         }
 
         /// <summary>
@@ -844,6 +870,8 @@ namespace Godot.Collections
             godot_variant variantValue = (godot_variant)item.NativeVar;
             var self = (godot_array)NativeValue;
             NativeFuncs.godotsharp_array_insert(ref self, index, variantValue);
+            item.KeepAlive();
+            GC.KeepAlive(this);
         }
 
         /// <summary>

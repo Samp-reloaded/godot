@@ -31,6 +31,7 @@
 #include "texture_storage.h"
 
 #include "core/config/engine.h"
+#include "core/profiling/execution_detail_profile.h"
 #include "servers/rendering/renderer_rd/effects/copy_effects.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
@@ -3350,6 +3351,7 @@ void TextureStorage::update_area_light_atlas() {
 		return; //nothing to do
 	}
 
+	GodotProfileExecutionZone("godot_render", "TextureStorage::rebuild_area_light_atlas");
 	area_light_atlas.dirty = false;
 
 	if (area_light_atlas.texture.is_valid()) {
@@ -3481,6 +3483,11 @@ void TextureStorage::update_area_light_atlas() {
 	tformat.mipmaps = area_light_atlas.mipmaps;
 	tformat.shareable_formats.push_back(RD::DATA_FORMAT_R8G8B8A8_UNORM);
 
+#ifdef GODOT_USE_PERFETTO
+	TRACE_EVENT_INSTANT("godot_render", "TextureStorage::area_light_atlas_layout",
+			"textures", area_light_atlas.textures.size(), "width", tformat.width,
+			"height", tformat.height, "mipmaps", tformat.mipmaps);
+#endif
 	area_light_atlas.texture = RD::get_singleton()->texture_create(tformat, RD::TextureView());
 	RD::get_singleton()->texture_clear(area_light_atlas.texture, Color(0, 0, 0, 0), 0, area_light_atlas.mipmaps, 0, 1);
 
@@ -3756,6 +3763,7 @@ void TextureStorage::update_decal_atlas() {
 		return; //nothing to do
 	}
 
+	GodotProfileExecutionZone("godot_render", "TextureStorage::rebuild_decal_atlas");
 	decal_atlas.dirty = false;
 
 	if (decal_atlas.texture.is_valid()) {
@@ -3884,6 +3892,11 @@ void TextureStorage::update_decal_atlas() {
 	tformat.shareable_formats.push_back(RD::DATA_FORMAT_R8G8B8A8_UNORM);
 	tformat.shareable_formats.push_back(RD::DATA_FORMAT_R8G8B8A8_SRGB);
 
+#ifdef GODOT_USE_PERFETTO
+	TRACE_EVENT_INSTANT("godot_render", "TextureStorage::decal_atlas_layout",
+			"textures", decal_atlas.textures.size(), "width", tformat.width,
+			"height", tformat.height, "mipmaps", tformat.mipmaps);
+#endif
 	decal_atlas.texture = RD::get_singleton()->texture_create(tformat, RD::TextureView());
 	RD::get_singleton()->texture_clear(decal_atlas.texture, Color(0, 0, 0, 0), 0, decal_atlas.mipmaps, 0, 1);
 

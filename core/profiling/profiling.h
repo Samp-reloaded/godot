@@ -107,12 +107,47 @@ PERFETTO_DEFINE_CATEGORIES(
 		perfetto::Category("godot")
 				.SetDescription("Godot Engine Events"),
 		perfetto::Category("godot_scripting")
-				.SetDescription("Godot Scripting Events"), );
+				.SetDescription("Godot Scripting Events"),
+		perfetto::Category("godot_lifecycle")
+				.SetDescription("Native scene instantiation, attachment, readiness and retirement"),
+		perfetto::Category("godot_scene_callbacks")
+				.SetDescription("Native SceneTree callback and notification dispatch"),
+		perfetto::Category("godot_deferred")
+				.SetDescription("Native deferred queue flush and invocation"),
+		perfetto::Category("godot_managed")
+				.SetDescription("Existing native to managed CSharpInstance callback boundaries"),
+		perfetto::Category("godot_jolt_queries")
+				.SetDescription("Native Jolt query dispatch, broadphase publication and callback flush children"),
+		perfetto::Category("godot_jolt_jobs")
+				.SetDescription("Native Jolt job queue and execution boundaries"),
+		perfetto::Category("godot_resources")
+				.SetDescription("Native resource request, cache, decode, restore and save boundaries"),
+		perfetto::Category("godot_io")
+				.SetDescription("Native file open, large block read/write and flush boundaries"),
+		perfetto::Category("godot_uploads")
+				.SetDescription("CPU texture and mesh upload preparation and submission, not GPU execution"),
+		perfetto::Category("godot_frames").SetDescription("Per-iteration frame and physics cadence"),
+		perfetto::Category("godot_animation").SetDescription("Animation mixer and skeleton work"),
+		perfetto::Category("godot_navigation").SetDescription("Navigation query, map update, avoidance and bake"),
+		perfetto::Category("godot_editor_import").SetDescription("Editor filesystem and resource import"),
+		perfetto::Category("godot_render").SetDescription("CPU render submission and pipeline"),
+		perfetto::Category("godot_gpu").SetDescription("Opt-in resolved RenderingDevice GPU timing"),
+		perfetto::Category("godot_gpu_passes").SetDescription("Opt-in GPU pass timings"),
+		perfetto::Category("godot_execution_detail")
+				.SetDescription("Opt-in bounded node, managed-callback, query and job detail snapshots")
+				.SetTags("debug"),
+		perfetto::Category("samp")
+				.SetDescription("SampProfiler application events"));
 
 // See PERFETTO_INTERNAL_SCOPED_EVENT_FINALIZER
 struct PerfettoGroupedEventEnder {
+	bool tracing = true;
+
 	_FORCE_INLINE_ void _end_now() {
-		TRACE_EVENT_END("godot");
+		if (tracing) {
+			TRACE_EVENT_END("godot");
+			tracing = false;
+		}
 	}
 
 	_FORCE_INLINE_ ~PerfettoGroupedEventEnder() {
@@ -127,12 +162,13 @@ struct PerfettoGroupedEventEnder {
 #define GodotProfileZoneGroupedFirst(m_group_name, m_zone_name) \
 	TRACE_EVENT_BEGIN("godot", m_zone_name); \
 	PerfettoGroupedEventEnder __godot_perfetto_zone_##m_group_name
-#define GodotProfileZoneGroupedEndEarly(m_group_name, m_zone_name) __godot_perfetto_zone_##m_group_name.~PerfettoGroupedEventEnder()
+#define GodotProfileZoneGroupedEndEarly(m_group_name, m_zone_name) __godot_perfetto_zone_##m_group_name._end_now()
 #define GodotProfileZoneGrouped(m_group_name, m_zone_name) \
 	__godot_perfetto_zone_##m_group_name._end_now(); \
+	__godot_perfetto_zone_##m_group_name.tracing = true; \
 	TRACE_EVENT_BEGIN("godot", m_zone_name);
 
-static HashSet<StringName> __tracing_system_call;
+static thread_local HashSet<StringName> __tracing_system_call;
 
 /**
  * Script tracing may cross function boundaries (tracing started in the caller script), so the logic below only triggers
@@ -142,7 +178,7 @@ static HashSet<StringName> __tracing_system_call;
 struct PerfettoScriptTracer {
 	StringName name;
 	bool is_system_call;
-	bool tracing;
+	bool tracing = false;
 
 	PerfettoScriptTracer(const StringName &p_file, const StringName &p_function, const StringName &p_name, int p_line, bool p_system_call) : name(p_name), is_system_call(p_system_call) {
 		if (is_system_call || !__tracing_system_call.erase(name)) {

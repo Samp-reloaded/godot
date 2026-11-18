@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "importer_mesh.h"
+#include "core/profiling/execution_detail_profile.h"
 
 #include "core/io/marshalls.h"
 #include "core/math/random_pcg.h"
@@ -568,6 +569,7 @@ void ImporterMesh::optimize_indices() {
 	write_array[vert_idx] = transformed_vert;
 
 void ImporterMesh::generate_lods(float p_normal_merge_angle, Array p_bone_transform_array) {
+	GodotProfileExecutionZone("godot_editor_import", "ImporterMesh::generate_lods");
 	if (!SurfaceTool::simplify_scale_func) {
 		return;
 	}
@@ -953,6 +955,7 @@ void ImporterMesh::clear() {
 }
 
 void ImporterMesh::create_shadow_mesh() {
+	GodotProfileExecutionZone("godot_editor_import", "ImporterMesh::create_shadow_mesh");
 	if (shadow_mesh.is_valid()) {
 		shadow_mesh.unref();
 	}
@@ -1318,6 +1321,7 @@ struct EditorSceneFormatImporterMeshLightmapSurface {
 static const uint32_t custom_shift[RSE::ARRAY_CUSTOM_COUNT] = { Mesh::ARRAY_FORMAT_CUSTOM0_SHIFT, Mesh::ARRAY_FORMAT_CUSTOM1_SHIFT, Mesh::ARRAY_FORMAT_CUSTOM2_SHIFT, Mesh::ARRAY_FORMAT_CUSTOM3_SHIFT };
 
 Error ImporterMesh::lightmap_unwrap_cached(const Transform3D &p_base_transform, float p_texel_size, const Vector<uint8_t> &p_src_cache, Vector<uint8_t> &r_dst_cache) {
+	GodotProfileExecutionZone("godot_editor_import", "ImporterMesh::lightmap_unwrap_cached");
 	ERR_FAIL_NULL_V(array_mesh_lightmap_unwrap_callback, ERR_UNCONFIGURED);
 	ERR_FAIL_COND_V_MSG(blend_shapes.size() != 0, ERR_UNAVAILABLE, "Can't unwrap mesh with blend shapes.");
 

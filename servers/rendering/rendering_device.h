@@ -33,6 +33,7 @@
 #include "core/object/worker_thread_pool.h"
 #include "core/os/condition_variable.h"
 #include "core/os/thread_safe.h"
+#include "core/profiling/profiling.gen.h"
 #include "core/templates/local_vector.h"
 #include "core/templates/rb_map.h"
 #include "core/templates/rb_set.h"
@@ -1842,6 +1843,22 @@ private:
 		TightLocalVector<uint64_t> timestamp_cpu_result_values;
 		TightLocalVector<uint64_t> timestamp_result_values;
 		uint32_t timestamp_result_count = 0;
+#ifdef GODOT_USE_PERFETTO
+		struct ProfilePass {
+			const char *name = nullptr;
+			uint64_t viewport_id = 0;
+			uint64_t probe_id = 0;
+			int probe_step = -1;
+			uint32_t begin = 0;
+			uint32_t end = 0;
+		};
+		LocalVector<ProfilePass> profile_passes;
+		uint32_t profile_passes_dropped = 0;
+		uint32_t profile_passes_open = 0;
+		uint64_t profile_viewport_id = 0;
+#endif
+		uint64_t profiling_submission_id = 0;
+		uint64_t profiling_capture_generation = 0;
 		uint64_t index = 0;
 	};
 
@@ -1906,6 +1923,20 @@ public:
 	/****************/
 
 	void capture_timestamp(const String &p_name);
+#ifdef GODOT_USE_PERFETTO
+	class ProfileGpuPass {
+		RenderingDevice *device = nullptr;
+		int frame_index = 0;
+		uint64_t previous_viewport_id = 0;
+		uint32_t entry_index = UINT32_MAX;
+
+	public:
+		ProfileGpuPass(const char *p_name, RID p_viewport = RID(), RID p_probe = RID(), int p_probe_step = -1);
+		~ProfileGpuPass();
+		ProfileGpuPass(const ProfileGpuPass &) = delete;
+		ProfileGpuPass &operator=(const ProfileGpuPass &) = delete;
+	};
+#endif
 	uint32_t get_captured_timestamps_count() const;
 	uint64_t get_captured_timestamps_frame() const;
 	uint64_t get_captured_timestamp_gpu_time(uint32_t p_index) const;

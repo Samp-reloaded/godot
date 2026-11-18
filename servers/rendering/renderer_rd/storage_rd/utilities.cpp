@@ -30,6 +30,7 @@
 
 #include "utilities.h"
 
+#include "core/profiling/execution_detail_profile.h"
 #include "servers/rendering/renderer_rd/environment/fog.h"
 #include "servers/rendering/renderer_rd/environment/gi.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
@@ -250,12 +251,31 @@ String Utilities::get_captured_timestamp_name(uint32_t p_index) const {
 /* MISC */
 
 void Utilities::update_dirty_resources() {
-	MaterialStorage::get_singleton()->_update_global_shader_uniforms(); //must do before materials, so it can queue them for update
-	MaterialStorage::get_singleton()->_update_queued_materials();
-	MeshStorage::get_singleton()->_update_dirty_multimeshes();
-	MeshStorage::get_singleton()->_update_dirty_skeletons();
-	TextureStorage::get_singleton()->update_decal_atlas();
-	TextureStorage::get_singleton()->update_area_light_atlas();
+	{
+		// Global uniforms can enqueue updates consumed by the next stage.
+		GodotProfileExecutionZone("godot_render", "RendererRD::update_global_shader_uniforms");
+		MaterialStorage::get_singleton()->_update_global_shader_uniforms();
+	}
+	{
+		GodotProfileExecutionZone("godot_render", "RendererRD::update_queued_materials");
+		MaterialStorage::get_singleton()->_update_queued_materials();
+	}
+	{
+		GodotProfileExecutionZone("godot_render", "RendererRD::update_dirty_multimeshes");
+		MeshStorage::get_singleton()->_update_dirty_multimeshes();
+	}
+	{
+		GodotProfileExecutionZone("godot_render", "RendererRD::update_dirty_skeletons");
+		MeshStorage::get_singleton()->_update_dirty_skeletons();
+	}
+	{
+		GodotProfileExecutionZone("godot_render", "RendererRD::update_decal_atlas");
+		TextureStorage::get_singleton()->update_decal_atlas();
+	}
+	{
+		GodotProfileExecutionZone("godot_render", "RendererRD::update_area_light_atlas");
+		TextureStorage::get_singleton()->update_area_light_atlas();
+	}
 }
 
 bool Utilities::has_os_feature(const String &p_feature) const {

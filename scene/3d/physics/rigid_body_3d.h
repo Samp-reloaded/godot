@@ -85,6 +85,7 @@ private:
 	int contact_count = 0;
 
 	bool custom_integrator = false;
+	bool integrate_forces_callback_enabled = true;
 
 	struct ShapePair {
 		int body_shape = 0;
@@ -197,6 +198,8 @@ public:
 
 	void set_use_custom_integrator(bool p_enable);
 	bool is_using_custom_integrator();
+	void set_integrate_forces_callback_enabled(bool p_enabled);
+	bool is_integrate_forces_callback_enabled() const;
 
 	void set_sleeping(bool p_sleeping);
 	bool is_sleeping() const;

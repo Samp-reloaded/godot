@@ -31,6 +31,7 @@
 #pragma once
 
 #include "core/os/spin_lock.h"
+#include "core/profiling/profiling.gen.h"
 #include "core/templates/hash_map.h"
 
 #include <Jolt/Jolt.h>
@@ -39,10 +40,19 @@
 #include <Jolt/Core/JobSystemWithBarrier.h>
 
 #include <atomic>
+#ifdef GODOT_USE_PERFETTO
+#include <memory>
+struct GodotJoltJobDetail;
+#endif
 
 class JoltJobSystem final : public JPH::JobSystemWithBarrier {
 	class Job : public JPH::JobSystem::Job {
 		inline static std::atomic<Job *> completed_head = nullptr;
+#ifdef GODOT_USE_PERFETTO
+		std::unique_ptr<GodotJoltJobDetail> execution_detail;
+		uint64_t profiling_enqueued_usec = 0;
+		uint64_t profiling_generation = 0;
+#endif
 
 #ifdef DEBUG_ENABLED
 		const char *name = nullptr;
@@ -53,6 +63,7 @@ class JoltJobSystem final : public JPH::JobSystemWithBarrier {
 		std::atomic<Job *> completed_next = nullptr;
 
 		static void _execute(void *p_user_data);
+		void _retain_for_queue();
 
 	public:
 		Job(const char *p_name, JPH::ColorArg p_color, JPH::JobSystem *p_job_system, const JPH::JobSystem::JobFunction &p_job_function, JPH::uint32 p_dependency_count);
@@ -64,6 +75,7 @@ class JoltJobSystem final : public JPH::JobSystemWithBarrier {
 		static Job *pop_completed();
 
 		void queue();
+		static void queue_batch(JPH::JobSystem::Job **p_jobs, JPH::uint p_job_count);
 
 		Job &operator=(const Job &p_other) = delete;
 		Job &operator=(Job &&p_other) = delete;

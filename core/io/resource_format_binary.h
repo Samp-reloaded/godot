@@ -33,6 +33,7 @@
 #include "core/io/file_access.h"
 #include "core/io/resource_loader.h"
 #include "core/io/resource_saver.h"
+#include "core/templates/local_vector.h"
 #include "core/templates/rb_map.h"
 
 class ResourceLoaderBinary {
@@ -111,6 +112,8 @@ class ResourceFormatLoaderBinary : public ResourceFormatLoader {
 
 public:
 	virtual Ref<Resource> load(const String &p_path, const String &p_original_path = "", Error *r_error = nullptr, bool p_use_sub_threads = false, float *r_progress = nullptr, CacheMode p_cache_mode = CACHE_MODE_REUSE) override;
+	// Read an isolated PackedScene produced by this process without a filesystem path or cache residency.
+	static Ref<Resource> load_detached_scene_from_buffer(const Vector<uint8_t> &p_bytes, const String &p_virtual_path);
 	virtual void get_recognized_extensions_for_type(const String &p_type, List<String> *p_extensions) const override;
 	virtual void get_recognized_extensions(List<String> *p_extensions) const override;
 	virtual bool handles_type(const String &p_type) const override;
@@ -147,22 +150,41 @@ class ResourceFormatSaverBinaryInstance {
 
 	HashMap<Ref<Resource>, int> external_resources;
 	List<Ref<Resource>> saved_resources;
+	struct DetachedScript {
+		Ref<Resource> dependency;
+		String global_name;
+	};
+	HashMap<Ref<Resource>, DetachedScript> detached_scripts;
+
+	// The keys are owned by saved_resources for this save.
+	HashMap<const Resource *, Variant> mesh_surface_snapshots;
+	struct ShaderPropertySnapshot {
+		List<PropertyInfo> properties;
+		LocalVector<StringName> storage_names;
+	};
+	HashMap<const Resource *, ShaderPropertySnapshot> shader_property_snapshots;
 
 	struct Property {
 		int name_idx;
 		Variant value;
-		PropertyInfo pi;
 	};
 
 	struct ResourceData {
 		String type;
-		List<Property> properties;
+		LocalVector<Property> properties;
 	};
 
-	static void _pad_buffer(Ref<FileAccess> f, int p_bytes);
+	enum class SaveProfileCall { DISCOVER_LIST, DISCOVER_GET, COLLECT_LIST, COLLECT_GET, COLLECT_DEFAULT, COUNT };
+	struct SaveProfile;
+	SaveProfile *save_profile = nullptr;
+	template <typename Callable>
+	decltype(auto) _profile_save_call(SaveProfileCall p_call, Callable &&p_action);
+
+	static void _pad_buffer(const Ref<FileAccess> &f, int p_bytes);
 	void _find_resources(const Variant &p_variant, bool p_main = false);
-	static void save_unicode_string(Ref<FileAccess> f, const String &p_string, bool p_bit_on_len = false);
-	int get_string_index(const String &p_string);
+	static void save_unicode_string(const Ref<FileAccess> &p_f, const String &p_string, bool p_bit_on_len = false);
+	int get_string_index(const StringName &p_name);
+	Error _save(const String &p_path, const Ref<Resource> &p_resource, uint32_t p_flags, const Ref<FileAccess> &p_file);
 
 public:
 	enum {
@@ -175,8 +197,10 @@ public:
 		RESERVED_FIELDS = 11
 	};
 	Error save(const String &p_path, const Ref<Resource> &p_resource, uint32_t p_flags = 0);
+	void set_detached_script(const Ref<Resource> &p_resource, const Ref<Resource> &p_dependency, const String &p_global_name);
+	Dictionary save_to_buffer(const String &p_path, const Ref<Resource> &p_resource, int64_t p_maximum_bytes);
 	Error set_uid(const String &p_path, ResourceUID::ID p_uid);
-	static void write_variant(Ref<FileAccess> f, const Variant &p_property, HashMap<Ref<Resource>, int> &resource_map, HashMap<Ref<Resource>, int> &external_resources, HashMap<StringName, int> &string_map, const PropertyInfo &p_hint = PropertyInfo());
+	static void write_variant(const Ref<FileAccess> &f, const Variant &p_property, HashMap<Ref<Resource>, int> &resource_map, HashMap<Ref<Resource>, int> &external_resources, HashMap<StringName, int> &string_map);
 };
 
 class ResourceFormatSaverBinary : public ResourceFormatSaver {

@@ -813,6 +813,195 @@ TEST_SUITE("[Navigation3D]") {
 		navigation_server->physics_process(0.0); // Give server some cycles to commit.
 	}
 
+	TEST_CASE("[NavigationServer3D] Indexed closest and path queries preserve owner ordering and filters") {
+		NavigationServer3D *navigation_server = NavigationServer3D::get_singleton();
+		const RID map = navigation_server->map_create();
+		navigation_server->map_set_active(map, true);
+		navigation_server->map_set_use_async_iterations(map, false);
+		navigation_server->map_set_use_edge_connections(map, false);
+
+		const auto add_region = [&](const Ref<NavigationMesh> &p_mesh, uint32_t p_layers) {
+			const RID region = navigation_server->region_create();
+			navigation_server->region_set_use_async_iterations(region, false);
+			navigation_server->region_set_navigation_layers(region, p_layers);
+			navigation_server->region_set_map(region, map);
+			navigation_server->region_set_navigation_mesh(region, p_mesh);
+			return region;
+		};
+		const auto make_rectangles = [](real_t p_height, int p_far_rectangles) {
+			Ref<NavigationMesh> mesh;
+			mesh.instantiate();
+			Vector<Vector3> vertices;
+			for (int i = 0; i <= p_far_rectangles; ++i) {
+				const real_t x = i * 10;
+				const int first = vertices.size();
+				vertices.append_array({ Vector3(x - 2, p_height, -2), Vector3(x - 2, p_height, 2),
+						Vector3(x + 2, p_height, 2), Vector3(x + 2, p_height, -2) });
+				mesh->add_polygon({ first, first + 1, first + 2, first + 3 });
+			}
+			mesh->set_vertices(vertices);
+			return mesh;
+		};
+
+		const RID upper = add_region(make_rectangles(1.0, 12), 1);
+		const RID lower = add_region(make_rectangles(-1.0, 0), 2);
+		navigation_server->physics_process(0.0);
+
+		const Vector3 start(0, 0, 0);
+		const Vector3 target(0.5, 0, 0.25);
+		CHECK_EQ(navigation_server->map_get_closest_point(map, start), Vector3(0, 1, 0));
+		CHECK_EQ(navigation_server->map_get_closest_point_normal(map, start), Vector3(0, 1, 0));
+		CHECK_EQ(navigation_server->map_get_closest_point_owner(map, start), upper);
+		CHECK_EQ(navigation_server->map_get_closest_point_owner(map, Vector3(0, -0.5, 0)), lower);
+		const Vector<Vector3> tied_path = navigation_server->map_get_path(map, start, target, true, 3);
+		CHECK_EQ(tied_path.size(), 2);
+		if (tied_path.size() == 2) {
+			CHECK(tied_path[0].is_equal_approx(Vector3(0, 1, 0)));
+			CHECK(tied_path[1].is_equal_approx(Vector3(0.5, 1, 0.25)));
+		}
+		const Vector<Vector3> lower_path = navigation_server->map_get_path(map, start, target, true, 2);
+		CHECK_EQ(lower_path.size(), 2);
+		if (lower_path.size() == 2) {
+			CHECK(lower_path[0].is_equal_approx(Vector3(0, -1, 0)));
+			CHECK(lower_path[1].is_equal_approx(Vector3(0.5, -1, 0.25)));
+		}
+
+		Ref<NavigationPathQueryParameters3D> parameters;
+		parameters.instantiate();
+		parameters->set_map(map);
+		parameters->set_start_position(start);
+		parameters->set_target_position(target);
+		parameters->set_navigation_layers(3);
+		parameters->set_included_regions({ lower });
+		parameters->set_excluded_regions({ upper });
+		Ref<NavigationPathQueryResult3D> result;
+		result.instantiate();
+		navigation_server->query_path(parameters, result);
+		CHECK_EQ(result->get_path(), lower_path);
+
+		navigation_server->region_set_enabled(lower, false);
+		navigation_server->region_set_transform(upper, Transform3D(Basis(), Vector3(0, 5, 0)));
+		navigation_server->physics_process(0.0);
+		CHECK_EQ(navigation_server->map_get_closest_point_owner(map, start), lower);
+		CHECK(navigation_server->map_get_path(map, start, target, true, 2).is_empty());
+		const Vector<Vector3> moved_path = navigation_server->map_get_path(map, start, target, true, 3);
+		CHECK_EQ(moved_path.size(), 2);
+		if (moved_path.size() == 2) {
+			CHECK(moved_path[0].is_equal_approx(Vector3(0, 6, 0)));
+		}
+
+		navigation_server->free_rid(upper);
+		navigation_server->free_rid(lower);
+		navigation_server->physics_process(0.0);
+		CHECK_FALSE(navigation_server->map_get_closest_point_owner(map, start).is_valid());
+		navigation_server->free_rid(map);
+		navigation_server->physics_process(0.0);
+	}
+
+	TEST_CASE("[NavigationServer3D] Indexed closest query preserves near-surface region stop and degenerate projection") {
+		NavigationServer3D *navigation_server = NavigationServer3D::get_singleton();
+		const RID map = navigation_server->map_create();
+		const RID region = navigation_server->region_create();
+		navigation_server->map_set_active(map, true);
+		navigation_server->map_set_use_async_iterations(map, false);
+		navigation_server->region_set_use_async_iterations(region, false);
+		navigation_server->region_set_map(region, map);
+		Ref<NavigationMesh> mesh;
+		mesh.instantiate();
+		constexpr real_t height = CMP_EPSILON / 4;
+		mesh->set_vertices({ Vector3(-1, height, -1), Vector3(0, height, 1), Vector3(1, height, -1),
+				Vector3(-1, 0, -1), Vector3(0, 0, 1), Vector3(1, 0, -1),
+				Vector3(10, 0, 0), Vector3(11, 0, 0), Vector3(12, 0, 0) });
+		mesh->add_polygon({ 0, 1, 2 });
+		mesh->add_polygon({ 3, 4, 5 });
+		mesh->add_polygon({ 6, 7, 8 });
+		navigation_server->region_set_navigation_mesh(region, mesh);
+		navigation_server->physics_process(0.0);
+
+		CHECK_EQ(navigation_server->map_get_closest_point(map, Vector3()), Vector3(0, height, 0));
+		const Vector3 degenerate_query(10.5, 1, 0);
+		CHECK_EQ(navigation_server->map_get_closest_point(map, degenerate_query), Vector3(10.5, 0, 0));
+		CHECK_EQ(navigation_server->map_get_closest_point_normal(map, degenerate_query), Vector3());
+		CHECK_EQ(navigation_server->map_get_closest_point_owner(map, degenerate_query), region);
+
+		navigation_server->free_rid(region);
+		navigation_server->free_rid(map);
+		navigation_server->physics_process(0.0);
+	}
+
+	TEST_CASE("[NavigationServer3D] Path slot reuse preserves partial routes and navlink metadata") {
+		NavigationServer3D *navigation_server = NavigationServer3D::get_singleton();
+		const RID map = navigation_server->map_create();
+		const RID region = navigation_server->region_create();
+		navigation_server->map_set_active(map, true);
+		navigation_server->map_set_use_async_iterations(map, false);
+		navigation_server->map_set_use_edge_connections(map, false);
+		navigation_server->region_set_use_async_iterations(region, false);
+		navigation_server->region_set_map(region, map);
+		Ref<NavigationMesh> mesh;
+		mesh.instantiate();
+		Vector<Vector3> vertices;
+		for (int x : { 0, 1, 2, 3, 4, 8 }) {
+			const int first = vertices.size();
+			vertices.append_array({ Vector3(x, 0, 0), Vector3(x, 0, 1), Vector3(x + 1, 0, 1), Vector3(x + 1, 0, 0) });
+			mesh->add_polygon({ first, first + 1, first + 2, first + 3 });
+		}
+		mesh->set_vertices(vertices);
+		navigation_server->region_set_navigation_mesh(region, mesh);
+		navigation_server->physics_process(0.0);
+
+		Ref<NavigationPathQueryParameters3D> parameters;
+		parameters.instantiate();
+		parameters->set_map(map);
+		Ref<NavigationPathQueryResult3D> result;
+		result.instantiate();
+		const auto query = [&](real_t p_start_x, real_t p_target_x, int p_max_polygons) {
+			parameters->set_start_position(Vector3(p_start_x, 1, 0.5));
+			parameters->set_target_position(Vector3(p_target_x, 1, 0.5));
+			parameters->set_path_search_max_polygons(p_max_polygons);
+			navigation_server->query_path(parameters, result);
+			return result->get_path();
+		};
+		const auto check_endpoints = [](const Vector<Vector3> &p_path, real_t p_start_x, real_t p_end_x) {
+			CHECK(p_path.size() >= 2);
+			if (p_path.size() >= 2) {
+				CHECK(p_path[0].is_equal_approx(Vector3(p_start_x, 0, 0.5)));
+				CHECK(p_path[p_path.size() - 1].is_equal_approx(Vector3(p_end_x, 0, 0.5)));
+			}
+		};
+		for (const auto mode : { NavigationPathQueryParameters3D::PATH_POSTPROCESSING_CORRIDORFUNNEL,
+					 NavigationPathQueryParameters3D::PATH_POSTPROCESSING_EDGECENTERED,
+					 NavigationPathQueryParameters3D::PATH_POSTPROCESSING_NONE }) {
+			parameters->set_path_postprocessing(mode);
+			const Vector<Vector3> adjacent = query(0.5, 1.5, 0);
+			check_endpoints(adjacent, 0.5, 1.5);
+			const Array adjacent_rids = result->get_path_rids().duplicate();
+			check_endpoints(query(0.5, 8.5, 2), 0.5, 2.0);
+			// This start polygon was queued then discarded by the preceding
+			// capped search and was never visited by its partial-route retry.
+			check_endpoints(query(2.5, 3.5, 0), 2.5, 3.5);
+			check_endpoints(query(0.5, 8.5, 0), 0.5, 5.0);
+			CHECK_EQ(query(0.5, 1.5, 0), adjacent);
+			CHECK_EQ(result->get_path_rids(), adjacent_rids);
+		}
+
+		const RID link = navigation_server->link_create();
+		navigation_server->link_set_start_position(link, Vector3(4.5, 0, 0.5));
+		navigation_server->link_set_end_position(link, Vector3(8.5, 0, 0.5));
+		navigation_server->link_set_map(link, map);
+		navigation_server->physics_process(0.0);
+		parameters->set_path_postprocessing(NavigationPathQueryParameters3D::PATH_POSTPROCESSING_NONE);
+		check_endpoints(query(0.5, 8.5, 0), 0.5, 8.5);
+		CHECK(result->get_path_rids().has(link));
+		check_endpoints(query(2.5, 1.5, 0), 2.5, 1.5);
+		CHECK_FALSE(result->get_path_rids().has(link));
+
+		navigation_server->free_rid(link);
+		navigation_server->free_rid(region);
+		navigation_server->free_rid(map);
+		navigation_server->physics_process(0.0);
+	}
+
 	// FIXME: The race condition mentioned below is actually a problem and fails on CI (GH-90613).
 	/*
 	TEST_CASE("[NavigationServer3D] Server should be able to bake asynchronously") {

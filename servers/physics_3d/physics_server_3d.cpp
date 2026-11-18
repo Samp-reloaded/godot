@@ -32,7 +32,10 @@
 
 #include "core/config/project_settings.h"
 #include "core/object/class_db.h"
+#include "core/profiling/execution_detail_profile.h"
 #include "core/variant/typed_array.h"
+
+#include <cstring>
 
 void PhysicsServer3DRenderingServerHandler::set_vertex(int p_vertex_id, const Vector3 &p_vertex) {
 	GDVIRTUAL_CALL(_set_vertex, p_vertex_id, p_vertex);
@@ -383,6 +386,63 @@ Dictionary PhysicsDirectSpaceState3D::_intersect_ray(RequiredParam<PhysicsRayQue
 	return d;
 }
 
+namespace {
+static constexpr int COMPACT_RAY_HIT_BYTES = 2 * sizeof(Vector3) + 2 * sizeof(uint64_t) + 2 * sizeof(int32_t);
+
+void write_compact_ray_hit(uint8_t *p_output, const PhysicsDirectSpaceState3D::RayResult &p_hit) {
+	// Same-process wire representation. Keep field sizes and ordering in sync with VehicleSuspensionRayHit.
+	static_assert(sizeof(Vector3) == 3 * sizeof(real_t));
+	const uint64_t ids[] = { p_hit.rid.get_id(), uint64_t(p_hit.collider_id) };
+	const int32_t indices[] = { p_hit.shape, p_hit.face_index };
+	memcpy(p_output, &p_hit.position, sizeof(Vector3));
+	memcpy(p_output + sizeof(Vector3), &p_hit.normal, sizeof(Vector3));
+	memcpy(p_output + 2 * sizeof(Vector3), ids, sizeof(ids));
+	memcpy(p_output + 2 * sizeof(Vector3) + sizeof(ids), indices, sizeof(indices));
+}
+} // namespace
+
+PackedByteArray PhysicsDirectSpaceState3D::_intersect_ray_compact(RequiredParam<PhysicsRayQueryParameters3D> rp_ray_query, const Vector3 &p_from, const Vector3 &p_to) {
+	EXTRACT_PARAM_OR_FAIL_V(p_ray_query, rp_ray_query, PackedByteArray());
+	p_ray_query->set_from(p_from);
+	p_ray_query->set_to(p_to);
+
+	RayResult hit;
+	if (!intersect_ray(p_ray_query->get_parameters(), hit)) {
+		return PackedByteArray();
+	}
+
+	PackedByteArray bytes;
+	ERR_FAIL_COND_V(bytes.resize_uninitialized(COMPACT_RAY_HIT_BYTES) != OK, PackedByteArray());
+	write_compact_ray_hit(bytes.ptrw(), hit);
+	return bytes;
+}
+
+PackedByteArray PhysicsDirectSpaceState3D::_intersect_ray_batch_compact(RequiredParam<PhysicsRayQueryParameters3D> rp_ray_query, const PackedVector3Array &p_endpoints, int p_ray_count) {
+	EXTRACT_PARAM_OR_FAIL_V(p_ray_query, rp_ray_query, PackedByteArray());
+	ERR_FAIL_COND_V(p_ray_count <= 0 || p_ray_count > 64 || p_endpoints.size() < p_ray_count * 2, PackedByteArray());
+#ifdef GODOT_USE_PERFETTO
+	TRACE_EVENT("godot_jolt_queries", "PhysicsDirectSpaceState3D::intersect_ray_batch_compact", "ray_count", p_ray_count);
+#endif
+	PackedByteArray bytes;
+	ERR_FAIL_COND_V(bytes.resize_uninitialized(sizeof(uint64_t) + p_ray_count * COMPACT_RAY_HIT_BYTES) != OK, PackedByteArray());
+	uint8_t *output = bytes.ptrw() + sizeof(uint64_t);
+	const Vector3 *points = p_endpoints.ptr();
+	uint64_t hits = 0;
+	int hit_count = 0;
+	for (int i = 0; i < p_ray_count; i++) {
+		p_ray_query->set_from(points[i * 2]);
+		p_ray_query->set_to(points[i * 2 + 1]);
+		RayResult hit;
+		if (intersect_ray(p_ray_query->get_parameters(), hit)) {
+			hits |= uint64_t(1) << i;
+			write_compact_ray_hit(output + hit_count++ * COMPACT_RAY_HIT_BYTES, hit);
+		}
+	}
+	memcpy(bytes.ptrw(), &hits, sizeof(hits));
+	ERR_FAIL_COND_V(bytes.resize_uninitialized(sizeof(hits) + hit_count * COMPACT_RAY_HIT_BYTES) != OK, PackedByteArray());
+	return bytes;
+}
+
 TypedArray<Dictionary> PhysicsDirectSpaceState3D::_intersect_point(RequiredParam<PhysicsPointQueryParameters3D> rp_point_query, int p_max_results) {
 	EXTRACT_PARAM_OR_FAIL_V(p_point_query, rp_point_query, TypedArray<Dictionary>());
 
@@ -412,8 +472,13 @@ TypedArray<Dictionary> PhysicsDirectSpaceState3D::_intersect_shape(RequiredParam
 	EXTRACT_PARAM_OR_FAIL_V(p_shape_query, rp_shape_query, TypedArray<Dictionary>());
 
 	Vector<ShapeResult> sr;
-	sr.resize(p_max_results);
-	int rc = intersect_shape(p_shape_query->get_parameters(), sr.ptrw(), sr.size());
+	int rc;
+	{
+		GodotProfileExecutionZone("godot_jolt_queries", "PhysicsDirectSpaceState3D::collect_shape_results");
+		sr.resize(p_max_results);
+		rc = intersect_shape(p_shape_query->get_parameters(), sr.ptrw(), sr.size());
+	}
+	GodotProfileExecutionZone("godot_jolt_queries", "PhysicsDirectSpaceState3D::marshal_shape_results");
 	TypedArray<Dictionary> ret;
 	ret.resize(rc);
 	for (int i = 0; i < rc; i++) {
@@ -488,6 +553,8 @@ PhysicsDirectSpaceState3D::PhysicsDirectSpaceState3D() {
 void PhysicsDirectSpaceState3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("intersect_point", "parameters", "max_results"), &PhysicsDirectSpaceState3D::_intersect_point, DEFVAL(32));
 	ClassDB::bind_method(D_METHOD("intersect_ray", "parameters"), &PhysicsDirectSpaceState3D::_intersect_ray);
+	ClassDB::bind_method(D_METHOD("intersect_ray_compact", "parameters", "from", "to"), &PhysicsDirectSpaceState3D::_intersect_ray_compact);
+	ClassDB::bind_method(D_METHOD("intersect_ray_batch_compact", "parameters", "endpoints", "ray_count"), &PhysicsDirectSpaceState3D::_intersect_ray_batch_compact);
 	ClassDB::bind_method(D_METHOD("intersect_shape", "parameters", "max_results"), &PhysicsDirectSpaceState3D::_intersect_shape, DEFVAL(32));
 	ClassDB::bind_method(D_METHOD("cast_motion", "parameters"), &PhysicsDirectSpaceState3D::_cast_motion);
 	ClassDB::bind_method(D_METHOD("collide_shape", "parameters", "max_results"), &PhysicsDirectSpaceState3D::_collide_shape, DEFVAL(32));

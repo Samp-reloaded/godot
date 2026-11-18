@@ -34,6 +34,7 @@
 #include "jolt_broad_phase_layer.h"
 #include "jolt_physics_direct_space_state_3d.h"
 #include "jolt_space_3d.h"
+#include "core/profiling/execution_detail_profile.h"
 
 JoltQueryFilter3D::JoltQueryFilter3D(const JoltPhysicsDirectSpaceState3D &p_space_state, uint32_t p_collision_mask, bool p_collide_with_bodies, bool p_collide_with_areas, const HashSet<RID> &p_excluded, bool p_picking) :
 		space(p_space_state.get_space()),
@@ -42,9 +43,11 @@ JoltQueryFilter3D::JoltQueryFilter3D(const JoltPhysicsDirectSpaceState3D &p_spac
 		collide_with_bodies(p_collide_with_bodies),
 		collide_with_areas(p_collide_with_areas),
 		picking(p_picking) {
+	GodotProfileExecutionZone("godot_jolt_queries", "JoltQueryFilter3D::setup");
 }
 
 bool JoltQueryFilter3D::ShouldCollide(JPH::BroadPhaseLayer p_broad_phase_layer) const {
+	GodotProfileExecutionDetail(GodotExecutionDetailKind::QUERY, "JoltQueryFilter3D::BroadPhaseLayer", CharString());
 	const JPH::BroadPhaseLayer::Type broad_phase_layer = (JPH::BroadPhaseLayer::Type)p_broad_phase_layer;
 
 	switch (broad_phase_layer) {
@@ -64,6 +67,7 @@ bool JoltQueryFilter3D::ShouldCollide(JPH::BroadPhaseLayer p_broad_phase_layer) 
 }
 
 bool JoltQueryFilter3D::ShouldCollide(JPH::ObjectLayer p_object_layer) const {
+	GodotProfileExecutionDetail(GodotExecutionDetailKind::QUERY, "JoltQueryFilter3D::ObjectLayer", CharString());
 	JPH::BroadPhaseLayer object_broad_phase_layer = JoltBroadPhaseLayer::BODY_STATIC;
 	uint32_t object_collision_layer = 0;
 	uint32_t object_collision_mask = 0;
@@ -78,6 +82,7 @@ bool JoltQueryFilter3D::ShouldCollide(const JPH::BodyID &p_body_id) const {
 }
 
 bool JoltQueryFilter3D::ShouldCollideLocked(const JPH::Body &p_body) const {
+	GodotProfileExecutionDetail(GodotExecutionDetailKind::QUERY, "JoltQueryFilter3D::BodyLocked", CharString());
 	JoltObject3D *object = reinterpret_cast<JoltObject3D *>(p_body.GetUserData());
 	return (!picking || object->is_pickable()) && !excluded.has(object->get_rid());
 }

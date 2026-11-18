@@ -337,7 +337,11 @@ namespace Godot.NativeInterop
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static godot_variant CreateFromGodotObject(GodotObject? from)
-            => from != null ? CreateFromGodotObjectPtr(GodotObject.GetPtr(from)) : default;
+        {
+            var variant = from != null ? CreateFromGodotObjectPtr(GodotObject.GetPtr(from)) : default;
+            GC.KeepAlive(from);
+            return variant;
+        }
 
         // We avoid the internal call if the stored type is the same we want.
 

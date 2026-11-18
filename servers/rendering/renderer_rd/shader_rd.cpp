@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "shader_rd.h"
+#include "core/profiling/execution_detail_profile.h"
 
 #include "core/config/engine.h"
 #include "core/io/dir_access.h"
@@ -404,6 +405,7 @@ Vector<String> ShaderRD::_build_variant_stage_sources(uint32_t p_variant, Compil
 }
 
 void ShaderRD::_compile_variant(uint32_t p_variant, CompileData p_data) {
+	GodotProfileExecutionZone("godot_render", "ShaderRD::_compile_variant");
 	uint32_t variant = group_to_variant_map[p_data.group][p_variant];
 	if (!variants_enabled[variant]) {
 		return; // Variant is disabled, return.
@@ -714,6 +716,7 @@ void ShaderRD::_allocate_placeholders(Version *p_version, int p_group) {
 // Try to compile all variants for a given group.
 // Will skip variants that are disabled.
 void ShaderRD::_compile_version_start(Version *p_version, int p_group) {
+	GodotProfileExecutionZone("godot_render", "ShaderRD::_compile_version_start");
 	if (!group_enabled[p_group]) {
 		return;
 	}
@@ -736,12 +739,9 @@ void ShaderRD::_compile_version_start(Version *p_version, int p_group) {
 	p_version->group_compilation_tasks.write[p_group] = group_task;
 }
 
-void ShaderRD::_compile_version_end(Version *p_version, int p_group) {
-	if (p_version->group_compilation_tasks.size() <= p_group || p_version->group_compilation_tasks[p_group] == 0) {
-		return;
-	}
-	WorkerThreadPool::GroupID group_task = p_version->group_compilation_tasks[p_group];
-	WorkerThreadPool::get_singleton()->wait_for_group_task_completion(group_task);
+void ShaderRD::_compile_version_end(Version *p_version, int p_group, WorkerThreadPool::GroupID p_group_task) {
+	GodotProfileExecutionZone("godot_render", "ShaderRD::_compile_version_end");
+	WorkerThreadPool::get_singleton()->wait_for_group_task_completion(p_group_task);
 	p_version->group_compilation_tasks.write[p_group] = 0;
 
 	bool all_valid = true;
@@ -783,8 +783,12 @@ void ShaderRD::_compile_version_end(Version *p_version, int p_group) {
 
 void ShaderRD::_compile_ensure_finished(Version *p_version) {
 	// Wait for compilation of existing groups if necessary.
-	for (int i = 0; i < group_enabled.size(); i++) {
-		_compile_version_end(p_version, i);
+	const int group_count = p_version->group_compilation_tasks.size();
+	for (int i = 0; i < group_count; i++) {
+		const WorkerThreadPool::GroupID group_task = p_version->group_compilation_tasks[i];
+		if (group_task != 0) {
+			_compile_version_end(p_version, i, group_task);
+		}
 	}
 }
 

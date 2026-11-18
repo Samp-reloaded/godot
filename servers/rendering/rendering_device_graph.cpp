@@ -2588,60 +2588,6 @@ void RenderingDeviceGraph::end(bool p_reorder_commands, bool p_full_barriers, RD
 
 	thread_local LocalVector<RecordedCommandSort> commands_sorted;
 	if (p_reorder_commands) {
-		thread_local LocalVector<int64_t> command_stack;
-		thread_local LocalVector<int32_t> sorted_command_indices;
-		thread_local LocalVector<uint32_t> command_degrees;
-		int32_t adjacency_list_index = 0;
-		int32_t command_index;
-
-		// Count all the incoming connections to every node by traversing their adjacency list.
-		command_degrees.resize(command_count);
-		memset(command_degrees.ptr(), 0, sizeof(uint32_t) * command_degrees.size());
-		for (uint32_t i = 0; i < command_count; i++) {
-			const RecordedCommand &recorded_command = *reinterpret_cast<const RecordedCommand *>(&command_data[command_data_offsets[i]]);
-			adjacency_list_index = recorded_command.adjacent_command_list_index;
-			while (adjacency_list_index >= 0) {
-				const RecordedCommandListNode &command_list_node = command_list_nodes[adjacency_list_index];
-				DEV_ASSERT((command_list_node.command_index != int32_t(i)) && "Command can't have itself as a dependency.");
-				command_degrees[command_list_node.command_index] += 1;
-				adjacency_list_index = command_list_node.next_list_index;
-			}
-		}
-
-		// Push to the stack all nodes that have no incoming connections.
-		command_stack.clear();
-		for (uint32_t i = 0; i < command_count; i++) {
-			if (command_degrees[i] == 0) {
-				command_stack.push_back(i);
-			}
-		}
-
-		sorted_command_indices.clear();
-		while (!command_stack.is_empty()) {
-			// Pop command from the stack.
-			command_index = command_stack[command_stack.size() - 1];
-			command_stack.resize(command_stack.size() - 1);
-
-			// Add it to the sorted commands.
-			sorted_command_indices.push_back(command_index);
-
-			// Search for its adjacents and lower their degree for every visit. If the degree reaches zero, we push the command to the stack.
-			const uint32_t command_data_offset = command_data_offsets[command_index];
-			const RecordedCommand &recorded_command = *reinterpret_cast<const RecordedCommand *>(&command_data[command_data_offset]);
-			adjacency_list_index = recorded_command.adjacent_command_list_index;
-			while (adjacency_list_index >= 0) {
-				const RecordedCommandListNode &command_list_node = command_list_nodes[adjacency_list_index];
-				uint32_t &command_degree = command_degrees[command_list_node.command_index];
-				DEV_ASSERT(command_degree > 0);
-				command_degree--;
-				if (command_degree == 0) {
-					command_stack.push_back(command_list_node.command_index);
-				}
-
-				adjacency_list_index = command_list_node.next_list_index;
-			}
-		}
-
 		// Batch buffer, texture, draw lists and compute operations together.
 		const uint32_t PriorityTable[] = {
 			0, // TYPE_NONE
@@ -2668,14 +2614,15 @@ void RenderingDeviceGraph::end(bool p_reorder_commands, bool p_full_barriers, RD
 		commands_sorted.clear();
 		commands_sorted.resize(command_count);
 
+		// Dependencies always point from a previously recorded command to a later one.
+		// Each command's level is final when reached in recording order.
 		for (uint32_t i = 0; i < command_count; i++) {
-			const int32_t sorted_command_index = sorted_command_indices[i];
-			const uint32_t command_data_offset = command_data_offsets[sorted_command_index];
-			const RecordedCommand recorded_command = *reinterpret_cast<const RecordedCommand *>(&command_data[command_data_offset]);
-			const uint32_t next_command_level = commands_sorted[sorted_command_index].level + 1;
-			adjacency_list_index = recorded_command.adjacent_command_list_index;
+			const RecordedCommand &recorded_command = *reinterpret_cast<const RecordedCommand *>(&command_data[command_data_offsets[i]]);
+			const uint32_t next_command_level = commands_sorted[i].level + 1;
+			int32_t adjacency_list_index = recorded_command.adjacent_command_list_index;
 			while (adjacency_list_index >= 0) {
 				const RecordedCommandListNode &command_list_node = command_list_nodes[adjacency_list_index];
+				DEV_ASSERT(int32_t(i) < command_list_node.command_index);
 				uint32_t &adjacent_command_level = commands_sorted[command_list_node.command_index].level;
 				if (adjacent_command_level < next_command_level) {
 					adjacent_command_level = next_command_level;
@@ -2684,8 +2631,8 @@ void RenderingDeviceGraph::end(bool p_reorder_commands, bool p_full_barriers, RD
 				adjacency_list_index = command_list_node.next_list_index;
 			}
 
-			commands_sorted[sorted_command_index].index = sorted_command_index;
-			commands_sorted[sorted_command_index].priority = PriorityTable[recorded_command.type];
+			commands_sorted[i].index = i;
+			commands_sorted[i].priority = PriorityTable[recorded_command.type];
 		}
 	} else {
 		commands_sorted.clear();

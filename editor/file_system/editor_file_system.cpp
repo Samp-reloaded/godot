@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "editor_file_system.h"
+#include "core/profiling/execution_detail_profile.h"
 
 #include "core/config/project_settings.h"
 #include "core/extension/gdextension_manager.h"
@@ -315,6 +316,7 @@ void EditorFileSystem::_scan_for_uid_directory(const ScannedDirectory *p_scan_di
 }
 
 void EditorFileSystem::_first_scan_filesystem() {
+	GodotProfileExecutionZone("godot_editor_import", "EditorFileSystem::_first_scan_filesystem");
 	EditorProgress ep = EditorProgress("first_scan_filesystem", TTR("Project initialization"), 5);
 	HashSet<String> existing_class_names;
 	HashSet<String> extensions;
@@ -407,6 +409,7 @@ void EditorFileSystem::_first_scan_process_scripts(const ScannedDirectory *p_sca
 }
 
 void EditorFileSystem::_scan_filesystem() {
+	GodotProfileExecutionZone("godot_editor_import", "EditorFileSystem::_scan_filesystem");
 	// On the first scan, the first_scan_root_dir is created in _first_scan_filesystem.
 	ERR_FAIL_COND(!scanning || new_filesystem || (first_scan && !first_scan_root_dir));
 
@@ -587,7 +590,8 @@ bool EditorFileSystem::_is_test_for_reimport_needed(const String &p_path, uint64
 	return false;
 }
 
-bool EditorFileSystem::_test_for_reimport(const String &p_path, const String &p_expected_import_md5) {
+bool EditorFileSystem::_test_for_reimport(const String &p_path, const String &p_expected_import_md5, Vector<String> &r_import_dest_paths) {
+	GodotProfileExecutionZone("godot_editor_import", "EditorFileSystem::_test_for_reimport");
 	if (p_expected_import_md5.is_empty()) {
 		// Marked as reimportation needed.
 		return true;
@@ -699,6 +703,8 @@ bool EditorFileSystem::_test_for_reimport(const String &p_path, const String &p_
 		// Reimport settings are out of sync with project settings, reimport.
 		return true;
 	}
+
+	r_import_dest_paths = to_check;
 
 	// Read the md5's from a separate file (so the import parameters aren't dependent on the file version).
 	String base_path = ResourceFormatImporter::get_singleton()->get_import_base_path(p_path);
@@ -991,7 +997,8 @@ bool EditorFileSystem::_update_scan_actions() {
 				ERR_CONTINUE(idx == -1);
 				String full_path = ia.dir->get_file_path(idx);
 
-				bool need_reimport = _test_for_reimport(full_path, ia.dir->files[idx]->import_md5);
+				Vector<String> import_dest_paths;
+				bool need_reimport = _test_for_reimport(full_path, ia.dir->files[idx]->import_md5, import_dest_paths);
 				if (need_reimport) {
 					// Must reimport.
 					reimports.push_back(full_path);
@@ -1010,7 +1017,7 @@ bool EditorFileSystem::_update_scan_actions() {
 					if (ia.dir->files[idx]->import_md5.is_empty()) {
 						ia.dir->files[idx]->import_md5 = FileAccess::get_md5(full_path + ".import");
 					}
-					ia.dir->files[idx]->import_dest_paths = _get_import_dest_paths(full_path);
+					ia.dir->files[idx]->import_dest_paths = import_dest_paths;
 				}
 
 				fs_changed = true;
@@ -2615,6 +2622,7 @@ void EditorFileSystem::filesystem_changed() {
 }
 
 Error EditorFileSystem::_reimport_group(const String &p_group_file, const Vector<String> &p_files) {
+	GodotProfileExecutionZone("godot_editor_import", "EditorFileSystem::_reimport_group");
 	String importer_name;
 
 	HashMap<String, HashMap<StringName, Variant>> source_file_options;
@@ -2811,6 +2819,8 @@ Error EditorFileSystem::_reimport_group(const String &p_group_file, const Vector
 }
 
 Error EditorFileSystem::_reimport_file(const String &p_file, const HashMap<StringName, Variant> &p_custom_options, const String &p_custom_importer, Variant *p_generator_parameters, bool p_update_file_system) {
+	GodotProfileExecutionZone("godot_editor_import", "EditorFilesystem::reimport_file");
+	GodotProfileExecutionDetail(GodotExecutionDetailKind::IO, "Editor import source", p_file.left(2048).utf8());
 	print_verbose(vformat("EditorFileSystem: Importing file: %s", p_file));
 	uint64_t start_time = OS::get_singleton()->get_ticks_msec();
 
@@ -2939,7 +2949,14 @@ Error EditorFileSystem::_reimport_file(const String &p_file, const HashMap<Strin
 	List<String> import_variants;
 	List<String> gen_files;
 	Variant meta;
-	Error err = importer->import(uid, p_file, base_path, params, &import_variants, &gen_files, &meta);
+	Error err;
+	{
+		GodotProfileExecutionZone("godot_editor_import", "EditorFilesystem::importer_execute");
+		err = importer->import(uid, p_file, base_path, params, &import_variants, &gen_files, &meta);
+	}
+#ifdef GODOT_USE_PERFETTO
+	TRACE_EVENT_INSTANT("godot_editor_import", "Editor import result", "error", int(err), "generated_files", gen_files.size(), "platform_variants", import_variants.size());
+#endif
 
 	// As import is complete, save the .import file.
 
@@ -3037,6 +3054,7 @@ Error EditorFileSystem::_reimport_file(const String &p_file, const HashMap<Strin
 
 	// Store the md5's of the various files. These are stored separately so that the .import files can be version controlled.
 	{
+		GodotProfileExecutionZone("godot_editor_import", "EditorFilesystem::hash_and_write_metadata");
 		Ref<FileAccess> md5s = FileAccess::open(base_path + ".md5", FileAccess::WRITE);
 		ERR_FAIL_COND_V_MSG(md5s.is_null(), ERR_FILE_CANT_OPEN, "Cannot open MD5 file '" + base_path + ".md5'.");
 
@@ -3247,15 +3265,18 @@ void EditorFileSystem::_refresh_filesystem() {
 }
 
 void EditorFileSystem::_reimport_thread(uint32_t p_index, ImportThreadData *p_import_data) {
+	GodotProfileExecutionZone("godot_editor_import", "EditorFilesystem::import_worker");
 	ResourceLoader::set_is_import_thread(true);
 	int file_idx = p_import_data->reimport_from + int(p_index);
 	_reimport_file(p_import_data->reimport_files[file_idx].path);
 	ResourceLoader::set_is_import_thread(false);
-
-	p_import_data->imported_sem->post();
+	if (p_import_data->completed_count.increment() == p_import_data->item_count) {
+		p_import_data->completed.post();
+	}
 }
 
 void EditorFileSystem::reimport_files(const Vector<String> &p_files) {
+	GodotProfileExecutionZone("godot_editor_import", "EditorFileSystem::reimport_files");
 	ERR_FAIL_COND_MSG(importing, "Attempted to call reimport_files() recursively, this is not allowed.");
 	importing = true;
 
@@ -3287,7 +3308,10 @@ void EditorFileSystem::reimport_files(const Vector<String> &p_files) {
 			file = ResourceUID::get_singleton()->get_id_path(uid);
 		}
 
-		String group_file = ResourceFormatImporter::get_singleton()->get_import_group_file(file);
+		ImportFile ifile;
+		ifile.path = file;
+		String group_file;
+		ResourceFormatImporter::get_singleton()->get_import_order_threads_and_importer(file, ifile.order, ifile.threaded, ifile.importer, &group_file);
 
 		if (group_file_cache.has(file)) {
 			// Maybe the file itself is a group!
@@ -3302,9 +3326,6 @@ void EditorFileSystem::reimport_files(const Vector<String> &p_files) {
 			groups_to_reimport.insert(group_file);
 		} else {
 			// It's a regular file.
-			ImportFile ifile;
-			ifile.path = file;
-			ResourceFormatImporter::get_singleton()->get_import_order_threads_and_importer(file, ifile.order, ifile.threaded, ifile.importer);
 			reloads.push_back(file);
 			reimport_files.push_back(ifile);
 		}
@@ -3336,7 +3357,6 @@ void EditorFileSystem::reimport_files(const Vector<String> &p_files) {
 #endif
 
 	int from = 0;
-	Semaphore imported_sem;
 	for (int i = 0; i < reimport_files.size(); i++) {
 		if (groups_to_reimport.has(reimport_files[i].path)) {
 			from = i + 1;
@@ -3345,7 +3365,7 @@ void EditorFileSystem::reimport_files(const Vector<String> &p_files) {
 
 		if (use_multiple_threads && reimport_files[i].threaded) {
 			if (i + 1 == reimport_files.size() || reimport_files[i + 1].importer != reimport_files[from].importer || groups_to_reimport.has(reimport_files[i + 1].path)) {
-				if (from - i == 0) {
+				if (from == i) {
 					// Single file, do not use threads.
 					ep->step(reimport_files[i].path.get_file(), i, false);
 					_reimport_file(reimport_files[i].path);
@@ -3357,34 +3377,42 @@ void EditorFileSystem::reimport_files(const Vector<String> &p_files) {
 						continue;
 					}
 
-					importer->import_threaded_begin();
+					{
+						GodotProfileExecutionZone("godot_editor_import", "EditorFilesystem::threaded_import_begin");
+						importer->import_threaded_begin();
+					}
+					GodotProfileExecutionZone("godot_editor_import", "EditorFilesystem::threaded_import_group");
 
 					ImportThreadData tdata;
 					tdata.reimport_from = from;
 					tdata.reimport_files = reimport_files.ptr();
-					tdata.imported_sem = &imported_sem;
 
-					int item_count = i - from + 1;
-					WorkerThreadPool::GroupID group_task = WorkerThreadPool::get_singleton()->add_template_group_task(this, &EditorFileSystem::_reimport_thread, &tdata, item_count, -1, false, vformat(TTR("Import resources of type: %s"), reimport_files[from].importer));
+					tdata.item_count = i - from + 1;
+					WorkerThreadPool::GroupID group_task;
+					{
+						GodotProfileExecutionZone("godot_editor_import", "EditorFilesystem::dispatch_import_group");
+						group_task = WorkerThreadPool::get_singleton()->add_template_group_task(this, &EditorFileSystem::_reimport_thread, &tdata, tdata.item_count, -1, false, vformat(TTR("Import resources of type: %s"), reimport_files[from].importer));
+					}
 
-					int imported_count = 0;
-					while (true) {
-						while (true) {
-							ep->step(reimport_files[imported_count].path.get_file(), from + imported_count, false);
-							if (imported_sem.try_wait()) {
-								imported_count++;
-								break;
-							}
-						}
-						if (imported_count == item_count) {
-							break;
+					{
+						GodotProfileExecutionZone("godot_editor_import", "EditorFilesystem::poll_import_group_progress");
+						const String group_label = vformat(TTR("Importing resources of type: %s"), reimport_files[from].importer);
+						ep->step(group_label, from, false);
+						// Wake immediately on completion and periodically to pump the progress UI.
+						while (!tdata.completed.wait_for(200000)) {
+							ep->step(group_label, from + int(tdata.completed_count.get()), false);
 						}
 					}
 
-					WorkerThreadPool::get_singleton()->wait_for_group_task_completion(group_task);
-					DEV_ASSERT(!imported_sem.try_wait());
+					{
+						GodotProfileExecutionZone("godot_editor_import", "EditorFilesystem::join_import_group");
+						WorkerThreadPool::get_singleton()->wait_for_group_task_completion(group_task);
+					}
 
-					importer->import_threaded_end();
+					{
+						GodotProfileExecutionZone("godot_editor_import", "EditorFilesystem::threaded_import_end");
+						importer->import_threaded_end();
+					}
 				}
 
 				from = i + 1;

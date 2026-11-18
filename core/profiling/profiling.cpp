@@ -195,19 +195,28 @@ void godot_cleanup_profiler() {
 }
 
 #elif defined(GODOT_USE_PERFETTO)
+
+#include "perfetto_capture.h"
+
 PERFETTO_TRACK_EVENT_STATIC_STORAGE();
 
 void godot_init_profiler() {
+#ifdef WINDOWS_ENABLED
+	godot_perfetto_initialize();
+#else
 	perfetto::TracingInitArgs args;
 
 	args.backends |= perfetto::kSystemBackend;
 
 	perfetto::Tracing::Initialize(args);
 	perfetto::TrackEvent::Register();
+#endif
 }
 
 void godot_cleanup_profiler() {
-	// Stub
+#ifdef WINDOWS_ENABLED
+	godot_perfetto_shutdown();
+#endif
 }
 
 #elif defined(GODOT_USE_INSTRUMENTS)

@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "skeleton_3d.h"
+#include "core/profiling/execution_detail_profile.h"
 #include "skeleton_3d.compat.inc"
 
 #include "core/object/callable_mp.h"
@@ -312,6 +313,10 @@ void Skeleton3D::_notification(int p_what) {
 		} break;
 #endif // TOOLS_ENABLED
 		case NOTIFICATION_UPDATE_SKELETON: {
+#ifdef GODOT_USE_PERFETTO
+			TRACE_EVENT("godot_animation", "Skeleton3D::update_skeleton", "bone_count", bones.size(),
+					"skin_count", skin_bindings.size());
+#endif
 			// Update bone transforms to apply unprocessed poses.
 			force_update_all_dirty_bones();
 
@@ -347,11 +352,18 @@ void Skeleton3D::_notification(int p_what) {
 				return;
 			}
 
-			emit_signal(SceneStringName(skeleton_updated));
+			{
+				GodotProfileExecutionZone("godot_animation", "Skeleton3D::skeleton_updated_callbacks");
+				emit_signal(SceneStringName(skeleton_updated));
+			}
 
 			// Update skins.
 			RenderingServer *rs = RenderingServer::get_singleton();
 			for (SkinReference *E : skin_bindings) {
+#ifdef GODOT_USE_PERFETTO
+				TRACE_EVENT("godot_animation", "Skeleton3D::update_skin", "bind_count", E->skin->get_bind_count(),
+						"rebind", E->skeleton_version != version);
+#endif
 				const Skin *skin = E->skin.operator->();
 				RID skeleton = E->skeleton;
 				uint32_t bind_count = skin->get_bind_count();
@@ -1060,6 +1072,7 @@ void Skeleton3D::force_update_all_dirty_bones() {
 }
 
 void Skeleton3D::_force_update_all_dirty_bones() const {
+	GodotProfileExecutionZone("godot_animation", "Skeleton3D::_force_update_all_dirty_bones");
 	if (!dirty) {
 		return;
 	}
@@ -1175,6 +1188,7 @@ void Skeleton3D::_find_modifiers() {
 }
 
 void Skeleton3D::_process_modifiers() {
+	GodotProfileExecutionZone("godot_animation", "Skeleton3D::_process_modifiers");
 	for (const ObjectID &oid : modifiers) {
 		Object *t_obj = ObjectDB::get_instance(oid);
 		if (!t_obj) {

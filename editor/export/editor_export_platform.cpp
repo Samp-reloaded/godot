@@ -374,7 +374,7 @@ void EditorExportPlatform::_unload_patches() {
 	patch_temp_dirs.clear();
 }
 
-Error EditorExportPlatform::_encrypt_and_store_data(Ref<FileAccess> p_fd, const String &p_path, const Vector<uint8_t> &p_data, const Vector<String> &p_enc_in_filters, const Vector<String> &p_enc_ex_filters, const Vector<uint8_t> &p_key, uint64_t p_seed, bool &r_encrypt) {
+Error EditorExportPlatform::_encrypt_and_store_data(FileAccess &p_fd, const String &p_path, const Vector<uint8_t> &p_data, const Vector<String> &p_enc_in_filters, const Vector<String> &p_enc_ex_filters, const Vector<uint8_t> &p_key, uint64_t p_seed, bool &r_encrypt, uint8_t r_md5[16]) {
 	r_encrypt = false;
 	for (int i = 0; i < p_enc_in_filters.size(); ++i) {
 		if (p_path.matchn(p_enc_in_filters[i]) || p_path.trim_prefix("res://").matchn(p_enc_in_filters[i])) {
@@ -390,8 +390,6 @@ Error EditorExportPlatform::_encrypt_and_store_data(Ref<FileAccess> p_fd, const 
 		}
 	}
 
-	Ref<FileAccessEncrypted> fae;
-	Ref<FileAccess> ftmp = p_fd;
 	if (r_encrypt) {
 		Vector<uint8_t> iv;
 		if (p_seed != 0) {
@@ -410,22 +408,11 @@ Error EditorExportPlatform::_encrypt_and_store_data(Ref<FileAccess> p_fd, const 
 			}
 		}
 
-		fae.instantiate();
-		ERR_FAIL_COND_V(fae.is_null(), ERR_FILE_CANT_OPEN);
-
-		Error err = fae->open_and_parse(ftmp, p_key, FileAccessEncrypted::MODE_WRITE_AES256, false, iv);
-		ERR_FAIL_COND_V(err != OK, ERR_FILE_CANT_OPEN);
-		ftmp = fae;
+		return FileAccessEncrypted::store_encrypted(p_fd, p_data, p_key, r_md5, false, iv);
 	}
 
-	// Store file content.
-	ftmp->store_buffer(p_data.ptr(), p_data.size());
-
-	if (fae.is_valid()) {
-		ftmp.unref();
-		fae.unref();
-	}
-	return OK;
+	ERR_FAIL_COND_V(!p_fd.store_buffer(p_data), ERR_FILE_CANT_WRITE);
+	return CryptoCore::md5(p_data.ptr(), p_data.size(), r_md5);
 }
 
 Error EditorExportPlatform::_save_pack_file(const Ref<EditorExportPreset> &p_preset, void *p_userdata, const String &p_path, const Vector<uint8_t> &p_data, int p_file, int p_total, const Vector<String> &p_enc_in_filters, const Vector<String> &p_enc_ex_filters, const Vector<uint8_t> &p_key, uint64_t p_seed, bool p_delta) {
@@ -438,6 +425,7 @@ Error EditorExportPlatform::_save_pack_file(const Ref<EditorExportPreset> &p_pre
 	Ref<FileAccess> ftmp;
 	if (pd->use_sparse_pck) {
 		ftmp = FileAccess::open(pd->path.get_base_dir().path_join(simplified_path.trim_prefix("res://")), FileAccess::WRITE);
+		ERR_FAIL_COND_V(ftmp.is_null(), ERR_FILE_CANT_OPEN);
 	} else {
 		ftmp = pd->f;
 	}
@@ -447,7 +435,9 @@ Error EditorExportPlatform::_save_pack_file(const Ref<EditorExportPreset> &p_pre
 	sd.ofs = (pd->use_sparse_pck) ? 0 : pd->f->get_position();
 	sd.size = p_data.size();
 	sd.delta = p_delta;
-	Error err = _encrypt_and_store_data(ftmp, simplified_path, p_data, p_enc_in_filters, p_enc_ex_filters, p_key, p_seed, sd.encrypted);
+	Error err = sd.md5.resize(16);
+	ERR_FAIL_COND_V(err != OK, err);
+	err = _encrypt_and_store_data(*ftmp.ptr(), simplified_path, p_data, p_enc_in_filters, p_enc_ex_filters, p_key, p_seed, sd.encrypted, sd.md5.ptrw());
 	if (err != OK) {
 		return err;
 	}
@@ -459,16 +449,6 @@ Error EditorExportPlatform::_save_pack_file(const Ref<EditorExportPreset> &p_pre
 		int pad = _get_pad(PCK_PADDING, pd->f->get_position());
 		for (int i = 0; i < pad; i++) {
 			pd->f->store_8(0);
-		}
-	}
-
-	// Store MD5 of original file.
-	{
-		unsigned char hash[16];
-		CryptoCore::md5(p_data.ptr(), p_data.size(), hash);
-		sd.md5.resize(16);
-		for (int i = 0; i < 16; i++) {
-			sd.md5.write[i] = hash[i];
 		}
 	}
 
@@ -1015,25 +995,32 @@ String EditorExportPlatform::_export_customize(const String &p_path, LocalVector
 		return p_path; // do none
 	}
 
-	// Check if a cache exists
+	const uint64_t mod_time = FileAccess::get_modified_time(p_path);
+	auto get_source_md5 = [&p_path]() {
+		String md5 = FileAccess::get_md5(p_path);
+		const String import_path = p_path + ".import";
+		if (FileAccess::exists(import_path)) {
+			// The cache stores both digest strings, in this order.
+			md5 += FileAccess::get_md5(import_path);
+		}
+		return md5;
+	};
+	String md5;
+
+	// Check if a cache exists.
 	if (export_cache.has(p_path)) {
 		FileExportCache &fec = export_cache[p_path];
 
 		if (fec.saved_path.is_empty() || FileAccess::exists(fec.saved_path)) {
 			// Destination file exists (was not erased) or not needed
 
-			uint64_t mod_time = FileAccess::get_modified_time(p_path);
 			if (fec.source_modified_time == mod_time) {
 				// Cached (modified time matches).
 				fec.used = true;
 				return fec.saved_path.is_empty() ? p_path : fec.saved_path;
 			}
 
-			String md5 = FileAccess::get_md5(p_path);
-			if (FileAccess::exists(p_path + ".import")) {
-				// Also consider the import file in the string
-				md5 += FileAccess::get_md5(p_path + ".import");
-			}
+			md5 = get_source_md5();
 			if (fec.source_md5 == md5) {
 				// Cached (md5 matches).
 				fec.source_modified_time = mod_time;
@@ -1045,15 +1032,9 @@ String EditorExportPlatform::_export_customize(const String &p_path, LocalVector
 
 	FileExportCache fec;
 	fec.used = true;
-	fec.source_modified_time = FileAccess::get_modified_time(p_path);
+	fec.source_modified_time = mod_time;
 
-	String md5 = FileAccess::get_md5(p_path);
-	if (FileAccess::exists(p_path + ".import")) {
-		// Also consider the import file in the string
-		md5 += FileAccess::get_md5(p_path + ".import");
-	}
-
-	fec.source_md5 = md5;
+	fec.source_md5 = md5.is_empty() ? get_source_md5() : md5;
 
 	// Check if it should convert
 

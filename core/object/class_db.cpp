@@ -36,6 +36,9 @@
 #include "core/templates/sort_array.h"
 #include "core/version.h"
 
+#include <memory>
+#include <utility>
+
 #define ERR_FAIL_NO_CLASS(m_type, m_class) ERR_FAIL_NULL_MSG(m_type, vformat("Cannot get class \"%s\".", m_class))
 
 #ifdef DEBUG_ENABLED
@@ -67,6 +70,50 @@ ClassDB::APIType ClassDB::get_current_api() {
 HashMap<StringName, ClassDB::ClassInfo> ClassDB::classes;
 HashMap<StringName, StringName> ClassDB::resource_base_extensions;
 HashMap<StringName, StringName> ClassDB::compat_classes;
+
+namespace {
+using DefaultPropertyValue = std::shared_ptr<const Variant>;
+using ClassDefaultProperties = HashMap<StringName, DefaultPropertyValue>;
+RWLock class_defaults_lock;
+HashMap<StringName, ClassDefaultProperties> default_values;
+HashSet<StringName> default_values_cached;
+uint64_t class_defaults_generation = 0; // An unload/reset invalidates pending publications.
+
+// Copying only the shared owner keeps Variant callbacks outside the cache lock.
+DefaultPropertyValue find_default_value(const StringName &p_class, const StringName &p_property) {
+	if (const ClassDefaultProperties *properties = default_values.getptr(p_class)) {
+		if (const DefaultPropertyValue *value = properties->getptr(p_property)) {
+			return *value;
+		}
+	}
+	return {};
+}
+
+struct DefaultClassPopulation {
+	static thread_local DefaultClassPopulation *active;
+	const StringName &class_name;
+	ClassDefaultProperties inferred;
+	DefaultClassPopulation *previous = active;
+
+	explicit DefaultClassPopulation(const StringName &p_class) :
+			class_name(p_class) {
+		active = this;
+	}
+	~DefaultClassPopulation() {
+		active = previous;
+	}
+
+	static DefaultClassPopulation *find(const StringName &p_class) {
+		for (DefaultClassPopulation *scope = active; scope; scope = scope->previous) {
+			if (scope->class_name == p_class) {
+				return scope;
+			}
+		}
+		return nullptr;
+	}
+};
+thread_local DefaultClassPopulation *DefaultClassPopulation::active = nullptr;
+} // namespace
 
 #ifdef TOOLS_ENABLED
 HashMap<StringName, ObjectGDExtension> ClassDB::placeholder_extensions;
@@ -1480,10 +1527,11 @@ void ClassDB::add_property(const StringName &p_class, const PropertyInfo &p_pinf
 }
 
 void ClassDB::set_property_default_value(const StringName &p_class, const StringName &p_name, const Variant &p_default) {
-	if (!default_values.has(p_class)) {
-		default_values[p_class] = HashMap<StringName, Variant>();
+	DefaultPropertyValue value = std::make_shared<const Variant>(p_default);
+	{
+		RWLockWrite lock(class_defaults_lock);
+		std::swap(default_values[p_class][p_name], value);
 	}
-	default_values[p_class][p_name] = p_default;
 }
 
 void ClassDB::add_linked_property(const StringName &p_class, const String &p_property, const String &p_linked_property) {
@@ -2166,65 +2214,83 @@ void ClassDB::get_extensions_for_type(const StringName &p_class, List<String> *p
 	}
 }
 
-HashMap<StringName, HashMap<StringName, Variant>> ClassDB::default_values;
-HashSet<StringName> ClassDB::default_values_cached;
-
 Variant ClassDB::class_get_default_property_value(const StringName &p_class, const StringName &p_property, bool *r_valid) {
-	if (!default_values_cached.has(p_class)) {
-		if (!default_values.has(p_class)) {
-			default_values[p_class] = HashMap<StringName, Variant>();
-		}
+	DefaultPropertyValue value;
+	bool cached;
+	uint64_t generation;
+	{
+		RWLockRead lock(class_defaults_lock);
+		cached = default_values_cached.has(p_class);
+		value = find_default_value(p_class, p_property);
+		generation = class_defaults_generation;
+	}
 
-		Object *c = nullptr;
-		bool cleanup_c = false;
+	if (!cached) {
+		if (const DefaultClassPopulation *existing = DefaultClassPopulation::find(p_class)) {
+			// Constructors and getters may query their own class, directly or
+			// through another initializing class. Only values seen so far exist.
+			if (!value) {
+				if (const DefaultPropertyValue *known = existing->inferred.getptr(p_property)) {
+					value = *known;
+				}
+			}
+		} else {
+			DefaultClassPopulation population(p_class);
+			Object *c = nullptr;
+			bool cleanup_c = false;
 
-		if (Engine::get_singleton()->has_singleton(p_class)) {
-			c = Engine::get_singleton()->get_singleton_object(p_class);
-			cleanup_c = false;
-		} else if (ClassDB::can_instantiate(p_class) && !ClassDB::is_virtual(p_class)) { // Keep this condition in sync with doc_tools.cpp get_documentation_default_value.
-			c = ClassDB::instantiate_no_placeholders(p_class);
-			cleanup_c = true;
-		}
+			if (Engine::get_singleton()->has_singleton(p_class)) {
+				c = Engine::get_singleton()->get_singleton_object(p_class);
+			} else if (ClassDB::can_instantiate(p_class) && !ClassDB::is_virtual(p_class)) { // Keep this condition in sync with doc_tools.cpp get_documentation_default_value.
+				c = ClassDB::instantiate_no_placeholders(p_class);
+				cleanup_c = true;
+			}
 
-		if (c) {
-			List<PropertyInfo> plist;
-			c->get_property_list(&plist);
-			for (const PropertyInfo &E : plist) {
-				if (E.usage & (PROPERTY_USAGE_STORAGE | PROPERTY_USAGE_EDITOR)) {
-					if (!default_values[p_class].has(E.name)) {
-						Variant v = c->get(E.name);
-						default_values[p_class][E.name] = v;
+			if (c) {
+				List<PropertyInfo> plist;
+				c->get_property_list(&plist);
+				for (const PropertyInfo &E : plist) {
+					if (!(E.usage & (PROPERTY_USAGE_STORAGE | PROPERTY_USAGE_EDITOR)) || population.inferred.has(E.name)) {
+						continue;
 					}
+					bool already_defined;
+					{
+						RWLockRead lock(class_defaults_lock);
+						const ClassDefaultProperties *properties = default_values.getptr(p_class);
+						already_defined = properties && properties->has(E.name);
+					}
+					if (!already_defined) {
+						population.inferred.insert(E.name, std::make_shared<const Variant>(c->get(E.name)));
+					}
+				}
+				if (cleanup_c) {
+					memdelete(c);
 				}
 			}
 
-			if (cleanup_c) {
-				memdelete(c);
+			DefaultPropertyValue current;
+			{
+				RWLockWrite lock(class_defaults_lock);
+				if (generation == class_defaults_generation && !default_values_cached.has(p_class)) {
+					ClassDefaultProperties &properties = default_values[p_class];
+					for (const KeyValue<StringName, DefaultPropertyValue> &property : population.inferred) {
+						if (!properties.has(property.key)) {
+							properties.insert(property.key, property.value);
+						}
+					}
+					default_values_cached.insert(p_class);
+				}
+				current = find_default_value(p_class, p_property);
 			}
+			value = std::move(current);
 		}
-
-		default_values_cached.insert(p_class);
-	}
-
-	if (!default_values.has(p_class)) {
-		if (r_valid != nullptr) {
-			*r_valid = false;
-		}
-		return Variant();
-	}
-
-	if (!default_values[p_class].has(p_property)) {
-		if (r_valid != nullptr) {
-			*r_valid = false;
-		}
-		return Variant();
 	}
 
 	if (r_valid != nullptr) {
-		*r_valid = true;
+		*r_valid = bool(value);
 	}
 
-	Variant var = default_values[p_class][p_property];
+	Variant var = value ? *value : Variant();
 
 #ifdef DEBUG_ENABLED
 	// Some properties may have an instantiated Object as default value,
@@ -2300,8 +2366,16 @@ void ClassDB::unregister_extension_class(const StringName &p_class, bool p_free_
 		}
 	}
 	classes.erase(p_class);
-	default_values_cached.erase(p_class);
-	default_values.erase(p_class);
+	ClassDefaultProperties retired;
+	{
+		RWLockWrite lock(class_defaults_lock);
+		++class_defaults_generation;
+		default_values_cached.erase(p_class);
+		if (ClassDefaultProperties *properties = default_values.getptr(p_class)) {
+			retired = std::move(*properties);
+			default_values.erase(p_class);
+		}
+	}
 #ifdef TOOLS_ENABLED
 	placeholder_extensions.erase(p_class);
 #endif
@@ -2336,8 +2410,13 @@ Object *ClassDB::_instantiate_allow_unexposed(const StringName &p_class) {
 }
 
 void ClassDB::cleanup_defaults() {
-	default_values.clear();
-	default_values_cached.clear();
+	HashMap<StringName, ClassDefaultProperties> retired;
+	{
+		RWLockWrite lock(class_defaults_lock);
+		++class_defaults_generation;
+		retired = std::move(default_values);
+		default_values_cached.clear();
+	}
 }
 
 LocalVector<GDType **> ClassDB::gdtype_autorelease_pool;

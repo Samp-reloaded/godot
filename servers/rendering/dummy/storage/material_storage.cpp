@@ -31,6 +31,7 @@
 #include "material_storage.h"
 
 #include "core/config/project_settings.h"
+#include "core/profiling/execution_detail_profile.h"
 
 using namespace RendererDummy;
 
@@ -189,17 +190,18 @@ void MaterialStorage::shader_set_code(RID p_shader, const String &p_code) {
 	ShaderCompiler::GeneratedCode gen_code;
 
 	Error err = MaterialStorage::get_singleton()->dummy_compiler.compile(new_mode, p_code, &actions, "", gen_code);
+	// The renderer dispatches code changes and parameter queries on the same owner thread.
+	// Refresh from the compiler's resulting uniform map even if the compile reports an error.
+	shader->rebuild_local_uniform_properties();
 	ERR_FAIL_COND_MSG(err != OK, "Shader compilation failed.");
 }
 
-void MaterialStorage::get_shader_parameter_list(RID p_shader, List<PropertyInfo> *p_param_list) const {
-	DummyShader *shader = shader_owner.get_or_null(p_shader);
-	ERR_FAIL_NULL(shader);
-
+void MaterialStorage::DummyShader::rebuild_local_uniform_properties() {
+	GodotProfileExecutionZone("godot_resources", "DummyShader::rebuild_local_uniform_properties");
 	SortArray<Pair<StringName, int>, ShaderLanguage::UniformOrderComparator> sorter;
 	LocalVector<Pair<StringName, int>> filtered_uniforms;
 
-	for (const KeyValue<StringName, ShaderLanguage::ShaderNode::Uniform> &E : shader->uniforms) {
+	for (const KeyValue<StringName, ShaderLanguage::ShaderNode::Uniform> &E : uniforms) {
 		if (E.value.scope != ShaderLanguage::ShaderNode::Uniform::SCOPE_LOCAL) {
 			continue;
 		}
@@ -208,10 +210,12 @@ void MaterialStorage::get_shader_parameter_list(RID p_shader, List<PropertyInfo>
 	int uniform_count = filtered_uniforms.size();
 	sorter.sort(filtered_uniforms.ptr(), uniform_count);
 
+	local_uniform_properties.clear();
+	local_uniform_properties.reserve(uniform_count);
 	String last_group;
 	for (int i = 0; i < uniform_count; i++) {
 		const StringName &uniform_name = filtered_uniforms[i].first;
-		const ShaderLanguage::ShaderNode::Uniform &uniform = shader->uniforms[uniform_name];
+		const ShaderLanguage::ShaderNode::Uniform &uniform = uniforms[uniform_name];
 
 		String group = uniform.group;
 
@@ -219,15 +223,36 @@ void MaterialStorage::get_shader_parameter_list(RID p_shader, List<PropertyInfo>
 			PropertyInfo pi;
 			pi.usage = PROPERTY_USAGE_GROUP;
 			pi.name = group;
-			p_param_list->push_back(pi);
+			local_uniform_properties.push_back(pi);
 
 			last_group = group;
 		}
 
 		PropertyInfo pi = ShaderLanguage::uniform_to_property_info(uniform);
 		pi.name = uniform_name;
-		p_param_list->push_back(pi);
+		local_uniform_properties.push_back(pi);
 	}
+}
+
+void MaterialStorage::get_shader_parameter_list(RID p_shader, List<PropertyInfo> *p_param_list) const {
+	const DummyShader *shader = shader_owner.get_or_null(p_shader);
+	ERR_FAIL_NULL(shader);
+	for (const PropertyInfo &property : shader->local_uniform_properties) {
+		p_param_list->push_back(property);
+	}
+}
+
+Variant MaterialStorage::shader_get_parameter_default(RID p_shader, const StringName &p_param) const {
+	const DummyShader *shader = shader_owner.get_or_null(p_shader);
+	ERR_FAIL_NULL_V(shader, Variant());
+	const ShaderLanguage::ShaderNode::Uniform *uniform = shader->uniforms.getptr(p_param);
+	if (!uniform) {
+		return Variant();
+	}
+	if (uniform->default_value.is_empty()) {
+		return ShaderLanguage::get_default_datatype_value(uniform->type, uniform->array_size, uniform->hint);
+	}
+	return ShaderLanguage::constant_value_to_variant(uniform->default_value, uniform->type, uniform->array_size, uniform->hint);
 }
 
 RID MaterialStorage::material_allocate() {

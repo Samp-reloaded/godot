@@ -55,6 +55,7 @@
 #include "core/os/process_id.h"
 #include "core/os/time.h"
 #include "core/profiling/profiling.h"
+#include "core/profiling/execution_detail_profile.h"
 #include "core/register_core_types.h"
 #include "core/string/translation_server.h"
 #include "core/variant/variant_parser.h"
@@ -4929,6 +4930,29 @@ bool Main::iteration() {
 	main_timer_sync.set_fixed_fps(fixed_fps);
 
 	const uint64_t ticks_elapsed = ticks - last_ticks;
+#ifdef GODOT_USE_PERFETTO
+	// Publish the completed iteration with the interval from its own start to
+	// this iteration's start. The physics and submission fields share its ID.
+	// Nested editor progress loops remain inside their enclosing frame.
+	static GodotFrameSample previous_profiled_frame;
+	static uint64_t previous_profiled_start = 0;
+	const bool profile_outer_frame = iterating == 1;
+	GodotFrameSample profiled_frame;
+	if (profile_outer_frame) {
+		if (previous_profiled_frame.iteration_id != 0) {
+			previous_profiled_frame.interval_ns = (ticks - previous_profiled_start) * 1000;
+			godot_profile_publish_frame_sample(previous_profiled_frame);
+		}
+		profiled_frame.iteration_id = Engine::get_singleton()->get_process_frames() + 1;
+	}
+	auto finish_frame_sample = [&]() {
+		if (profile_outer_frame) {
+			profiled_frame.iteration_ns = (OS::get_singleton()->get_ticks_usec() - ticks) * 1000;
+			previous_profiled_frame = profiled_frame;
+			previous_profiled_start = ticks;
+		}
+	};
+#endif
 
 	const int physics_ticks_per_second = Engine::get_singleton()->get_user_physics_ticks_per_second();
 	const double physics_step = 1.0 / physics_ticks_per_second;
@@ -4936,6 +4960,9 @@ bool Main::iteration() {
 	const double time_scale = Engine::get_singleton()->get_effective_time_scale();
 
 	MainFrameTime advance = main_timer_sync.advance(physics_step, physics_ticks_per_second);
+#ifdef GODOT_USE_PERFETTO
+	profiled_frame.physics_steps_requested = advance.physics_steps;
+#endif
 	double process_step = advance.process_step;
 	double scaled_step = process_step * time_scale;
 
@@ -4987,8 +5014,14 @@ bool Main::iteration() {
 
 #ifndef PHYSICS_3D_DISABLED
 		GodotProfileZoneGrouped(_physics_zone, "PhysicsServer3D::sync");
-		PhysicsServer3D::get_singleton()->sync();
-		PhysicsServer3D::get_singleton()->flush_queries();
+		{
+			GodotProfileZone("PhysicsServer3D::sync call");
+			PhysicsServer3D::get_singleton()->sync();
+		}
+		{
+			GodotProfileZone("PhysicsServer3D::flush_queries");
+			PhysicsServer3D::get_singleton()->flush_queries();
+		}
 #endif // PHYSICS_3D_DISABLED
 
 #ifndef PHYSICS_2D_DISABLED
@@ -5015,11 +5048,11 @@ bool Main::iteration() {
 		uint64_t navigation_begin = OS::get_singleton()->get_ticks_usec();
 
 #ifndef NAVIGATION_2D_DISABLED
-		GodotProfileZoneGrouped(_profile_zone, "NavigationServer2D::physics_process");
+		GodotProfileZoneGrouped(_physics_zone, "NavigationServer2D::physics_process");
 		NavigationServer2D::get_singleton()->physics_process(physics_step * time_scale);
 #endif // NAVIGATION_2D_DISABLED
 #ifndef NAVIGATION_3D_DISABLED
-		GodotProfileZoneGrouped(_profile_zone, "NavigationServer3D::physics_process");
+		GodotProfileZoneGrouped(_physics_zone, "NavigationServer3D::physics_process");
 		NavigationServer3D::get_singleton()->physics_process(physics_step * time_scale);
 #endif // NAVIGATION_3D_DISABLED
 
@@ -5030,21 +5063,24 @@ bool Main::iteration() {
 #endif // !defined(NAVIGATION_2D_DISABLED) || !defined(NAVIGATION_3D_DISABLED)
 
 #ifndef PHYSICS_3D_DISABLED
-		GodotProfileZoneGrouped(_profile_zone, "3D physics");
+		GodotProfileZoneGrouped(_physics_zone, "3D physics");
 		PhysicsServer3D::get_singleton()->end_sync();
 		PhysicsServer3D::get_singleton()->step(physics_step * time_scale);
 #endif // PHYSICS_3D_DISABLED
 
 #ifndef PHYSICS_2D_DISABLED
-		GodotProfileZoneGrouped(_profile_zone, "2D physics");
+		GodotProfileZoneGrouped(_physics_zone, "2D physics");
 		PhysicsServer2D::get_singleton()->end_sync();
 		PhysicsServer2D::get_singleton()->step(physics_step * time_scale);
 #endif // PHYSICS_2D_DISABLED
 
 		message_queue->flush();
 
-		GodotProfileZoneGrouped(_profile_zone, "main loop iteration end");
+		GodotProfileZoneGrouped(_physics_zone, "main loop iteration end");
 		OS::get_singleton()->get_main_loop()->iteration_end();
+#ifdef GODOT_USE_PERFETTO
+		profiled_frame.physics_steps_executed++;
+#endif
 
 		physics_process_ticks = MAX(physics_process_ticks, OS::get_singleton()->get_ticks_usec() - physics_begin); // keep the largest one for reference
 		physics_process_max = MAX(OS::get_singleton()->get_ticks_usec() - physics_begin, physics_process_max);
@@ -5084,14 +5120,20 @@ bool Main::iteration() {
 
 	if (wants_present || has_pending_resources_for_processing) {
 		wants_present |= force_redraw_requested;
-		if ((!force_redraw_requested) && OS::get_singleton()->is_in_low_processor_usage_mode()) {
-			if (RenderingServer::get_singleton()->has_changed()) {
-				RenderingServer::get_singleton()->draw(wants_present, scaled_step); // flush visual commands
-				Engine::get_singleton()->increment_frames_drawn();
-			}
-		} else {
+		auto submit_draw = [&]() {
+#ifdef GODOT_USE_PERFETTO
+			profiled_frame.render_submission_id = godot_profile_next_operation_id();
+			GodotProfileRenderSubmission submission(profiled_frame.render_submission_id);
+#endif
 			RenderingServer::get_singleton()->draw(wants_present, scaled_step); // flush visual commands
 			Engine::get_singleton()->increment_frames_drawn();
+		};
+		if ((!force_redraw_requested) && OS::get_singleton()->is_in_low_processor_usage_mode()) {
+			if (RenderingServer::get_singleton()->has_changed()) {
+				submit_draw();
+			}
+		} else {
+			submit_draw();
 			force_redraw_requested = false;
 		}
 	}
@@ -5168,6 +5210,9 @@ bool Main::iteration() {
 #endif
 
 	if (fixed_fps != -1) {
+#ifdef GODOT_USE_PERFETTO
+		finish_frame_sample();
+#endif
 		return exit;
 	}
 
@@ -5200,6 +5245,9 @@ bool Main::iteration() {
 	}
 #endif
 
+#ifdef GODOT_USE_PERFETTO
+	finish_frame_sample();
+#endif
 	return exit;
 }
 

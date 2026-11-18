@@ -660,6 +660,16 @@ void AnimationPlayer::set_speed_scale(float p_speed) {
 	speed_scale = p_speed;
 }
 
+bool AnimationPlayer::set_current_animation_custom_speed(float p_custom_speed) {
+	ERR_FAIL_COND_V_MSG(!Math::is_finite(p_custom_speed), false, "Animation custom speed must be finite.");
+	if (!playback.current.is_enabled) {
+		return false;
+	}
+	// Change only the current occurrence: outgoing heads, weights and the fade clock retain their owners.
+	playback.current.speed_scale = p_custom_speed;
+	return true;
+}
+
 float AnimationPlayer::get_speed_scale() const {
 	return speed_scale;
 }
@@ -1028,6 +1038,7 @@ void AnimationPlayer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_speed_scale", "speed"), &AnimationPlayer::set_speed_scale);
 	ClassDB::bind_method(D_METHOD("get_speed_scale"), &AnimationPlayer::get_speed_scale);
 	ClassDB::bind_method(D_METHOD("get_playing_speed"), &AnimationPlayer::get_playing_speed);
+	ClassDB::bind_method(D_METHOD("set_current_animation_custom_speed", "custom_speed"), &AnimationPlayer::set_current_animation_custom_speed);
 
 	ClassDB::bind_method(D_METHOD("set_autoplay", "name"), &AnimationPlayer::set_autoplay);
 	ClassDB::bind_method(D_METHOD("get_autoplay"), &AnimationPlayer::get_autoplay);

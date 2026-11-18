@@ -34,6 +34,8 @@
 
 #ifdef THREADS_ENABLED
 
+#include <chrono>
+
 #ifdef DEBUG_ENABLED
 #include "core/error/error_macros.h"
 #endif
@@ -79,6 +81,21 @@ public:
 #ifdef DEBUG_ENABLED
 		--awaiters;
 #endif
+	}
+
+	bool wait_for(uint32_t p_usec) const {
+		THREADING_NAMESPACE::unique_lock lock(mutex);
+#ifdef DEBUG_ENABLED
+		++awaiters;
+#endif
+		const bool acquired = condition.wait_for(lock, std::chrono::microseconds(p_usec), [this]() { return count != 0; });
+		if (acquired) {
+			--count;
+		}
+#ifdef DEBUG_ENABLED
+		--awaiters;
+#endif
+		return acquired;
 	}
 
 	_ALWAYS_INLINE_ bool try_wait() const {
@@ -139,6 +156,7 @@ class Semaphore {
 public:
 	void post(uint32_t p_count = 1) const {}
 	void wait() const {}
+	bool wait_for(uint32_t p_usec) const { return true; }
 	bool try_wait() const {
 		return true;
 	}

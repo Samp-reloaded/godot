@@ -34,6 +34,7 @@
 
 #include "core/config/project_settings.h"
 #include "core/os/os.h"
+#include "core/profiling/execution_detail_profile.h"
 #include "core/string/print_string.h"
 
 #include <io.h>
@@ -99,6 +100,8 @@ String FileAccessWindows::fix_path(const String &p_path) const {
 }
 
 Error FileAccessWindows::open_internal(const String &p_path, int p_mode_flags) {
+	GodotProfileExecutionZone("godot_io", "FileAccessWindows::open");
+	GodotProfileExecutionDetail(GodotExecutionDetailKind::IO, "File open path", p_path.left(2048).utf8());
 	if (is_path_invalid(p_path)) {
 #ifdef DEBUG_ENABLED
 		if (p_mode_flags != READ) {
@@ -238,6 +241,7 @@ void FileAccessWindows::_close() {
 	if (!f) {
 		return;
 	}
+	GodotProfileExecutionZone("godot_io", "FileAccessWindows::close_and_safe_save");
 
 	fclose(f);
 	f = nullptr;
@@ -291,6 +295,7 @@ bool FileAccessWindows::is_open() const {
 }
 
 void FileAccessWindows::seek(uint64_t p_position) {
+	GodotProfileExecutionDetail(GodotExecutionDetailKind::IO, "File seek", vformat("path=%s offset=%s", path_src.left(2048), p_position).utf8());
 	ERR_FAIL_NULL(f);
 
 	if (_fseeki64(f, p_position, SEEK_SET)) {
@@ -300,6 +305,7 @@ void FileAccessWindows::seek(uint64_t p_position) {
 }
 
 void FileAccessWindows::seek_end(int64_t p_position) {
+	GodotProfileExecutionDetail(GodotExecutionDetailKind::IO, "File seek from end", vformat("path=%s offset=%s", path_src.left(2048), p_position).utf8());
 	ERR_FAIL_NULL(f);
 
 	if (_fseeki64(f, p_position, SEEK_END)) {
@@ -336,6 +342,7 @@ bool FileAccessWindows::eof_reached() const {
 uint64_t FileAccessWindows::get_buffer(uint8_t *p_dst, uint64_t p_length) const {
 	ERR_FAIL_NULL_V(f, -1);
 	ERR_FAIL_COND_V(!p_dst && p_length > 0, -1);
+	GodotProfileLargeIO("FileAccessWindows::read_block", p_length);
 
 	if (flags == READ_WRITE || flags == WRITE_READ) {
 		if (prev_op == WRITE) {
@@ -346,6 +353,11 @@ uint64_t FileAccessWindows::get_buffer(uint8_t *p_dst, uint64_t p_length) const 
 
 	uint64_t read = fread(p_dst, 1, p_length, f);
 	check_errors();
+#ifdef GODOT_USE_PERFETTO
+	if (__godot_large_io_active && __godot_large_io_generation == godot_perfetto_capture_generation()) {
+		TRACE_EVENT_INSTANT("godot_io", "Windows read result", "requested_bytes", p_length, "transferred_bytes", read, "error", int(last_error));
+	}
+#endif
 
 	return read;
 }
@@ -373,6 +385,7 @@ Error FileAccessWindows::resize(int64_t p_length) {
 }
 
 void FileAccessWindows::flush() {
+	GodotProfileExecutionZone("godot_io", "FileAccessWindows::flush");
 	ERR_FAIL_NULL(f);
 
 	fflush(f);
@@ -384,6 +397,7 @@ void FileAccessWindows::flush() {
 bool FileAccessWindows::store_buffer(const uint8_t *p_src, uint64_t p_length) {
 	ERR_FAIL_NULL_V(f, false);
 	ERR_FAIL_COND_V(!p_src && p_length > 0, false);
+	GodotProfileLargeIO("FileAccessWindows::write_block", p_length);
 
 	if (flags == READ_WRITE || flags == WRITE_READ) {
 		if (prev_op == READ) {
@@ -394,9 +408,14 @@ bool FileAccessWindows::store_buffer(const uint8_t *p_src, uint64_t p_length) {
 		prev_op = WRITE;
 	}
 
-	bool res = fwrite(p_src, 1, p_length, f) == (size_t)p_length;
+	const size_t written = fwrite(p_src, 1, p_length, f);
 	check_errors(true);
-	return res;
+#ifdef GODOT_USE_PERFETTO
+	if (__godot_large_io_active && __godot_large_io_generation == godot_perfetto_capture_generation()) {
+		TRACE_EVENT_INSTANT("godot_io", "Windows write result", "requested_bytes", p_length, "transferred_bytes", written, "error", int(last_error));
+	}
+#endif
+	return written == (size_t)p_length;
 }
 
 bool FileAccessWindows::file_exists(const String &p_name) {
