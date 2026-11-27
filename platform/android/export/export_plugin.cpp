@@ -836,7 +836,7 @@ Error EditorExportPlatformAndroid::save_apk_file(const Ref<EditorExportPreset> &
 
 	Vector<uint8_t> enc_data;
 	EditorExportPlatform::SavedData sd;
-	RETURN_IF_ERROR(_store_temp_file(p_preset, simplified_path, p_data, enc_data, sd));
+	RETURN_IF_ERROR(_store_temp_file(p_preset, simplified_path, p_data, enc_data, sd, ed->pd.hash_algorithm));
 
 	String dst_path;
 	if (ed->pd.salt.length() == 32) {
@@ -845,7 +845,7 @@ Error EditorExportPlatformAndroid::save_apk_file(const Ref<EditorExportPreset> &
 		dst_path = String("assets/") + simplified_path.trim_prefix("res://");
 	}
 	print_verbose("Saving project files from " + simplified_path + " into " + dst_path);
-	store_in_apk(ed, dst_path, enc_data, _should_compress_asset(simplified_path, enc_data) ? Z_DEFLATED : 0);
+	RETURN_IF_ERROR(store_in_apk(ed, dst_path, enc_data, _should_compress_asset(simplified_path, enc_data) ? Z_DEFLATED : 0));
 
 	ed->pd.file_ofs.push_back(sd);
 
@@ -3432,7 +3432,7 @@ Error EditorExportPlatformAndroid::_generate_sparse_pck_metadata(const Ref<Edito
 	int64_t pck_start_pos = ftmp->get_position();
 	uint64_t file_base_ofs = 0;
 	uint64_t dir_base_ofs = 0;
-	EditorExportPlatform::_store_header(ftmp, p_preset->get_enc_pck() && p_preset->get_enc_directory(), true, file_base_ofs, dir_base_ofs, p_pack_data.salt);
+	ERR_FAIL_COND_V(!EditorExportPlatform::_store_header(ftmp, p_preset->get_enc_pck() && p_preset->get_enc_directory(), true, file_base_ofs, dir_base_ofs, p_pack_data.salt, p_pack_data.hash_algorithm), ERR_INVALID_PARAMETER);
 
 	// Write directory.
 	uint64_t dir_offset = ftmp->get_position();
@@ -3452,7 +3452,7 @@ Error EditorExportPlatformAndroid::_generate_sparse_pck_metadata(const Ref<Edito
 
 	r_data.resize(ftmp->get_length());
 	ftmp->seek(0);
-	ftmp->get_buffer(r_data.ptrw(), r_data.size());
+	ERR_FAIL_COND_V(ftmp->get_buffer(r_data.ptrw(), r_data.size()) != (uint64_t)r_data.size(), ERR_FILE_CANT_READ);
 	ftmp.unref();
 
 	return OK;
@@ -3628,6 +3628,7 @@ Error EditorExportPlatformAndroid::export_project_helper(const Ref<EditorExportP
 		print_verbose("Exporting project files...");
 		const String assets_directory = get_assets_directory(p_preset, export_format);
 		CustomExportData user_data;
+		EditorExportPlatform::configure_pack_data(p_preset, user_data.pd);
 		user_data.assets_directory = assets_directory;
 		user_data.libs_directory = gradle_build_directory.path_join("libs");
 		user_data.debug = p_debug;
@@ -3643,6 +3644,10 @@ Error EditorExportPlatformAndroid::export_project_helper(const Ref<EditorExportP
 				}
 			}
 			err = export_project_files(p_preset, p_debug, rename_and_store_file_in_gradle_project, nullptr, &user_data, copy_gradle_so);
+			if (err != OK) {
+				add_message(EXPORT_MESSAGE_ERROR, TTR("Export"), TTR("Could not export project files to gradle project."));
+				return err;
+			}
 
 			Vector<uint8_t> enc_data;
 			err = _generate_sparse_pck_metadata(p_preset, user_data.pd, enc_data);
@@ -4171,6 +4176,7 @@ Error EditorExportPlatformAndroid::export_project_helper(const Ref<EditorExportP
 
 	if (p_flags.has_flag(DEBUG_FLAG_DUMB_CLIENT)) {
 		APKExportData ed;
+		EditorExportPlatform::configure_pack_data(p_preset, ed.pd);
 		ed.ep = &ep;
 		ed.apk = unaligned_apk;
 		err = export_project_files(p_preset, p_debug, ignore_apk_file, nullptr, &ed, save_apk_so);
@@ -4179,6 +4185,7 @@ Error EditorExportPlatformAndroid::export_project_helper(const Ref<EditorExportP
 		ed.ep = &ep;
 		ed.apk = unaligned_apk;
 		ed.pd.path = "assets.sparsepck";
+		EditorExportPlatform::configure_pack_data(p_preset, ed.pd);
 		ed.pd.use_sparse_pck = true;
 		if (p_preset->get_enc_pck() && p_preset->get_enc_directory()) {
 			RandomPCG rng = RandomPCG(p_preset->get_seed());
@@ -4187,6 +4194,10 @@ Error EditorExportPlatformAndroid::export_project_helper(const Ref<EditorExportP
 			}
 		}
 		err = export_project_files(p_preset, p_debug, save_apk_file, nullptr, &ed, save_apk_so);
+		if (err != OK) {
+			add_message(EXPORT_MESSAGE_ERROR, TTR("Export"), TTR("Could not export project files."));
+			CLEANUP_AND_RETURN(err);
+		}
 
 		Vector<uint8_t> enc_data;
 		err = _generate_sparse_pck_metadata(p_preset, ed.pd, enc_data);
@@ -4195,7 +4206,7 @@ Error EditorExportPlatformAndroid::export_project_helper(const Ref<EditorExportP
 			return err;
 		}
 
-		store_in_apk(&ed, "assets/assets.sparsepck", enc_data, 0);
+		err = store_in_apk(&ed, "assets/assets.sparsepck", enc_data, 0);
 	}
 
 	if (err != OK) {

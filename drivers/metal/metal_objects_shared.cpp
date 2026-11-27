@@ -800,7 +800,7 @@ void MDLazyLibrary::_load() {
 	os_signpost_id_t compile_id = (os_signpost_id_t)(uintptr_t)this;
 	os_signpost_interval_begin(LOG_INTERVALS, compile_id, "shader_compile",
 			"shader_name=%{public}s stage=%{public}s hash=%X",
-			_entry->name.get_data(), SHADER_STAGE_NAMES[_entry->stage], _entry->key.short_sha());
+			_entry->name.get_data(), SHADER_STAGE_NAMES[_entry->stage], _entry->key.short_hash());
 	NS::Error *error = nullptr;
 	_library = NS::TransferPtr(_device->newLibrary(_source.get(), _options.get(), &error));
 	os_signpost_interval_end(LOG_INTERVALS, compile_id, "shader_compile");
@@ -860,7 +860,7 @@ MDImmediateLibrary::MDImmediateLibrary(ShaderCacheEntry *p_entry,
 	os_signpost_id_t compile_id = (os_signpost_id_t)(uintptr_t)this;
 	os_signpost_interval_begin(LOG_INTERVALS, compile_id, "shader_compile",
 			"shader_name=%{public}s stage=%{public}s hash=%X",
-			p_entry->name.get_data(), SHADER_STAGE_NAMES[p_entry->stage], p_entry->key.short_sha());
+			p_entry->name.get_data(), SHADER_STAGE_NAMES[p_entry->stage], p_entry->key.short_hash());
 
 	// Use Metal's async compilation API with std::function callback.
 	p_device->newLibrary(p_source, p_options, [this, compile_id, p_entry](MTL::Library *library, NS::Error *error) {

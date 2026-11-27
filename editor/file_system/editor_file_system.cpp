@@ -412,10 +412,18 @@ void EditorFileSystem::_scan_filesystem() {
 
 	sources_changed.clear();
 	file_cache.clear();
+	const String previous_policy = ImportHashManifest::policy_key(content_hash_policy);
+	content_hash_policy = ContentHashPolicy::from_project_settings();
+	content_hash_policy_changed = content_hash_policy_changed || previous_policy != ImportHashManifest::policy_key(content_hash_policy);
 
 	String fscache = EditorPaths::get_singleton()->get_project_settings_dir().path_join(CACHE_FILE_NAME);
 	{
 		Ref<FileAccess> f = FileAccess::open(fscache, FileAccess::READ);
+		bool legacy_cache = false;
+		if (f.is_null()) {
+			f = FileAccess::open(EditorPaths::get_singleton()->get_project_settings_dir().path_join("filesystem_cache10"), FileAccess::READ);
+			legacy_cache = f.is_valid();
+		}
 
 		bool first = true;
 		if (f.is_valid()) {
@@ -429,7 +437,10 @@ void EditorFileSystem::_scan_filesystem() {
 						// we don't care until editor restart. This is for usability mainly so
 						// your workflow is not killed after changing a setting by forceful reimporting
 						// everything there is.
-						filesystem_settings_version_for_import = l.strip_edges();
+						filesystem_settings_version_for_import = l.get_slice("|", 0).strip_edges();
+						const ContentHashPolicy legacy_policy;
+						const String cached_policy = legacy_cache ? ImportHashManifest::policy_key(legacy_policy) : l.get_slice("|", 1);
+						content_hash_policy_changed = cached_policy != ImportHashManifest::policy_key(content_hash_policy);
 						if (filesystem_settings_version_for_import != ResourceFormatImporter::get_singleton()->get_import_settings_hash()) {
 							revalidate_import_files = true;
 						}
@@ -470,7 +481,9 @@ void EditorFileSystem::_scan_filesystem() {
 						fc.class_info.icon_path = slices[2];
 						fc.class_info.is_abstract = slices[3].to_int();
 						fc.class_info.is_tool = slices[4].to_int();
-						fc.import_md5 = slices[5];
+						if (ImportHashManifest::Digest::decode(slices[5], fc.import_hash, legacy_cache) != OK) {
+							continue;
+						}
 						fc.import_dest_paths = slices[6].split("<*>");
 					}
 					fc.deps = split[8].strip_edges().split("<>", false);
@@ -550,7 +563,7 @@ void EditorFileSystem::_save_filesystem_cache() {
 	Ref<FileAccess> f = FileAccess::open(fscache, FileAccess::WRITE);
 	ERR_FAIL_COND_MSG(f.is_null(), "Cannot create file '" + fscache + "'. Check user write permissions.");
 
-	f->store_line(filesystem_settings_version_for_import);
+	f->store_line(filesystem_settings_version_for_import + "|" + ImportHashManifest::policy_key(content_hash_policy));
 	_save_filesystem_cache(filesystem, f);
 }
 
@@ -579,13 +592,20 @@ bool EditorFileSystem::_is_test_for_reimport_needed(const String &p_path, uint64
 	return false;
 }
 
-bool EditorFileSystem::_test_for_reimport(const String &p_path, const String &p_expected_import_md5) {
-	if (p_expected_import_md5.is_empty()) {
+ImportHashManifest::Digest EditorFileSystem::_get_import_hash(const String &p_path) {
+	ImportHashManifest::Digest digest;
+	ImportHashManifest::hash_import_file(p_path, content_hash_policy.content_algorithm, digest);
+	return digest;
+}
+
+bool EditorFileSystem::_test_for_reimport(const String &p_path, const ImportHashManifest::Digest &p_expected_import_hash) {
+	if (p_expected_import_hash.is_empty()) {
 		// Marked as reimportation needed.
 		return true;
 	}
-	String new_md5 = FileAccess::get_md5(p_path + ".import");
-	if (p_expected_import_md5 != new_md5) {
+	ImportHashManifest::Digest actual_import_hash;
+	Error hash_error = ImportHashManifest::hash_import_file(p_path, p_expected_import_hash.algorithm, actual_import_hash);
+	if (hash_error != OK || p_expected_import_hash.value != actual_import_hash.value) {
 		return true;
 	}
 
@@ -610,9 +630,7 @@ bool EditorFileSystem::_test_for_reimport(const String &p_path, const String &p_
 
 	String importer_name;
 	String source_file = "";
-	String source_md5 = "";
 	Vector<String> dest_files;
-	String dest_md5 = "";
 	int version = 0;
 	bool found_uid = false;
 	Variant meta;
@@ -666,6 +684,10 @@ bool EditorFileSystem::_test_for_reimport(const String &p_path, const String &p_
 		return false; // Keep mode, do not reimport.
 	}
 
+	if (content_hash_policy_changed) {
+		return true; // Rebuild stale fingerprints through the ordinary importer.
+	}
+
 	if (!found_uid) {
 		return true; // UID not found, old format, reimport.
 	}
@@ -692,57 +714,21 @@ bool EditorFileSystem::_test_for_reimport(const String &p_path, const String &p_
 		return true;
 	}
 
-	// Read the md5's from a separate file (so the import parameters aren't dependent on the file version).
-	String base_path = ResourceFormatImporter::get_singleton()->get_import_base_path(p_path);
-	Ref<FileAccess> md5s = FileAccess::open(base_path + ".md5", FileAccess::READ, &err);
-	if (md5s.is_null()) { // No md5's stored for this resource.
-		return true;
-	}
-
-	VariantParser::StreamFile md5_stream;
-	md5_stream.f = md5s;
-
-	while (true) {
-		assign = Variant();
-		next_tag.fields.clear();
-		next_tag.name = String();
-
-		err = VariantParser::parse_tag_assign_eof(&md5_stream, lines, error_text, next_tag, assign, value, nullptr, true);
-
-		if (err == ERR_FILE_EOF) {
-			break;
-		} else if (err != OK) {
-			ERR_PRINT("ResourceFormatImporter::load - '" + p_path + ".import.md5:" + itos(lines) + "' error '" + error_text + "'.");
-			return false; // Parse error.
-		}
-		if (!assign.is_empty()) {
-			if (assign == "source_md5") {
-				source_md5 = value;
-			} else if (assign == "dest_md5") {
-				dest_md5 = value;
-			}
-		}
-	}
-
-	// Check source md5 matching.
 	if (!source_file.is_empty() && source_file != p_path) {
 		return true; // File was moved, reimport.
 	}
-
-	if (source_md5.is_empty()) {
-		return true; // Lacks md5, so just reimport.
-	}
-
-	String md5 = FileAccess::get_md5(p_path);
-	if (md5 != source_md5) {
+	const String base_path = ResourceFormatImporter::get_singleton()->get_import_base_path(p_path);
+	bool up_to_date = false;
+	hash_error = ImportHashManifest::is_up_to_date(p_path, dest_files, base_path, content_hash_policy, up_to_date);
+	if (hash_error == ERR_FILE_NOT_FOUND) {
 		return true;
 	}
-
-	if (!dest_files.is_empty() && !dest_md5.is_empty()) {
-		md5 = FileAccess::get_multiple_md5(dest_files);
-		if (md5 != dest_md5) {
-			return true;
-		}
+	if (hash_error != OK) {
+		ERR_PRINT(vformat("Could not read content hashes for '%s' (error %d).", p_path, hash_error));
+		return false; // Preserve the existing manual-reimport recovery for corrupt metadata.
+	}
+	if (!up_to_date) {
+		return true;
 	}
 
 	return false; // Nothing changed.
@@ -988,7 +974,7 @@ bool EditorFileSystem::_update_scan_actions() {
 				ERR_CONTINUE(idx == -1);
 				String full_path = ia.dir->get_file_path(idx);
 
-				bool need_reimport = _test_for_reimport(full_path, ia.dir->files[idx]->import_md5);
+				bool need_reimport = _test_for_reimport(full_path, ia.dir->files[idx]->import_hash);
 				if (need_reimport) {
 					// Must reimport.
 					reimports.push_back(full_path);
@@ -1004,8 +990,8 @@ bool EditorFileSystem::_update_scan_actions() {
 					// Update modified times, md5 and destination paths, to avoid reimport.
 					ia.dir->files[idx]->modified_time = FileAccess::get_modified_time(full_path);
 					ia.dir->files[idx]->import_modified_time = FileAccess::get_modified_time(full_path + ".import");
-					if (ia.dir->files[idx]->import_md5.is_empty()) {
-						ia.dir->files[idx]->import_md5 = FileAccess::get_md5(full_path + ".import");
+					if (ia.dir->files[idx]->import_hash.is_empty()) {
+						ia.dir->files[idx]->import_hash = _get_import_hash(full_path);
 					}
 					ia.dir->files[idx]->import_dest_paths = _get_import_dest_paths(full_path);
 				}
@@ -1059,6 +1045,10 @@ bool EditorFileSystem::_update_scan_actions() {
 		update_files(reloads);
 	}
 
+	if (content_hash_policy_changed && !first_scan) {
+		_save_filesystem_cache();
+	}
+	content_hash_policy_changed = false;
 	if (first_scan) {
 		//only on first scan this is valid and updated, then settings changed.
 		revalidate_import_files = false;
@@ -1265,16 +1255,16 @@ void EditorFileSystem::_process_file_system(const ScannedDirectory *p_scan_dir, 
 				fi->deps = fc->deps;
 				fi->modified_time = mt;
 				fi->import_modified_time = import_mt;
-				fi->import_md5 = fc->import_md5;
+				fi->import_hash = fc->import_hash;
 				fi->import_dest_paths = fc->import_dest_paths;
 				fi->import_valid = fc->import_valid;
 				fi->import_group_file = fc->import_group_file;
 				fi->class_info = fc->class_info;
 
-				// Ensures backward compatibility when the project is loaded for the first time with the added import_md5
+				// Ensures backward compatibility when the project is loaded for the first time with the added import_hash
 				// and import_dest_paths properties in the file cache.
-				if (fc->import_md5.is_empty()) {
-					fi->import_md5 = FileAccess::get_md5(path + ".import");
+				if (fc->import_hash.is_empty()) {
+					fi->import_hash = _get_import_hash(path);
 					fi->import_dest_paths = _get_import_dest_paths(path);
 				}
 
@@ -1282,7 +1272,7 @@ void EditorFileSystem::_process_file_system(const ScannedDirectory *p_scan_dir, 
 				// all the destination files still exist without reading the .import file.
 				// If something is different, we will queue a test for reimportation that will check
 				// the md5 of all files and import settings and, if necessary, execute a reimportation.
-				if (_is_test_for_reimport_needed(path, fc->modification_time, mt, fc->import_modification_time, import_mt, fi->import_dest_paths) ||
+				if (content_hash_policy_changed || _is_test_for_reimport_needed(path, fc->modification_time, mt, fc->import_modification_time, import_mt, fi->import_dest_paths) ||
 						(revalidate_import_files && !ResourceFormatImporter::get_singleton()->are_import_settings_valid(path))) {
 					ItemAction ia;
 					ia.action = ItemAction::ACTION_FILE_TEST_REIMPORT;
@@ -1310,7 +1300,7 @@ void EditorFileSystem::_process_file_system(const ScannedDirectory *p_scan_dir, 
 				fi->class_info = _get_global_script_class(fi->type, path);
 				fi->modified_time = 0;
 				fi->import_modified_time = 0;
-				fi->import_md5 = FileAccess::get_md5(path + ".import");
+				fi->import_hash = _get_import_hash(path);
 				fi->import_dest_paths = Vector<String>();
 				fi->import_valid = (fi->type == "TextFile" || fi->type == "OtherFile") ? true : ResourceLoader::is_import_valid(path);
 
@@ -1329,7 +1319,7 @@ void EditorFileSystem::_process_file_system(const ScannedDirectory *p_scan_dir, 
 				fi->modified_time = mt;
 				fi->deps = fc->deps;
 				fi->import_modified_time = 0;
-				fi->import_md5 = "";
+				fi->import_hash = ImportHashManifest::Digest();
 				fi->import_dest_paths = Vector<String>();
 				fi->import_valid = true;
 				fi->class_info = fc->class_info;
@@ -1363,7 +1353,7 @@ void EditorFileSystem::_process_file_system(const ScannedDirectory *p_scan_dir, 
 				fi->deps = _get_dependencies(path);
 				fi->modified_time = mt;
 				fi->import_modified_time = 0;
-				fi->import_md5 = "";
+				fi->import_hash = ImportHashManifest::Digest();
 				fi->import_dest_paths = Vector<String>();
 				fi->import_valid = true;
 
@@ -1521,7 +1511,7 @@ void EditorFileSystem::_scan_fs_changes(EditorFileSystemDirectory *p_dir, ScanPr
 					String path = cd.path_join(fi->file);
 					fi->modified_time = FileAccess::get_modified_time(path);
 					fi->import_modified_time = 0;
-					fi->import_md5 = "";
+					fi->import_hash = ImportHashManifest::Digest();
 					fi->import_dest_paths = Vector<String>();
 					fi->type = ResourceLoader::get_resource_type(path);
 					fi->resource_script_class = ResourceLoader::get_resource_script_class(path);
@@ -1583,7 +1573,7 @@ void EditorFileSystem::_scan_fs_changes(EditorFileSystemDirectory *p_dir, ScanPr
 			// each time the user switch back to Godot.
 			uint64_t mt = FileAccess::get_modified_time(path);
 			uint64_t import_mt = FileAccess::get_modified_time(path + ".import");
-			if (_is_test_for_reimport_needed(path, p_dir->files[i]->modified_time, mt, p_dir->files[i]->import_modified_time, import_mt, p_dir->files[i]->import_dest_paths)) {
+			if (content_hash_policy_changed || _is_test_for_reimport_needed(path, p_dir->files[i]->modified_time, mt, p_dir->files[i]->import_modified_time, import_mt, p_dir->files[i]->import_dest_paths)) {
 				ItemAction ia;
 				ia.action = ItemAction::ACTION_FILE_TEST_REIMPORT;
 				ia.dir = p_dir;
@@ -1712,6 +1702,9 @@ void EditorFileSystem::scan_changes() {
 		return;
 	}
 
+	const String previous_policy = ImportHashManifest::policy_key(content_hash_policy);
+	content_hash_policy = ContentHashPolicy::from_project_settings();
+	content_hash_policy_changed = content_hash_policy_changed || previous_policy != ImportHashManifest::policy_key(content_hash_policy);
 	_update_extensions();
 	sources_changed.clear();
 	scanning_changes = true;
@@ -1864,7 +1857,7 @@ void EditorFileSystem::_save_filesystem_cache(EditorFileSystemDirectory *p_dir, 
 		cache_string.append(itos(file_info->import_modified_time));
 		cache_string.append(itos(file_info->import_valid));
 		cache_string.append(file_info->import_group_file);
-		cache_string.append(String("<>").join({ file_info->class_info.name, file_info->class_info.extends, file_info->class_info.icon_path, itos(file_info->class_info.is_abstract), itos(file_info->class_info.is_tool), file_info->import_md5, String("<*>").join(file_info->import_dest_paths) }));
+		cache_string.append(String("<>").join({ file_info->class_info.name, file_info->class_info.extends, file_info->class_info.icon_path, itos(file_info->class_info.is_abstract), itos(file_info->class_info.is_tool), file_info->import_hash.encode(), String("<*>").join(file_info->import_dest_paths) }));
 		cache_string.append(String("<>").join(file_info->deps));
 
 		p_file->store_line(String("::").join(cache_string));
@@ -2458,7 +2451,7 @@ void EditorFileSystem::update_files(const Vector<String> &p_script_paths) {
 				fi->file = file_name;
 				fi->import_modified_time = 0;
 				fi->import_valid = (type == "TextFile" || type == "OtherFile") ? true : ResourceLoader::is_import_valid(file);
-				fi->import_md5 = "";
+				fi->import_hash = ImportHashManifest::Digest();
 				fi->import_dest_paths = Vector<String>();
 
 				if (idx == fs->files.size()) {
@@ -2747,15 +2740,9 @@ Error EditorFileSystem::_reimport_group(const String &p_group_file, const Vector
 			}
 		}
 
-		// Store the md5's of the various files. These are stored separately so that the .import files can be version controlled.
-		{
-			Ref<FileAccess> md5s = FileAccess::open(base_path + ".md5", FileAccess::WRITE);
-			ERR_FAIL_COND_V_MSG(md5s.is_null(), ERR_FILE_CANT_OPEN, "Cannot open MD5 file '" + base_path + ".md5'.");
-
-			md5s->store_line("source_md5=\"" + FileAccess::get_md5(file) + "\"");
-			if (dest_paths.size()) {
-				md5s->store_line("dest_md5=\"" + FileAccess::get_multiple_md5(dest_paths) + "\"\n");
-			}
+		if (err == OK) {
+			Error hash_error = ImportHashManifest::write(file, dest_paths, base_path, content_hash_policy, EditorPaths::get_singleton()->get_project_settings_dir());
+			ERR_FAIL_COND_V_MSG(hash_error != OK, hash_error, vformat("Cannot save content hashes for '%s'.", file));
 		}
 
 		EditorFileSystemDirectory *fs = nullptr;
@@ -2766,7 +2753,7 @@ Error EditorFileSystem::_reimport_group(const String &p_group_file, const Vector
 		//update modified times, to avoid reimport
 		fs->files[cpos]->modified_time = FileAccess::get_modified_time(file);
 		fs->files[cpos]->import_modified_time = FileAccess::get_modified_time(file + ".import");
-		fs->files[cpos]->import_md5 = FileAccess::get_md5(file + ".import");
+		fs->files[cpos]->import_hash = _get_import_hash(file);
 		fs->files[cpos]->import_dest_paths = dest_paths;
 		fs->files[cpos]->deps = _get_dependencies(file);
 		fs->files[cpos]->uid = uid;
@@ -2873,7 +2860,7 @@ Error EditorFileSystem::_reimport_file(const String &p_file, const HashMap<Strin
 		if (p_update_file_system) {
 			fs->files[cpos]->modified_time = FileAccess::get_modified_time(p_file);
 			fs->files[cpos]->import_modified_time = FileAccess::get_modified_time(p_file + ".import");
-			fs->files[cpos]->import_md5 = FileAccess::get_md5(p_file + ".import");
+			fs->files[cpos]->import_hash = _get_import_hash(p_file);
 			fs->files[cpos]->import_dest_paths = Vector<String>();
 			fs->files[cpos]->deps.clear();
 			fs->files[cpos]->type = "";
@@ -3032,15 +3019,9 @@ Error EditorFileSystem::_reimport_file(const String &p_file, const HashMap<Strin
 		}
 	}
 
-	// Store the md5's of the various files. These are stored separately so that the .import files can be version controlled.
-	{
-		Ref<FileAccess> md5s = FileAccess::open(base_path + ".md5", FileAccess::WRITE);
-		ERR_FAIL_COND_V_MSG(md5s.is_null(), ERR_FILE_CANT_OPEN, "Cannot open MD5 file '" + base_path + ".md5'.");
-
-		md5s->store_line("source_md5=\"" + FileAccess::get_md5(p_file) + "\"");
-		if (dest_paths.size()) {
-			md5s->store_line("dest_md5=\"" + FileAccess::get_multiple_md5(dest_paths) + "\"\n");
-		}
+	if (err == OK) {
+		Error hash_error = ImportHashManifest::write(p_file, dest_paths, base_path, content_hash_policy, EditorPaths::get_singleton()->get_project_settings_dir());
+		ERR_FAIL_COND_V_MSG(hash_error != OK, hash_error, vformat("Cannot save content hashes for '%s'.", p_file));
 	}
 
 	if (p_update_file_system) {
@@ -3050,7 +3031,7 @@ Error EditorFileSystem::_reimport_file(const String &p_file, const HashMap<Strin
 		// Update modified times, to avoid reimport.
 		fs->files[cpos]->modified_time = FileAccess::get_modified_time(p_file);
 		fs->files[cpos]->import_modified_time = FileAccess::get_modified_time(p_file + ".import");
-		fs->files[cpos]->import_md5 = FileAccess::get_md5(p_file + ".import");
+		fs->files[cpos]->import_hash = _get_import_hash(p_file);
 		fs->files[cpos]->import_dest_paths = dest_paths;
 		fs->files[cpos]->deps = _get_dependencies(p_file);
 		fs->files[cpos]->type = importer->get_resource_type();
@@ -3779,6 +3760,7 @@ void EditorFileSystem::remove_import_format_support_query(Ref<EditorFileSystemIm
 }
 
 EditorFileSystem::EditorFileSystem() {
+	content_hash_policy = ContentHashPolicy::from_project_settings();
 #if defined(THREADS_ENABLED) && !defined(WEB_ENABLED)
 	// On web, threaded scanning blocks the browser's event loop, causing freezes.
 	// See GH-112072 for details.

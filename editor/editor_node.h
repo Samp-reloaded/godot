@@ -392,6 +392,7 @@ private:
 	Button *confirmation_button = nullptr;
 	ConfirmationDialog *save_confirmation = nullptr;
 	ConfirmationDialog *import_confirmation = nullptr;
+	bool new_project_defaults_pending = false;
 	ConfirmationDialog *pick_main_scene = nullptr;
 	ConfirmationDialog *open_project_settings = nullptr;
 	Button *select_current_scene_button = nullptr;
@@ -770,6 +771,7 @@ public:
 
 	// This is a very naive estimation, but we need something now. Will be reworked later.
 	bool is_editor_ready() const { return is_inside_tree() && !waiting_for_first_scan; }
+	void request_new_project_defaults() { new_project_defaults_pending = true; }
 
 	static EditorNode *get_singleton() { return singleton; }
 

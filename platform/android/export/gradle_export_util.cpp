@@ -30,6 +30,7 @@
 
 #include "gradle_export_util.h"
 
+#include "core/io/content_hash.h"
 #include "core/io/dir_access.h"
 #include "core/io/file_access.h"
 #include "core/os/os.h"
@@ -180,7 +181,7 @@ Error rename_and_store_file_in_gradle_project(const Ref<EditorExportPreset> &p_p
 
 	Vector<uint8_t> enc_data;
 	EditorExportPlatform::SavedData sd;
-	RETURN_IF_ERROR(_store_temp_file(p_preset, simplified_path, p_data, enc_data, sd));
+	RETURN_IF_ERROR(_store_temp_file(p_preset, simplified_path, p_data, enc_data, sd, export_data->pd.hash_algorithm));
 
 	String dst_path;
 	if (export_data->pd.salt.length() == 32) {
@@ -419,7 +420,7 @@ String _get_application_tag(const Ref<EditorExportPlatform> &p_export_platform, 
 	return manifest_application_text;
 }
 
-Error _store_temp_file(const Ref<EditorExportPreset> &p_preset, const String &p_simplified_path, const Vector<uint8_t> &p_data, Vector<uint8_t> &r_enc_data, EditorExportPlatform::SavedData &r_sd) {
+Error _store_temp_file(const Ref<EditorExportPreset> &p_preset, const String &p_simplified_path, const Vector<uint8_t> &p_data, Vector<uint8_t> &r_enc_data, EditorExportPlatform::SavedData &r_sd, HashingContext::HashType p_hash_algorithm) {
 	Error err = OK;
 	Ref<FileAccess> ftmp = FileAccess::create_temp(FileAccess::WRITE_READ, "export", "tmp", false, &err);
 	if (err != OK) {
@@ -435,17 +436,12 @@ Error _store_temp_file(const Ref<EditorExportPreset> &p_preset, const String &p_
 
 	r_enc_data.resize(ftmp->get_length());
 	ftmp->seek(0);
-	ftmp->get_buffer(r_enc_data.ptrw(), r_enc_data.size());
+	ERR_FAIL_COND_V(ftmp->get_buffer(r_enc_data.ptrw(), r_enc_data.size()) != (uint64_t)r_enc_data.size(), ERR_FILE_CANT_READ);
 	ftmp.unref();
 
-	// Store MD5 of original file.
-	{
-		unsigned char hash[16];
-		CryptoCore::md5(p_data.ptr(), p_data.size(), hash);
-		r_sd.md5.resize(16);
-		for (int i = 0; i < 16; i++) {
-			r_sd.md5.write[i] = hash[i];
-		}
-	}
+	// Hash the original content, before encryption, using the pack's resolved algorithm.
+	ContentHash::Result content_hash;
+	RETURN_IF_ERROR(ContentHash::hash_buffer(p_data.ptr(), p_data.size(), p_hash_algorithm, content_hash));
+	r_sd.digest = content_hash.digest;
 	return OK;
 }

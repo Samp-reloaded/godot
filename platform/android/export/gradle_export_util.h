@@ -30,7 +30,7 @@
 
 #pragma once
 
-#include "core/crypto/crypto_core.h"
+#include "core/crypto/hashing_context.h"
 #include "editor/export/editor_export_platform.h"
 #include "servers/display/display_server_enums.h"
 
@@ -85,7 +85,7 @@ int _get_app_category_value(int category_index);
 
 String _get_app_category_label(int category_index);
 
-Error _store_temp_file(const Ref<EditorExportPreset> &p_preset, const String &p_simplified_path, const Vector<uint8_t> &p_data, Vector<uint8_t> &r_enc_data, EditorExportPlatform::SavedData &r_sd);
+Error _store_temp_file(const Ref<EditorExportPreset> &p_preset, const String &p_simplified_path, const Vector<uint8_t> &p_data, Vector<uint8_t> &r_enc_data, EditorExportPlatform::SavedData &r_sd, HashingContext::HashType p_hash_algorithm);
 
 // Utility method used to create a directory.
 Error create_directory(const String &p_dir);

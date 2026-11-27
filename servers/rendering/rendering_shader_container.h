@@ -108,6 +108,13 @@ protected:
 
 	virtual uint32_t _format() const = 0;
 	virtual uint32_t _format_version() const = 0;
+	virtual uint32_t _format_version_for_write() const;
+
+	uint64_t _read_remaining = 0;
+	bool _read_failed = false;
+	bool _validate_read_size(uint64_t p_size);
+	bool _read_extra_data(const uint8_t *p_bytes, uint64_t p_size, uint64_t &r_offset, uint32_t (RenderingShaderContainer::*p_method)(const uint8_t *));
+	bool _read_extra_data(const uint8_t *p_bytes, uint64_t p_size, uint64_t &r_offset, uint32_t (RenderingShaderContainer::*p_method)(const uint8_t *, uint32_t), uint32_t p_index);
 
 	// These methods will always be called with a valid pointer.
 	virtual uint32_t _from_bytes_header_extra_data(const uint8_t *p_bytes);
@@ -298,6 +305,7 @@ public:
 	RDC::ShaderReflection get_shader_reflection() const;
 	bool from_bytes(const PackedByteArray &p_bytes);
 	PackedByteArray to_bytes() const;
+	uint32_t get_container_format_version_for_write() const { return _format_version_for_write(); }
 	bool compress_code(const uint8_t *p_decompressed_bytes, uint32_t p_decompressed_size, uint8_t *p_compressed_bytes, uint32_t *r_compressed_size, uint32_t *r_compressed_flags) const;
 	bool decompress_code(const uint8_t *p_compressed_bytes, uint32_t p_compressed_size, uint32_t p_compressed_flags, uint8_t *p_decompressed_bytes, uint32_t p_decompressed_size) const;
 	RenderingShaderContainer();

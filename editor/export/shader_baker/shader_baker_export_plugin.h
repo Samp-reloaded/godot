@@ -30,6 +30,7 @@
 
 #pragma once
 
+#include "core/crypto/hashing_context.h"
 #include "core/object/object.h"
 #include "core/object/worker_thread_pool.h"
 #include "core/os/condition_variable.h"
@@ -44,6 +45,9 @@ class ShaderBakerExportPluginPlatform : public RefCounted {
 
 public:
 	virtual RenderingShaderContainerFormat *create_shader_container_format(const Ref<EditorExportPlatform> &p_platform, const Ref<EditorExportPreset> &p_preset) = 0;
+	virtual RenderingShaderContainerFormat *create_shader_container_format(const Ref<EditorExportPlatform> &p_platform, const Ref<EditorExportPreset> &p_preset, HashingContext::HashType p_hash_algorithm) {
+		return create_shader_container_format(p_platform, p_preset);
+	}
 	virtual bool matches_driver(const String &p_driver) = 0;
 	virtual ~ShaderBakerExportPluginPlatform() {}
 };
@@ -74,6 +78,8 @@ protected:
 	String shader_cache_platform_name;
 	String shader_cache_renderer_name;
 	String shader_cache_export_path;
+	HashingContext::HashType shader_hash_algorithm = HashingContext::HASH_SHA256;
+	uint32_t shader_container_format_version = 0;
 	RBSet<String> shader_paths_processed;
 	HashMap<String, WorkResult> shader_work_results;
 	Mutex shader_work_results_mutex;
@@ -103,6 +109,9 @@ protected:
 	void _process_work_item(WorkItem p_work_item);
 
 public:
+	static HashingContext::HashType resolve_hash_algorithm(int p_option, HashingContext::HashType p_project_algorithm);
+	static HashingContext::HashType resolve_hash_algorithm(const Ref<EditorExportPreset> &p_preset);
+	static uint64_t get_cache_configuration_hash(const String &p_renderer, const String &p_driver, HashingContext::HashType p_algorithm, uint32_t p_container_version, const String &p_platform = String());
 	ShaderBakerExportPlugin();
 	virtual ~ShaderBakerExportPlugin() override;
 	void add_platform(Ref<ShaderBakerExportPluginPlatform> p_platform);

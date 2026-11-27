@@ -118,7 +118,7 @@ Error RenderingShaderContainerMetal::compile_metal_source(const char *p_source, 
 	}
 	Error r_error;
 	Ref<FileAccess> source_file = FileAccess::create_temp(FileAccess::ModeFlags::READ_WRITE,
-			name + "_" + itos(p_stage_data.hash.short_sha()),
+			name + "_" + itos(p_stage_data.hash.short_hash()),
 			"metal", false, &r_error);
 	ERR_FAIL_COND_V_MSG(r_error != OK, r_error, "Unable to create temporary source file.");
 	if (!source_file->store_buffer((const uint8_t *)p_source, strlen(p_source))) {
@@ -126,7 +126,7 @@ Error RenderingShaderContainerMetal::compile_metal_source(const char *p_source, 
 	}
 	source_file->flush();
 	Ref<FileAccess> result_file = FileAccess::create_temp(FileAccess::ModeFlags::READ_WRITE,
-			name + "_" + itos(p_stage_data.hash.short_sha()),
+			name + "_" + itos(p_stage_data.hash.short_hash()),
 			"metallib", false, &r_error);
 
 	ERR_FAIL_COND_V_MSG(r_error != OK, r_error, "Unable to create temporary target file");
@@ -716,7 +716,7 @@ bool RenderingShaderContainerMetal::_set_code_from_spirv(const ReflectShader &p_
 
 		stage_data.is_position_invariant = compiler.is_position_invariant();
 		stage_data.supports_fast_math = !entry_point.flags.get(spv::ExecutionModeSignedZeroInfNanPreserve);
-		stage_data.hash = SHA256Digest(source.c_str(), source.length());
+		ERR_FAIL_COND_V(stage_data.hash.compute((const uint8_t *)source.data(), source.length(), hash_algorithm) != OK, false);
 		stage_data.source_size = source.length();
 		::Vector<uint8_t> binary_data;
 		binary_data.resize(stage_data.source_size);
@@ -780,13 +780,13 @@ uint32_t RenderingShaderContainerMetal::_to_bytes_shader_extra_data(uint8_t *p_b
 		return 0;
 	}
 
-	if (p_bytes != nullptr) {
-		*(StageData *)p_bytes = mtl_shaders[p_index];
-	}
-	return sizeof(StageData);
+	return mtl_shaders[p_index].serialize(p_bytes, _format_version_for_write() < 4);
 }
 
 uint32_t RenderingShaderContainerMetal::_from_bytes_reflection_extra_data(const uint8_t *p_bytes) {
+	if (!_validate_read_size(sizeof(HeaderData))) {
+		return 0;
+	}
 	mtl_reflection_data = *(HeaderData *)p_bytes;
 	if (container_header.format_version < 3) {
 		mtl_reflection_data.push_constant_binding = MetalPushConstantBinding::from_shared_index(mtl_reflection_data.push_constant_binding.value);
@@ -800,6 +800,9 @@ uint32_t RenderingShaderContainerMetal::_from_bytes_reflection_binding_uniform_e
 }
 
 uint32_t RenderingShaderContainerMetal::_from_bytes_reflection_binding_uniform_extra_data(const uint8_t *p_bytes, uint32_t p_index) {
+	if (!_validate_read_size(sizeof(UniformData))) {
+		return 0;
+	}
 	mtl_reflection_binding_set_uniforms_data.ptrw()[p_index] = *(UniformData *)p_bytes;
 	return sizeof(UniformData);
 }
@@ -810,8 +813,19 @@ uint32_t RenderingShaderContainerMetal::_from_bytes_shader_extra_data_start(cons
 }
 
 uint32_t RenderingShaderContainerMetal::_from_bytes_shader_extra_data(const uint8_t *p_bytes, uint32_t p_index) {
-	mtl_shaders.ptrw()[p_index] = *(StageData *)p_bytes;
-	return sizeof(StageData);
+	uint32_t consumed = 0;
+	if (StageData::deserialize(p_bytes, _read_remaining, container_header.format_version, mtl_shaders.write[p_index], consumed) != OK) {
+		_read_failed = true;
+		return 0;
+	}
+	const StageData &stage = mtl_shaders[p_index];
+	const Shader &shader = shaders[p_index];
+	uint64_t code_size = shader.code_decompressed_size > 0 ? shader.code_decompressed_size : shader.code_compressed_bytes.size();
+	if (stage.source_size == 0 || uint64_t(stage.source_size) + stage.library_size != code_size || (shader.code_compression_flags & ~COMPRESSION_FLAG_ZSTD) || ((shader.code_compression_flags & COMPRESSION_FLAG_ZSTD) && shader.code_decompressed_size == 0) || (shader.code_compression_flags == 0 && shader.code_decompressed_size > 0 && shader.code_decompressed_size != uint64_t(shader.code_compressed_bytes.size()))) {
+		_read_failed = true;
+		return 0;
+	}
+	return consumed;
 }
 
 RenderingShaderContainerMetal::MetalShaderReflection RenderingShaderContainerMetal::get_metal_shader_reflection() const {
@@ -839,11 +853,29 @@ uint32_t RenderingShaderContainerMetal::_format_version() const {
 	return FORMAT_VERSION;
 }
 
+uint32_t RenderingShaderContainerMetal::_format_version_for_write() const {
+	if (!mtl_shaders.is_empty()) {
+		for (const StageData &stage : mtl_shaders) {
+			if (stage.hash.algorithm != HashingContext::HASH_SHA256) {
+				return 4;
+			}
+		}
+		return 3;
+	}
+	return get_write_format_version(hash_algorithm);
+}
+
+void RenderingShaderContainerMetal::set_hash_algorithm(HashingContext::HashType p_algorithm) {
+	ERR_FAIL_COND(!ShaderContentDigest::is_supported(p_algorithm));
+	hash_algorithm = p_algorithm;
+}
+
 Ref<RenderingShaderContainer> RenderingShaderContainerFormatMetal::create_container() const {
 	Ref<RenderingShaderContainerMetal> result;
 	result.instantiate();
 	result->set_export_mode(export_mode);
 	result->set_device_profile(device_profile);
+	result->set_hash_algorithm(hash_algorithm);
 	return result;
 }
 
@@ -855,8 +887,9 @@ RenderingDeviceCommons::ShaderSpirvVersion RenderingShaderContainerFormatMetal::
 	return SHADER_SPIRV_VERSION_1_6;
 }
 
-RenderingShaderContainerFormatMetal::RenderingShaderContainerFormatMetal(const MetalDeviceProfile *p_device_profile, bool p_export) :
-		export_mode(p_export), device_profile(p_device_profile) {
+RenderingShaderContainerFormatMetal::RenderingShaderContainerFormatMetal(const MetalDeviceProfile *p_device_profile, bool p_export, HashingContext::HashType p_hash_algorithm) :
+		export_mode(p_export), hash_algorithm(p_hash_algorithm), device_profile(p_device_profile) {
+	ERR_FAIL_COND(!ShaderContentDigest::is_supported(p_hash_algorithm));
 }
 
 String MinOsVersion::to_compiler_os_version() const {

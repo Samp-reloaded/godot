@@ -41,6 +41,8 @@
 #include "core/extension/gdextension_manager.h"
 #include "core/input/input.h"
 #include "core/input/input_map.h"
+#include "core/io/content_hash.h"
+#include "core/io/content_hash_policy.h"
 #include "core/io/dir_access.h"
 #include "core/io/file_access_pack.h"
 #include "core/io/file_access_zip.h"
@@ -222,6 +224,7 @@ static bool recovery_mode = false;
 static bool auto_build_solutions = false;
 static String debug_server_uri;
 static bool wait_for_import = false;
+static bool empty_project_at_launch = false;
 static bool restore_editor_window_layout = true;
 #ifndef DISABLE_DEPRECATED
 static int converter_max_kb_file = 4 * 1024; // 4MB
@@ -609,6 +612,7 @@ void Main::print_help(const char *p_binary) {
 #endif
 	print_help_option("--generate-spirv-debug-info", "Generate SPIR-V debug information (Vulkan only). This allows source-level shader debugging with RenderDoc.\n");
 	print_help_option("--clear-shader-cache", "Clear the shader_cache directory at launch, so it's re-generated.\n");
+	print_help_option("--shader-cache-hash <algorithm>", "Use sha256 or xxh128 shader cache keys for this run.\n");
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 	print_help_option("--extra-gpu-memory-tracking", "Enables additional memory tracking (see class reference for `RenderingDevice.get_driver_and_device_memory_report()` and linked methods). Currently only implemented for Vulkan. Enabling this feature may cause crashes on some systems due to buggy drivers or bugs in the Vulkan Loader. See https://github.com/godotengine/godot/issues/95967\n", CLI_OPTION_AVAILABILITY_TEMPLATE_DEBUG);
 	print_help_option("--accurate-breadcrumbs", "Force barriers between breadcrumbs. Useful for narrowing down a command causing GPU resets. Currently only implemented for Vulkan.\n", CLI_OPTION_AVAILABILITY_TEMPLATE_DEBUG);
@@ -1080,6 +1084,7 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 	bool quiet_stdout = false;
 	int separate_thread_render = -1; // Tri-state: -1 = not set, 0 = false, 1 = true.
 	bool clear_shader_cache = false;
+	int shader_cache_hash_override = -1;
 
 #ifdef DEBUG_ENABLED
 	String remotefs;
@@ -1323,6 +1328,14 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 			Engine::singleton->generate_spirv_debug_info = true;
 		} else if (arg == "--clear-shader-cache") {
 			clear_shader_cache = true;
+		} else if (arg == "--shader-cache-hash") {
+			HashingContext::HashType algorithm = HashingContext::HASH_SHA256;
+			if (!N || ContentHash::parse_algorithm(N->get(), algorithm) != OK || (algorithm != HashingContext::HASH_SHA256 && algorithm != HashingContext::HASH_XXH128)) {
+				OS::get_singleton()->printerr("--shader-cache-hash requires sha256 or xxh128.\n");
+				goto error;
+			}
+			shader_cache_hash_override = algorithm;
+			N = N->next();
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 		} else if (arg == "--extra-gpu-memory-tracking") {
 			Engine::singleton->extra_gpu_memory_tracking = true;
@@ -2117,6 +2130,28 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 
 		goto error;
 #endif
+	}
+
+#ifdef TOOLS_ENABLED
+	if (editor && found_project) {
+		const String settings_path = globals->get_resource_path().path_join("project.godot");
+		// An actually empty project file is the supported command-line creation workflow.
+		// Existing projects remain legacy even when their generated caches are absent.
+		if (FileAccess::exists(settings_path) && FileAccess::get_size(settings_path) == 0) {
+			empty_project_at_launch = true;
+			globals->set_setting("filesystem/content_hashing/algorithm", HashingContext::HASH_XXH128);
+			globals->set_setting("filesystem/content_hashing/generate_legacy_md5", false);
+			globals->set_setting("rendering/shader_compiler/shader_cache/hash_algorithm", HashingContext::HASH_XXH128);
+			if (globals->save() != OK) {
+				OS::get_singleton()->printerr("Cannot save the new project hash settings.\n");
+				goto error;
+			}
+		}
+	}
+#endif
+	ContentHashPolicy::initialize();
+	if (shader_cache_hash_override >= 0) {
+		ContentHashPolicy::set_shader_override(static_cast<HashingContext::HashType>(shader_cache_hash_override));
 	}
 
 	if (clear_shader_cache && !project_path.is_empty()) {
@@ -4654,6 +4689,9 @@ int Main::start() {
 			}
 
 			editor_node = memnew(EditorNode);
+			if (empty_project_at_launch) {
+				editor_node->request_new_project_defaults();
+			}
 			sml->get_root()->add_child(editor_node);
 
 			if (!_export_preset.is_empty()) {

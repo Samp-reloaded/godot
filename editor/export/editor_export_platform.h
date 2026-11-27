@@ -30,8 +30,11 @@
 
 #pragma once
 
+#include "core/crypto/hashing_context.h"
+#include "core/io/content_hash_policy.h"
 #include "core/os/process_id.h"
 #include "editor/export/editor_export_preset.h"
+#include "editor/export/export_content_hash_cache.h"
 
 class DirAccess;
 class EditorExportPlugin;
@@ -94,7 +97,7 @@ public:
 		bool encrypted = false;
 		bool removal = false;
 		bool delta = false;
-		Vector<uint8_t> md5;
+		Vector<uint8_t> digest;
 		CharString path_utf8;
 
 		bool operator<(const SavedData &p_data) const {
@@ -110,9 +113,13 @@ public:
 		EditorProgress *ep = nullptr;
 		Vector<SharedObject> *so_files = nullptr;
 		bool use_sparse_pck = false;
+		HashingContext::HashType hash_algorithm = HashingContext::HASH_MD5;
+		uint32_t pack_format = 4;
 	};
 
-	static bool _store_header(Ref<FileAccess> p_fd, bool p_enc, bool p_sparse, uint64_t &r_file_base_ofs, uint64_t &r_dir_base_ofs, const String &p_salt);
+	static HashingContext::HashType get_pack_hash_algorithm(const Ref<EditorExportPreset> &p_preset);
+	static void configure_pack_data(const Ref<EditorExportPreset> &p_preset, PackData &r_pack_data);
+	static bool _store_header(Ref<FileAccess> p_fd, bool p_enc, bool p_sparse, uint64_t &r_file_base_ofs, uint64_t &r_dir_base_ofs, const String &p_salt, HashingContext::HashType p_hash_algorithm = HashingContext::HASH_MD5);
 	static bool _encrypt_and_store_directory(Ref<FileAccess> p_fd, PackData &p_pack_data, const Vector<uint8_t> &p_key, uint64_t p_seed, uint64_t p_file_base);
 	static Error _encrypt_and_store_data(Ref<FileAccess> p_fd, const Ref<EditorExportPreset> &p_preset, const String &p_path, const Vector<uint8_t> &p_data, bool &r_encrypt);
 
@@ -160,12 +167,7 @@ private:
 
 	static FilteredCache _get_filtered_cache(const HashSet<String> &p_paths);
 
-	struct FileExportCache {
-		uint64_t source_modified_time = 0;
-		String source_md5;
-		String saved_path;
-		bool used = false;
-	};
+	using FileExportCache = ExportContentHashCache::Entry;
 
 	bool _export_customize_dictionary(Dictionary &dict, LocalVector<Ref<EditorExportPlugin>> &customize_resources_plugins);
 	bool _export_customize_array(Array &array, LocalVector<Ref<EditorExportPlugin>> &customize_resources_plugins);
@@ -173,7 +175,7 @@ private:
 	bool _export_customize_scene_resources(Node *p_root, Node *p_node, LocalVector<Ref<EditorExportPlugin>> &customize_resources_plugins);
 	bool _is_editable_ancestor(Node *p_root, Node *p_node);
 
-	String _export_customize(const String &p_path, LocalVector<Ref<EditorExportPlugin>> &customize_resources_plugins, LocalVector<Ref<EditorExportPlugin>> &customize_scenes_plugins, HashMap<String, FileExportCache> &export_cache, const String &export_base_path, bool p_force_save);
+	String _export_customize(const String &p_path, LocalVector<Ref<EditorExportPlugin>> &customize_resources_plugins, LocalVector<Ref<EditorExportPlugin>> &customize_scenes_plugins, HashMap<String, FileExportCache> &export_cache, const String &export_base_path, bool p_force_save, const ContentHashPolicy &p_hash_policy, Error &r_error);
 
 protected:
 	struct ExportNotifier {
@@ -372,6 +374,8 @@ public:
 	virtual void resolve_platform_feature_priorities(const Ref<EditorExportPreset> &p_preset, HashSet<String> &p_features) {}
 	virtual String get_debug_protocol() const { return "tcp://"; }
 	virtual HashMap<String, Variant> get_custom_project_settings(const Ref<EditorExportPreset> &p_preset) const { return HashMap<String, Variant>(); }
+	HashMap<String, Variant> get_project_settings_for_export(const Ref<EditorExportPreset> &p_preset) const;
+	static void apply_shader_cache_hash_override(HashMap<String, Variant> &r_settings, HashingContext::HashType p_algorithm);
 
 	virtual void initialize() {}
 };

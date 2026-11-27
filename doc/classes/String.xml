@@ -1232,6 +1232,20 @@
 				Returns a copy of the string with escaped characters replaced by their meanings according to the XML standard.
 			</description>
 		</method>
+		<method name="xxh128_buffer" qualifiers="const">
+			<return type="PackedByteArray" />
+			<description>
+				Returns the XXH3-128 hash of the string as a 16-byte [PackedByteArray] in canonical big-endian order. The string is encoded as UTF-8 without a byte-order mark or Unicode normalization, and no custom seed is used. See also [method xxh128_text] and [constant HashingContext.HASH_XXH128].
+				[b]Note:[/b] XXH128 is non-cryptographic. Use it for content fingerprints, not for signatures, HMAC, or verifying authenticity.
+			</description>
+		</method>
+		<method name="xxh128_text" qualifiers="const">
+			<return type="String" />
+			<description>
+				Returns the XXH3-128 hash of the string as 32 lowercase hexadecimal characters. This is equivalent to calling [method xxh128_buffer] followed by [method PackedByteArray.hex_encode].
+				The input is UTF-8 without a byte-order mark or Unicode normalization. XXH128 is non-cryptographic and must not be used to verify authenticity.
+			</description>
+		</method>
 	</methods>
 	<operators>
 		<operator name="operator !=">

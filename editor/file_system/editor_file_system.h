@@ -30,6 +30,8 @@
 
 #pragma once
 
+#include "import_hash_manifest.h"
+
 #include "core/io/dir_access.h"
 #include "core/io/resource_loader_constants.h"
 #include "core/os/semaphore.h"
@@ -60,7 +62,7 @@ class EditorFileSystemDirectory : public Object {
 		ResourceUID::ID uid = ResourceUID::INVALID_ID;
 		uint64_t modified_time = 0;
 		uint64_t import_modified_time = 0;
-		String import_md5;
+		ImportHashManifest::Digest import_hash;
 		Vector<String> import_dest_paths;
 		bool import_valid = false;
 		String import_group_file;
@@ -189,6 +191,8 @@ class EditorFileSystem : public Node {
 	bool scan_changes_pending = false;
 	float scan_total;
 	String filesystem_settings_version_for_import;
+	ContentHashPolicy content_hash_policy;
+	bool content_hash_policy_changed = false;
 	bool revalidate_import_files = false;
 	static int nb_files_total;
 
@@ -218,7 +222,7 @@ class EditorFileSystem : public Node {
 		ResourceUID::ID uid = ResourceUID::INVALID_ID;
 		uint64_t modification_time = 0;
 		uint64_t import_modification_time = 0;
-		String import_md5;
+		ImportHashManifest::Digest import_hash;
 		Vector<String> import_dest_paths;
 		Vector<String> deps;
 		bool import_valid = false;
@@ -277,7 +281,8 @@ class EditorFileSystem : public Node {
 	Error _reimport_file(const String &p_file, const HashMap<StringName, Variant> &p_custom_options = HashMap<StringName, Variant>(), const String &p_custom_importer = String(), Variant *generator_parameters = nullptr, bool p_update_file_system = true);
 	Error _reimport_group(const String &p_group_file, const Vector<String> &p_files);
 
-	bool _test_for_reimport(const String &p_path, const String &p_expected_import_md5);
+	bool _test_for_reimport(const String &p_path, const ImportHashManifest::Digest &p_expected_import_hash);
+	ImportHashManifest::Digest _get_import_hash(const String &p_path);
 	bool _is_test_for_reimport_needed(const String &p_path, uint64_t p_last_modification_time, uint64_t p_modification_time, uint64_t p_last_import_modification_time, uint64_t p_import_modification_time, const Vector<String> &p_import_dest_paths);
 	bool _can_import_file(const String &p_path);
 	Vector<String> _get_import_dest_paths(const String &p_path);
@@ -380,7 +385,7 @@ protected:
 
 public:
 	// The name is the version, to keep compatibility with different versions of Godot.
-	static inline String CACHE_FILE_NAME = "filesystem_cache10";
+	static inline String CACHE_FILE_NAME = "filesystem_cache11";
 
 	static EditorFileSystem *get_singleton() { return singleton; }
 
