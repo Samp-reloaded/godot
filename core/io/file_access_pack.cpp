@@ -35,11 +35,19 @@
 #include "core/io/file_access_patched.h"
 #include "core/object/script_language.h"
 #include "core/os/os.h"
+#include "core/profiling/execution_detail_profile.h"
 #include "core/version.h"
 
 Error PackedData::add_pack(const String &p_path, bool p_replace_files, uint64_t p_offset, const Vector<uint8_t> &p_decryption_key) {
-	for (int i = 0; i < sources.size(); i++) {
-		if (sources[i]->try_open_pack(p_path, p_replace_files, p_offset, p_decryption_key)) {
+	GodotProfileExecutionZone("godot_resources", "PackedData::mount");
+	GodotProfileExecutionDetail(GodotExecutionDetailKind::IO, "Pack path", p_path.left(2048).utf8());
+	Vector<PackSource *> pack_sources;
+	{
+		RWLockRead lock(index_lock);
+		pack_sources = sources;
+	}
+	for (int i = 0; i < pack_sources.size(); i++) {
+		if (pack_sources[i]->try_open_pack(p_path, p_replace_files, p_offset, p_decryption_key)) {
 			return OK;
 		}
 	}
@@ -56,10 +64,9 @@ void PackedData::add_path(const String &p_pkg_path, const String &p_path, uint64
 
 void PackedData::add_path(const String &p_pkg_path, const String &p_path, uint64_t p_ofs, uint64_t p_size, const Vector<uint8_t> &p_digest, HashingContext::HashType p_hash_algorithm, PackSource *p_src, bool p_replace_files, bool p_encrypted, bool p_bundle, bool p_delta, const String &p_salt) {
 	ERR_FAIL_COND(!ContentHash::is_content_algorithm(p_hash_algorithm) || p_digest.size() != ContentHash::get_digest_size(p_hash_algorithm));
+	RWLockWrite lock(index_lock);
 	String simplified_path = p_path.simplify_path().trim_prefix("res://");
-	PathMD5 pmd5(simplified_path.md5_buffer());
-
-	bool exists = files.has(pmd5);
+	const bool exists = files.has(simplified_path);
 
 	PackedFile pf;
 	pf.encrypted = p_encrypted;
@@ -74,10 +81,10 @@ void PackedData::add_path(const String &p_pkg_path, const String &p_path, uint64
 	pf.src = p_src;
 
 	if (p_delta) {
-		delta_patches[pmd5].push_back(pf);
+		delta_patches[simplified_path].push_back(pf);
 	} else if (!exists || p_replace_files) {
-		files[pmd5] = pf;
-		delta_patches[pmd5].clear();
+		files[simplified_path] = pf;
+		delta_patches.erase(simplified_path);
 	}
 
 	if (!exists) {
@@ -108,9 +115,9 @@ void PackedData::add_path(const String &p_pkg_path, const String &p_path, uint64
 }
 
 void PackedData::remove_path(const String &p_path) {
+	RWLockWrite lock(index_lock);
 	String simplified_path = p_path.simplify_path().trim_prefix("res://");
-	PathMD5 pmd5(simplified_path.md5_buffer());
-	if (!files.has(pmd5)) {
+	if (!files.has(simplified_path)) {
 		return;
 	}
 
@@ -131,31 +138,27 @@ void PackedData::remove_path(const String &p_path) {
 
 	cd->files.erase(simplified_path.get_file());
 
-	files.erase(pmd5);
+	files.erase(simplified_path);
 }
 
 void PackedData::add_pack_source(PackSource *p_source) {
+	RWLockWrite lock(index_lock);
 	if (p_source != nullptr) {
 		sources.push_back(p_source);
 	}
 }
 
-uint8_t *PackedData::get_file_hash(const String &p_path) {
-	String simplified_path = p_path.simplify_path().trim_prefix("res://");
-	PathMD5 pmd5(simplified_path.md5_buffer());
-	HashMap<PathMD5, PackedFile, PathMD5>::Iterator E = files.find(pmd5);
-	if (!E) {
-		return nullptr;
-	}
-
-	if (E->value.hash_algorithm != HashingContext::HASH_MD5) {
-		return nullptr;
-	}
-	return E->value.digest.ptrw();
+Vector<uint8_t> PackedData::get_file_hash(const String &p_path) {
+	HashingContext::HashType algorithm = HashingContext::HASH_MD5;
+	Vector<uint8_t> digest = get_file_content_hash(p_path, algorithm);
+	return algorithm == HashingContext::HASH_MD5 ? digest : Vector<uint8_t>();
 }
 
 Vector<uint8_t> PackedData::get_file_content_hash(const String &p_path, HashingContext::HashType &r_algorithm) {
-	HashMap<PathMD5, PackedFile, PathMD5>::Iterator E = files.find(_get_simplified_path(p_path));
+	// Resolving a UID can invoke an editor scan which also uses the pack index.
+	const String path = _get_simplified_path(p_path);
+	RWLockRead lock(index_lock);
+	auto E = files.find(path);
 	if (!E) {
 		return Vector<uint8_t>();
 	}
@@ -164,9 +167,9 @@ Vector<uint8_t> PackedData::get_file_content_hash(const String &p_path, HashingC
 }
 
 Vector<PackedData::PackedFile> PackedData::get_delta_patches(const String &p_path) const {
+	RWLockRead lock(index_lock);
 	String simplified_path = p_path.simplify_path().trim_prefix("res://");
-	PathMD5 pmd5(simplified_path.md5_buffer());
-	HashMap<PathMD5, Vector<PackedFile>, PathMD5>::ConstIterator E = delta_patches.find(pmd5);
+	auto E = delta_patches.find(simplified_path);
 	if (!E) {
 		return Vector<PackedFile>();
 	}
@@ -175,9 +178,9 @@ Vector<PackedData::PackedFile> PackedData::get_delta_patches(const String &p_pat
 }
 
 bool PackedData::has_delta_patches(const String &p_path) const {
+	RWLockRead lock(index_lock);
 	String simplified_path = p_path.simplify_path().trim_prefix("res://");
-	PathMD5 pmd5(simplified_path.md5_buffer());
-	HashMap<PathMD5, Vector<PackedFile>, PathMD5>::ConstIterator E = delta_patches.find(pmd5);
+	auto E = delta_patches.find(simplified_path);
 	if (!E) {
 		return false;
 	}
@@ -186,6 +189,7 @@ bool PackedData::has_delta_patches(const String &p_path) const {
 }
 
 HashSet<String> PackedData::get_file_paths() const {
+	RWLockRead lock(index_lock);
 	HashSet<String> file_paths;
 	_get_file_paths(root, root->name, file_paths);
 	return file_paths;
@@ -202,6 +206,7 @@ void PackedData::_get_file_paths(PackedDir *p_dir, const String &p_parent_dir, H
 }
 
 void PackedData::clear() {
+	RWLockWrite lock(index_lock);
 	files.clear();
 	delta_patches.clear();
 	_free_packed_dirs(root);
@@ -530,6 +535,7 @@ bool FileAccessPack::eof_reached() const {
 }
 
 uint64_t FileAccessPack::get_buffer(uint8_t *p_dst, uint64_t p_length) const {
+	GodotProfileLargeIO("FileAccessPack::read_logical_block", p_length);
 	ERR_FAIL_COND_V_MSG(f.is_null(), -1, "File must be opened before use.");
 	ERR_FAIL_COND_V(!p_dst && p_length > 0, -1);
 
@@ -646,6 +652,7 @@ FileAccessPack::FileAccessPack(const String &p_path, const PackedData::PackedFil
 //////////////////////////////////////////////////////////////////////////////////
 
 Error DirAccessPack::list_dir_begin() {
+	RWLockRead lock(PackedData::get_singleton()->index_lock);
 	list_dirs.clear();
 	list_files.clear();
 
@@ -752,6 +759,7 @@ PackedData::PackedDir *DirAccessPack::_find_dir(const String &p_dir) {
 }
 
 Error DirAccessPack::change_dir(String p_dir) {
+	RWLockRead lock(PackedData::get_singleton()->index_lock);
 	PackedData::PackedDir *pd = _find_dir(p_dir);
 	if (pd) {
 		current = pd;
@@ -762,6 +770,7 @@ Error DirAccessPack::change_dir(String p_dir) {
 }
 
 String DirAccessPack::get_current_dir(bool p_include_drive) const {
+	RWLockRead lock(PackedData::get_singleton()->index_lock);
 	PackedData::PackedDir *pd = current;
 	String p = current->name;
 
@@ -774,6 +783,7 @@ String DirAccessPack::get_current_dir(bool p_include_drive) const {
 }
 
 bool DirAccessPack::file_exists(String p_file) {
+	RWLockRead lock(PackedData::get_singleton()->index_lock);
 	PackedData::PackedDir *pd = _find_dir(p_file.get_base_dir());
 	if (!pd) {
 		return false;
@@ -782,6 +792,7 @@ bool DirAccessPack::file_exists(String p_file) {
 }
 
 bool DirAccessPack::dir_exists(String p_dir) {
+	RWLockRead lock(PackedData::get_singleton()->index_lock);
 	return _find_dir(p_dir) != nullptr;
 }
 
@@ -806,5 +817,6 @@ String DirAccessPack::get_filesystem_type() const {
 }
 
 DirAccessPack::DirAccessPack() {
+	RWLockRead lock(PackedData::get_singleton()->index_lock);
 	current = PackedData::get_singleton()->root;
 }

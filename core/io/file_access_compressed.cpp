@@ -31,6 +31,7 @@
 #include "file_access_compressed.h"
 
 #include "core/math/math_funcs_binary.h"
+#include "core/profiling/execution_detail_profile.h"
 
 void FileAccessCompressed::configure(const String &p_magic, Compression::Mode p_mode, uint32_t p_block_size) {
 	magic = p_magic.ascii().get_data();
@@ -253,6 +254,7 @@ bool FileAccessCompressed::eof_reached() const {
 }
 
 uint64_t FileAccessCompressed::get_buffer(uint8_t *p_dst, uint64_t p_length) const {
+	GodotProfileLargeIO("FileAccessCompressed::read_logical_block", p_length);
 	if (p_length == 0) {
 		return 0;
 	}

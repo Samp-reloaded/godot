@@ -42,6 +42,7 @@ private:
 	struct DummyTexture {
 		Ref<Image> image;
 	};
+	// RenderingServerDefault allocates texture RIDs on the calling thread.
 	mutable RID_PtrOwner<DummyTexture, true> texture_owner;
 
 public:

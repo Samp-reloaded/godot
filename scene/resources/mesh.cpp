@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "mesh.h"
+#include "core/profiling/execution_detail_profile.h"
 
 #include "core/math/convex_hull.h"
 #include "core/object/class_db.h"
@@ -1847,6 +1848,7 @@ void ArrayMesh::add_surface(BitField<ArrayFormat> p_format, PrimitiveType p_prim
 }
 
 void ArrayMesh::add_surface_from_arrays(PrimitiveType p_primitive, const Array &p_arrays, const TypedArray<Array> &p_blend_shapes, const Dictionary &p_lods, BitField<ArrayFormat> p_flags) {
+	GodotProfileExecutionZone("godot_uploads", "ArrayMesh::add_surface_from_arrays");
 	ERR_FAIL_COND(p_blend_shapes.size() != blend_shapes.size());
 	ERR_FAIL_COND(p_arrays.size() != ARRAY_MAX);
 

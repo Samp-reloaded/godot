@@ -64,6 +64,12 @@ bool VariantParser::Stream::is_eof() const {
 	return _is_eof();
 }
 
+uint64_t VariantParser::StreamFile::get_position() const {
+	const uint64_t position = f->get_position();
+	const uint32_t buffered = get_buffered_character_count();
+	return position >= buffered ? position - buffered : 0;
+}
+
 bool VariantParser::StreamFile::is_utf8() const {
 	return true;
 }

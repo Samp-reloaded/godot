@@ -34,6 +34,7 @@
 #include "core/error/error_macros.h"
 #include "core/io/dir_access.h"
 #include "core/io/missing_resource.h"
+#include "core/profiling/execution_detail_profile.h"
 #include "core/object/class_db.h"
 #include "core/object/script_language.h"
 #include "scene/property_utils.h"
@@ -184,8 +185,13 @@ Error ResourceLoaderText::_parse_ext_resource(VariantParser::Stream *p_stream, R
 }
 
 Ref<PackedScene> ResourceLoaderText::_parse_node_tag(const Ref<PackedScene> &p_current_scene, VariantParser::ResourceParser &p_parser) {
+	GodotProfileExecutionZone("godot_resources", "TextResource::parse_scene_nodes");
+	uint32_t node_count = 0;
 	while (true) {
 		if (next_tag.name == "node") {
+			if (progress && (++node_count % 64 == 0)) {
+				_update_progress();
+			}
 			int parent = -1;
 			int owner = -1;
 			int type = -1;
@@ -410,42 +416,22 @@ Ref<PackedScene> ResourceLoaderText::_parse_node_tag(const Ref<PackedScene> &p_c
 	}
 }
 
-void ResourceLoaderText::_count_resources() {
-	Ref<FileAccess> scan_f = FileAccess::open(f->get_path(), FileAccess::READ);
-	if (scan_f.is_null()) {
-		return;
-	}
-
-	resources_total = 0;
-	resource_current = 0;
-
-	bool has_main_resource = false;
-	while (!scan_f->eof_reached()) {
-		String line = scan_f->get_line().strip_edges();
-
-		// Only count resources that contribute to progress
-		// (ext_resources are loaded asynchronously and don't count).
-		// Note: nodes are all parsed together as part of the main resource (PackedScene),
-		// so they only contribute 1 to the progress count, not one per node.
-		if (line.begins_with("[sub_resource ")) {
-			resources_total++;
-		} else if (line.begins_with("[resource]") || line.begins_with("[node ")) {
-			// Main resource or scene with nodes - only count once.
-			if (!has_main_resource) {
-				resources_total++;
-				has_main_resource = true;
-			}
-		}
+void ResourceLoaderText::_update_progress() {
+	if (progress && progress_file_length > 0) {
+		const float fraction = double(stream.get_position()) / double(progress_file_length);
+		// Only successful completion may report 100 percent.
+		*progress = MAX(*progress, MIN(fraction, 0.99f));
 	}
 }
 
 Error ResourceLoaderText::load() {
+	GodotProfileExecutionZone("godot_resources", "TextResource::parse_and_restore");
 	if (error != OK) {
 		return error;
 	}
 
 	if (progress) {
-		_count_resources();
+		progress_file_length = f->get_length();
 	}
 
 	while (true) {
@@ -600,11 +586,7 @@ Error ResourceLoaderText::load() {
 			}
 		}
 
-		resource_current++;
-
-		if (progress && resources_total > 0) {
-			*progress = resource_current / float(resources_total);
-		}
+		_update_progress();
 
 		int_resources[id] = res; // Always assign int resources.
 		if (do_assign) {
@@ -841,12 +823,6 @@ Error ResourceLoaderText::load() {
 			}
 		}
 
-		resource_current++;
-
-		if (progress && resources_total > 0) {
-			*progress = resource_current / float(resources_total);
-		}
-
 		if (missing_resource.is_valid()) {
 			missing_resource->set_recording_properties(false);
 		}
@@ -893,12 +869,6 @@ Error ResourceLoaderText::load() {
 			packed_scene->set_path_cache(res_path);
 		}
 
-		resource_current++;
-
-		if (progress && resources_total > 0) {
-			*progress = resource_current / float(resources_total);
-		}
-
 		return error;
 	} else {
 		error_text = vformat("Unknown tag '%s' in file", next_tag.name);
@@ -906,14 +876,6 @@ Error ResourceLoaderText::load() {
 		error = ERR_FILE_CORRUPT;
 		return error;
 	}
-}
-
-int ResourceLoaderText::get_stage() const {
-	return resource_current;
-}
-
-int ResourceLoaderText::get_stage_count() const {
-	return resources_total; //+ext_resources;
 }
 
 void ResourceLoaderText::set_translation_remapped(bool p_remapped) {
@@ -1434,12 +1396,18 @@ Ref<Resource> ResourceFormatLoaderText::load(const String &p_path, const String 
 	loader.local_path = ProjectSettings::get_singleton()->localize_path(path);
 	loader.progress = r_progress;
 	loader.res_path = loader.local_path;
-	loader.open(f);
+	{
+		GodotProfileExecutionZone("godot_resources", "TextResource::parse_header");
+		loader.open(f);
+	}
 	err = loader.load();
 	if (r_error) {
 		*r_error = err;
 	}
 	if (err == OK) {
+		if (r_progress) {
+			*r_progress = 1.0f;
+		}
 		return loader.get_resource();
 	} else {
 		return Ref<Resource>();

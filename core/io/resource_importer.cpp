@@ -35,6 +35,7 @@
 #include "core/io/image.h"
 #include "core/object/class_db.h"
 #include "core/os/os.h"
+#include "core/profiling/execution_detail_profile.h"
 #include "core/variant/variant_parser.h"
 
 bool ResourceFormatImporter::SortImporterByName::operator()(const Ref<ResourceImporter> &p_a, const Ref<ResourceImporter> &p_b) const {
@@ -42,6 +43,7 @@ bool ResourceFormatImporter::SortImporterByName::operator()(const Ref<ResourceIm
 }
 
 Error ResourceFormatImporter::_get_path_and_type(const String &p_path, PathAndType &r_path_and_type, bool p_load, bool *r_valid) const {
+	GodotProfileExecutionZone("godot_resources", "ResourceFormatImporter::read_remap");
 	Error err;
 	Ref<FileAccess> f = FileAccess::open(p_path + ".import", FileAccess::READ, &err);
 
@@ -252,7 +254,10 @@ bool ResourceFormatImporter::recognize_path(const String &p_path, const String &
 	return FileAccess::exists(p_path + ".import");
 }
 
-Error ResourceFormatImporter::get_import_order_threads_and_importer(const String &p_path, int &r_order, bool &r_can_threads, String &r_importer) const {
+Error ResourceFormatImporter::get_import_order_threads_and_importer(const String &p_path, int &r_order, bool &r_can_threads, String &r_importer, String *r_group_file) const {
+	if (r_group_file) {
+		*r_group_file = String();
+	}
 	r_order = 0;
 	r_importer = "";
 
@@ -261,7 +266,11 @@ Error ResourceFormatImporter::get_import_order_threads_and_importer(const String
 
 	if (FileAccess::exists(p_path + ".import")) {
 		PathAndType pat;
-		Error err = _get_path_and_type(p_path, pat, false);
+		bool valid = true;
+		Error err = _get_path_and_type(p_path, pat, false, r_group_file ? &valid : nullptr);
+		if (r_group_file && valid) {
+			*r_group_file = pat.group_file;
+		}
 
 		if (err == OK) {
 			importer = get_importer_by_name(pat.importer);

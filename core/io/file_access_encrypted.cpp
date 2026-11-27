@@ -32,6 +32,72 @@
 
 #include "core/variant/variant.h"
 
+Error FileAccessEncrypted::_prepare_iv(const Vector<uint8_t> &p_iv, Vector<uint8_t> &r_iv) {
+	if (!p_iv.is_empty()) {
+		ERR_FAIL_COND_V(p_iv.size() != 16, ERR_INVALID_PARAMETER);
+		r_iv = p_iv;
+		return OK;
+	}
+
+	Error err = r_iv.resize(16);
+	ERR_FAIL_COND_V(err != OK, err);
+
+	return CryptoCore::generate_random(r_iv.ptrw(), 16);
+}
+
+Error FileAccessEncrypted::store_encrypted(FileAccess &p_file, const Vector<uint8_t> &p_data, const Vector<uint8_t> &p_key, uint8_t r_md5[16], bool p_with_magic, const Vector<uint8_t> &p_iv) {
+	ERR_FAIL_COND_V(p_key.size() != 32, ERR_INVALID_PARAMETER);
+	Vector<uint8_t> initial_iv;
+	Error err = _prepare_iv(p_iv, initial_iv);
+	ERR_FAIL_COND_V(err != OK, err);
+	return _store_encrypted(p_file, p_data, p_key, p_with_magic, initial_iv, r_md5);
+}
+
+Error FileAccessEncrypted::_store_encrypted(FileAccess &p_file, const Vector<uint8_t> &p_data, const Vector<uint8_t> &p_key, bool p_with_magic, const Vector<uint8_t> &p_iv, uint8_t r_md5[16]) {
+	const uint8_t *plaintext = p_data.ptr();
+	const uint64_t length = p_data.size();
+	Error err = CryptoCore::md5(plaintext, length, r_md5);
+	ERR_FAIL_COND_V(err != OK, err);
+
+	CryptoCore::AESContext ctx;
+	err = ctx.setup(CryptoCore::AESContext::Mode::ENCRYPT, CryptoCore::AESContext::Cipher::CFB, p_key.ptr(), p_key.size(), p_iv.ptr(), p_iv.size());
+	ERR_FAIL_COND_V(err != OK, err);
+
+	if ((p_with_magic && !p_file.store_32(ENCRYPTED_HEADER_MAGIC)) ||
+			!p_file.store_buffer(r_md5, 16) ||
+			!p_file.store_64(length) ||
+			!p_file.store_buffer(p_iv.ptr(), 16)) {
+		return ERR_FILE_CANT_WRITE;
+	}
+
+	// Whole AES blocks carry CFB state across writes. Only the final partial block is zero padded.
+	constexpr size_t block_size = 16;
+	uint8_t encrypted[32768];
+	static_assert(sizeof(encrypted) % block_size == 0);
+	const uint64_t aligned_length = length - length % block_size;
+	uint64_t offset = 0;
+	while (offset < aligned_length) {
+		const size_t size = MIN(uint64_t(sizeof(encrypted)), aligned_length - offset);
+		err = ctx.update(plaintext + offset, size, encrypted, size);
+		ERR_FAIL_COND_V(err != OK, err);
+		if (!p_file.store_buffer(encrypted, size)) {
+			return ERR_FILE_CANT_WRITE;
+		}
+		offset += size;
+	}
+
+	if (offset < length) {
+		uint8_t tail[block_size] = {};
+		memcpy(tail, plaintext + offset, length - offset);
+		err = ctx.update(tail, block_size, encrypted, block_size);
+		ERR_FAIL_COND_V(err != OK, err);
+		if (!p_file.store_buffer(encrypted, block_size)) {
+			return ERR_FILE_CANT_WRITE;
+		}
+	}
+	return ctx.finish(nullptr, 0);
+}
+
 Error FileAccessEncrypted::open_and_parse(Ref<FileAccess> p_base, const Vector<uint8_t> &p_key, Mode p_mode, bool p_with_magic, const Vector<uint8_t> &p_iv) {
 	ERR_FAIL_COND_V_MSG(file.is_valid(), ERR_ALREADY_IN_USE, vformat("Can't open file while another file from path '%s' is open.", file->get_path_absolute()));
 	ERR_FAIL_COND_V(p_key.size() != 32, ERR_INVALID_PARAMETER);
@@ -41,18 +107,12 @@ Error FileAccessEncrypted::open_and_parse(Ref<FileAccess> p_base, const Vector<u
 	use_magic = p_with_magic;
 
 	if (p_mode == MODE_WRITE_AES256) {
+		Error err = _prepare_iv(p_iv, iv);
+		ERR_FAIL_COND_V(err != OK, err);
 		data.clear();
 		writing = true;
 		file = p_base;
 		key = p_key;
-		if (p_iv.is_empty()) {
-			iv.resize(16);
-			Error err = CryptoCore::generate_random(iv.ptrw(), 16);
-			ERR_FAIL_COND_V(err != OK, err);
-		} else {
-			ERR_FAIL_COND_V(p_iv.size() != 16, ERR_INVALID_PARAMETER);
-			iv = p_iv;
-		}
 
 	} else if (p_mode == MODE_READ) {
 		writing = false;
@@ -64,31 +124,59 @@ Error FileAccessEncrypted::open_and_parse(Ref<FileAccess> p_base, const Vector<u
 		}
 
 		unsigned char md5d[16];
-		p_base->get_buffer(md5d, 16);
-		length = p_base->get_64();
+		ERR_FAIL_COND_V(p_base->get_buffer(md5d, sizeof(md5d)) != sizeof(md5d), ERR_FILE_CORRUPT);
+		const uint64_t length = p_base->get_64();
 
-		iv.resize(16);
-		p_base->get_buffer(iv.ptrw(), 16);
+		Error err = iv.resize(16);
+		ERR_FAIL_COND_V(err != OK, err);
+		ERR_FAIL_COND_V(p_base->get_buffer(iv.ptrw(), 16) != 16, ERR_FILE_CORRUPT);
 
-		base = p_base->get_position();
-		ERR_FAIL_COND_V(p_base->get_length() < base + length, ERR_FILE_CORRUPT);
-		uint64_t ds = length;
-		if (ds % 16) {
-			ds += 16 - (ds % 16);
+		const uint64_t base = p_base->get_position();
+		const uint64_t file_length = p_base->get_length();
+		ERR_FAIL_COND_V(base > file_length || length > uint64_t(INT64_MAX) - 15, ERR_FILE_CORRUPT);
+		const uint64_t padded_length = (length + 15) & ~uint64_t(15);
+		ERR_FAIL_COND_V(padded_length > file_length - base, ERR_FILE_CORRUPT);
+		err = data.resize(padded_length);
+		ERR_FAIL_COND_V(err != OK, err);
+
+		CryptoCore::MD5Context md5;
+		err = md5.start();
+		ERR_FAIL_COND_V(err != OK, err);
+
+		if (padded_length != 0) {
+			CryptoCore::AESContext ctx;
+			err = ctx.setup(CryptoCore::AESContext::Mode::DECRYPT, CryptoCore::AESContext::Cipher::CFB, key.ptr(), key.size(), iv.ptr(), iv.size());
+			ERR_FAIL_COND_V(err != OK, err);
+
+			// Read, decrypt, and hash each block while it is still in cache.
+			constexpr size_t chunk_size = 32768;
+			static_assert(chunk_size % 16 == 0);
+			uint8_t *output = data.ptrw();
+			for (uint64_t offset = 0; offset < padded_length;) {
+				const size_t size = MIN(uint64_t(chunk_size), padded_length - offset);
+				ERR_FAIL_COND_V(p_base->get_buffer(output + offset, size) != size, ERR_FILE_CORRUPT);
+				err = ctx.update(output + offset, size, output + offset, size);
+				ERR_FAIL_COND_V(err != OK, err);
+				err = md5.update(output + offset, MIN(uint64_t(size), length - offset));
+				ERR_FAIL_COND_V(err != OK, err);
+				offset += size;
+			}
+			err = ctx.finish(nullptr, 0);
+			ERR_FAIL_COND_V(err != OK, err);
 		}
-		data.resize(ds);
-
-		uint64_t blen = p_base->get_buffer(data.ptrw(), ds);
-		ERR_FAIL_COND_V(blen != ds, ERR_FILE_CORRUPT);
-
-		CryptoCore::decrypt_cfb(data.ptrw(), data.ptrw(), ds, key.ptrw(), key.size(), iv.ptrw());
-		data.resize(length);
 
 		unsigned char hash[16];
-		ERR_FAIL_COND_V(CryptoCore::md5(data.ptr(), data.size(), hash) != OK, ERR_BUG);
+		err = md5.finish(hash);
+		ERR_FAIL_COND_V(err != OK, err);
 
-		ERR_FAIL_COND_V_MSG(String::md5(hash) != String::md5(md5d), ERR_FILE_CORRUPT, "The MD5 sum of the decrypted file does not match the expected value. It could be that the file is corrupt, or that the provided decryption key is invalid.");
+		uint8_t digest_difference = 0;
+		for (size_t i = 0; i < sizeof(hash); i++) {
+			digest_difference |= hash[i] ^ md5d[i];
+		}
+		ERR_FAIL_COND_V_MSG(digest_difference != 0, ERR_FILE_CORRUPT, "The MD5 sum of the decrypted file does not match the expected value. It could be that the file is corrupt, or that the provided decryption key is invalid.");
 
+		err = data.resize(length);
+		ERR_FAIL_COND_V(err != OK, err);
 		file = p_base;
 	}
 
@@ -116,35 +204,15 @@ void FileAccessEncrypted::_close() {
 		return;
 	}
 
+	Error err = OK;
 	if (writing) {
-		LocalVector<uint8_t> compressed;
-		uint64_t len = data.size();
-		if (len % 16) {
-			len += 16 - (len % 16);
-		}
-
-		unsigned char hash[16];
-		ERR_FAIL_COND(CryptoCore::md5(data.ptr(), data.size(), hash) != OK); // Bug?
-
-		compressed.resize(len);
-		memcpy(compressed.ptr(), data.ptr(), data.size());
-		memset(compressed.ptr() + data.size(), 0, len - data.size());
-		Error err = CryptoCore::encrypt_cfb(compressed.ptr(), compressed.ptr(), len, key.ptr(), key.size(), iv.ptr());
-		ERR_FAIL_COND_MSG(err, "Error encrypting file data: " + itos(err));
-
-		if (use_magic) {
-			file->store_32(ENCRYPTED_HEADER_MAGIC);
-		}
-
-		file->store_buffer(hash, 16);
-		file->store_64(data.size());
-		file->store_buffer(iv.ptr(), 16);
-
-		file->store_buffer(compressed.ptr(), compressed.size());
+		uint8_t hash[16];
+		err = _store_encrypted(*file.ptr(), data, key, use_magic, iv, hash);
 		data.clear();
 	}
 
 	file.unref();
+	ERR_FAIL_COND_MSG(err != OK, "Failed to write encrypted file.");
 }
 
 bool FileAccessEncrypted::is_open() const {
@@ -203,7 +271,9 @@ uint64_t FileAccessEncrypted::get_buffer(uint8_t *p_dst, uint64_t p_length) cons
 
 	uint64_t to_copy = MIN(p_length, get_length() - pos);
 
-	memcpy(p_dst, data.ptr() + pos, to_copy);
+	if (to_copy != 0) {
+		memcpy(p_dst, data.ptr() + pos, to_copy);
+	}
 	pos += to_copy;
 
 	if (to_copy < p_length) {

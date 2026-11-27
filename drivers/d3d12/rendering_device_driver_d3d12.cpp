@@ -33,12 +33,14 @@
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
 #include "core/os/os.h"
+#include "core/profiling/execution_detail_profile.h"
 #include "drivers/d3d12/d3d12_hooks.h"
 #include "drivers/d3d12/rendering_context_driver_d3d12.h"
 
 #include <drivers/d3d12/godot_d3d12ma.h>
 #include <drivers/d3d12/godot_nir.h>
 #include <dxgi1_6.h>
+#include <memory>
 
 #if !defined(_MSC_VER)
 #include <thirdparty/directx_headers/include/dxguids/dxguids.h>
@@ -362,16 +364,39 @@ Error RenderingDeviceDriverD3D12::DescriptorHeap::initialize(ID3D12Device *p_dev
 
 	increment_size = p_device->GetDescriptorHandleIncrementSize(p_type);
 
+#ifdef GODOT_USE_PERFETTO
+	if (p_shader_visible) {
+		profiling_id = godot_profile_next_operation_id();
+		profiling_kind = p_type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? "samplers" : "resources";
+		capacity = p_num_descriptors;
+		TRACE_EVENT_INSTANT("godot_render", "D3D12 descriptor heap initialized", "heap_id", profiling_id,
+				"heap_kind", profiling_kind, "capacity", capacity, "descriptor_stride", increment_size);
+	}
+#endif
+
 	return OK;
 }
 
-Error RenderingDeviceDriverD3D12::DescriptorHeap::allocate(uint32_t p_descriptor_count, Allocation &r_allocation) {
+Error RenderingDeviceDriverD3D12::DescriptorHeap::allocate(uint32_t p_descriptor_count, Allocation &r_allocation, AllocationUse p_use, const char *p_shader_name, uint32_t p_shader_set) {
 	D3D12MA::VIRTUAL_ALLOCATION_DESC desc = {};
 	desc.Size = p_descriptor_count;
+	if (p_use != AllocationUse::CPU_POOL) {
+		// Reuse small free ranges before splitting a larger range needed by another table.
+		desc.Flags = D3D12MA::VIRTUAL_ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
+	}
 
 	D3D12MA::VirtualAllocation virtual_alloc = {};
 	uint64_t offset = 0;
 	HRESULT hr = virtual_block->Allocate(&desc, &virtual_alloc, &offset);
+
+#ifdef GODOT_USE_PERFETTO
+	if (profiling_id != 0 && FAILED(hr)) {
+		profile_rejection(p_descriptor_count, hr, p_use, p_shader_name, p_shader_set);
+	}
+#else
+	(void)p_shader_name;
+	(void)p_shader_set;
+#endif
 
 	// This error is expected, and needs to be handled by the caller.
 	if (hr == E_OUTOFMEMORY) {
@@ -385,15 +410,111 @@ Error RenderingDeviceDriverD3D12::DescriptorHeap::allocate(uint32_t p_descriptor
 	r_allocation.cpu_handle = get_cpu_handle(cpu_handle, offset, increment_size);
 	r_allocation.gpu_handle = get_gpu_handle(gpu_handle, offset, increment_size);
 
+#ifdef GODOT_USE_PERFETTO
+	if (profiling_id != 0) {
+		r_allocation.descriptor_count = p_descriptor_count;
+		active += p_descriptor_count;
+		++active_ranges;
+		peak = MAX(peak, active);
+		profile_watermark();
+	}
+#endif
+
 	return OK;
 }
 
 void RenderingDeviceDriverD3D12::DescriptorHeap::free(const Allocation &p_allocation) {
+	if (p_allocation.virtual_alloc_handle == 0) {
+		return;
+	}
+
 	D3D12MA::VirtualAllocation virtual_alloc = {};
 	virtual_alloc.AllocHandle = p_allocation.virtual_alloc_handle;
 
 	virtual_block->FreeAllocation(virtual_alloc);
+
+#ifdef GODOT_USE_PERFETTO
+	if (profiling_id != 0 && p_allocation.descriptor_count != 0) {
+		active -= p_allocation.descriptor_count;
+		--active_ranges;
+		profile_watermark();
+	}
+#endif
 }
+
+#ifdef GODOT_USE_PERFETTO
+void RenderingDeviceDriverD3D12::DescriptorHeap::profile_watermark() {
+	if (!TRACE_EVENT_CATEGORY_ENABLED("godot_render")) {
+		return;
+	}
+
+	// The first mutation also records a baseline for a capture attached after startup.
+	constexpr uint32_t high_water_step = 4096;
+	const uint64_t generation = godot_perfetto_capture_generation();
+	if (sampled_generation == generation && peak - sampled_peak < high_water_step) {
+		return;
+	}
+	sampled_generation = generation;
+	sampled_peak = peak;
+	TRACE_EVENT_INSTANT("godot_render", "D3D12 descriptor heap watermark", "heap_id", profiling_id,
+			"heap_kind", profiling_kind, "capacity", capacity, "active", active, "active_ranges", active_ranges, "peak", peak,
+			"capacity_rejections", capacity_rejections, "fragmentation_rejections", fragmentation_rejections, "allocator_rejections", allocator_rejections);
+}
+
+void RenderingDeviceDriverD3D12::DescriptorHeap::profile_rejection(uint32_t p_requested, HRESULT p_result, AllocationUse p_use, const char *p_shader_name, uint32_t p_shader_set) {
+	const uint32_t free_descriptors = capacity - active;
+	const bool out_of_memory = p_result == E_OUTOFMEMORY;
+	const bool capacity_exhausted = free_descriptors < p_requested;
+	if (!out_of_memory) {
+		++allocator_rejections;
+	} else if (capacity_exhausted) {
+		++capacity_rejections;
+	} else {
+		++fragmentation_rejections;
+	}
+
+	if (!TRACE_EVENT_CATEGORY_ENABLED("godot_render")) {
+		return;
+	}
+	const uint64_t generation = godot_perfetto_capture_generation();
+	const uint64_t rejected = capacity_rejections + fragmentation_rejections + allocator_rejections;
+	if (rejection_generation == generation && (rejected & (rejected - 1)) != 0) {
+		return;
+	}
+	rejection_generation = generation;
+
+	// A virtual heap can have sufficient free slots without a contiguous range.
+	// Walking the allocator is only needed on a sampled fragmented failure.
+	D3D12MA::DetailedStatistics stats = {};
+	const bool contiguous_range_measured = out_of_memory && !capacity_exhausted;
+	if (contiguous_range_measured) {
+		virtual_block->CalculateStatistics(&stats);
+	}
+	const char *reason = !out_of_memory ? "allocator" : capacity_exhausted ? "capacity"
+																		   : "fragmentation";
+	const char *operation = "frame";
+	if (p_use == AllocationUse::UNIFORM_SET) {
+		operation = "uniform_set";
+	} else if (p_use == AllocationUse::DEVICE_ADDRESS) {
+		operation = "device_address";
+	}
+	TRACE_EVENT_INSTANT("godot_render", "D3D12 descriptor heap exhaustion", "heap_id", profiling_id,
+			"heap_kind", profiling_kind, "operation", operation,
+			"shader_name", p_shader_name != nullptr ? p_shader_name : "", "shader_set", p_shader_set,
+			"reason", reason, "requested", p_requested, "capacity", capacity, "active", active,
+			"active_ranges", active_ranges, "peak", peak, "free", free_descriptors, "hresult", int64_t(p_result),
+			"capacity_rejections", capacity_rejections, "fragmentation_rejections", fragmentation_rejections, "allocator_rejections", allocator_rejections,
+			"largest_free_range_measured", contiguous_range_measured, "largest_free_range", stats.UnusedRangeSizeMax);
+}
+
+void RenderingDeviceDriverD3D12::DescriptorHeap::profile_retirement() const {
+	if (profiling_id != 0) {
+		TRACE_EVENT_INSTANT("godot_render", "D3D12 descriptor heap retired", "heap_id", profiling_id,
+				"heap_kind", profiling_kind, "capacity", capacity, "active", active, "active_ranges", active_ranges, "peak", peak,
+				"capacity_rejections", capacity_rejections, "fragmentation_rejections", fragmentation_rejections, "allocator_rejections", allocator_rejections);
+	}
+}
+#endif
 
 void RenderingDeviceDriverD3D12::CPUDescriptorHeapPool::initialize(ID3D12Device *p_device, D3D12_DESCRIPTOR_HEAP_TYPE p_type) {
 	type = p_type;
@@ -405,7 +526,7 @@ Error RenderingDeviceDriverD3D12::CPUDescriptorHeapPool::allocate(uint32_t p_des
 
 	bool allocated = false;
 	for (uint32_t i = 0; i < heaps.size(); i++) {
-		Error err = heaps[i].allocate(p_descriptor_count, r_allocation);
+		Error err = heaps[i].allocate(p_descriptor_count, r_allocation, DescriptorHeap::AllocationUse::CPU_POOL);
 
 		if (err == OK) {
 			r_allocation.heap_index = i;
@@ -427,7 +548,7 @@ Error RenderingDeviceDriverD3D12::CPUDescriptorHeapPool::allocate(uint32_t p_des
 
 		heaps.push_back(std::move(heap));
 
-		err = heaps[heap_index].allocate(p_descriptor_count, r_allocation);
+		err = heaps[heap_index].allocate(p_descriptor_count, r_allocation, DescriptorHeap::AllocationUse::CPU_POOL);
 		ERR_FAIL_COND_V(err != OK, err);
 
 		r_allocation.heap_index = heap_index;
@@ -968,9 +1089,8 @@ RDD::BufferID RenderingDeviceDriverD3D12::buffer_create(uint64_t p_size, BitFiel
 	if (buffer_device_address) {
 		Error err;
 		{
-			MutexLock lock(resource_descriptor_heap_mutex);
-
-			err = resource_descriptor_heap.allocate(1, device_address_uav_alloc);
+			MutexLock lock(descriptor_table_mutex);
+			err = resource_descriptor_heap.allocate(1, device_address_uav_alloc, DescriptorHeap::AllocationUse::DEVICE_ADDRESS);
 		}
 
 		if (unlikely(err != OK)) {
@@ -1029,7 +1149,7 @@ void RenderingDeviceDriverD3D12::buffer_free(BufferID p_buffer) {
 	BufferInfo *buf_info = (BufferInfo *)p_buffer.id;
 
 	if (buf_info->device_address_uav_alloc.virtual_alloc_handle != 0) {
-		MutexLock lock(resource_descriptor_heap_mutex);
+		MutexLock lock(descriptor_table_mutex);
 
 		resource_descriptor_heap.free(buf_info->device_address_uav_alloc);
 	}
@@ -2668,7 +2788,13 @@ Error RenderingDeviceDriverD3D12::command_queue_execute_and_present(CommandQueue
 	bool any_present_failed = false;
 	for (uint32_t i = 0; i < p_swap_chains.size(); i++) {
 		SwapChain *swap_chain = (SwapChain *)(p_swap_chains[i].id);
-		res = swap_chain->d3d_swap_chain->Present(swap_chain->sync_interval, swap_chain->present_flags);
+		{
+#ifdef GODOT_USE_PERFETTO
+			TRACE_EVENT("godot_render", "DXGI::Present", "render_submission_id", godot_profile_render_submission(),
+					"swapchain_index", i, "sync_interval", swap_chain->sync_interval, "present_flags", swap_chain->present_flags);
+#endif
+			res = swap_chain->d3d_swap_chain->Present(swap_chain->sync_interval, swap_chain->present_flags);
+		}
 		if (!SUCCEEDED(res)) {
 			print_verbose(vformat("D3D12: Presenting swapchain failed with error 0x%08ux.", (uint64_t)res));
 			any_present_failed = true;
@@ -3440,6 +3566,9 @@ RDD::ShaderID RenderingDeviceDriverD3D12::shader_create_from_container(const Ref
 	shader_info_in.spirv_specialization_constants_ids_mask = shader_refl_d3d12.spirv_specialization_constants_ids_mask;
 	shader_info_in.nir_runtime_data_root_param_idx = shader_refl_d3d12.nir_runtime_data_root_param_idx;
 	shader_info_in.pipeline_type = shader_refl.pipeline_type;
+#ifdef GODOT_USE_PERFETTO
+	shader_info_in.profiling_name = p_shader_container->shader_name;
+#endif
 
 	shader_info_in.sets.resize(shader_refl.uniform_sets.size());
 	for (uint32_t i = 0; i < shader_info_in.sets.size(); i++) {
@@ -3532,9 +3661,135 @@ void RenderingDeviceDriverD3D12::shader_destroy_modules(ShaderID p_shader) {
 /**** UNIFORM SET ****/
 /*********************/
 
+void RenderingDeviceDriverD3D12::DescriptorTableKey::finalize() {
+	uint32_t value = HASH_MURMUR3_SEED;
+	for (const Slot &slot : slots) {
+		value = hash_murmur3_one_64(slot.id, value);
+		value = hash_murmur3_one_32(uint32_t(slot.kind), value);
+	}
+	digest = hash_fmix32(value);
+}
+
+Error RenderingDeviceDriverD3D12::_get_descriptor_table_keys(VectorView<BoundUniform> p_uniforms, const ShaderInfo::UniformSet &p_set, DescriptorTableKey &r_resources, DescriptorTableKey &r_samplers) {
+	Error err = r_resources.slots.resize(p_set.resource_descriptor_count);
+	ERR_FAIL_COND_V(err != OK, err);
+	err = r_samplers.slots.resize(p_set.sampler_descriptor_count);
+	ERR_FAIL_COND_V(err != OK, err);
+	DescriptorTableKey::Slot *resources = r_resources.slots.ptrw();
+	DescriptorTableKey::Slot *samplers = r_samplers.slots.ptrw();
+	for (uint32_t i = 0; i < p_uniforms.size(); i++) {
+		const BoundUniform &uniform = p_uniforms[i];
+		const ShaderInfo::UniformBindingInfo &binding = p_set.bindings[i];
+		// The reflection offsets determine the bytes created by the descriptor writes below.
+		// Distinct texture views keep distinct driver IDs even if they refer to one resource.
+		switch (uniform.type) {
+			case UNIFORM_TYPE_SAMPLER: {
+				ERR_FAIL_COND_V(uint64_t(binding.sampler_descriptor_offset) + uniform.ids.size() > uint64_t(r_samplers.slots.size()), ERR_INVALID_DATA);
+				for (uint32_t j = 0; j < uniform.ids.size(); j++) {
+					samplers[binding.sampler_descriptor_offset + j] = { uniform.ids[j].id, DescriptorKind::SAMPLER };
+				}
+			} break;
+			case UNIFORM_TYPE_SAMPLER_WITH_TEXTURE: {
+				ERR_FAIL_COND_V(uint64_t(binding.sampler_descriptor_offset) + uniform.ids.size() / 2 > uint64_t(r_samplers.slots.size()), ERR_INVALID_DATA);
+				ERR_FAIL_COND_V(uint64_t(binding.resource_descriptor_offset) + uniform.ids.size() / 2 > uint64_t(r_resources.slots.size()), ERR_INVALID_DATA);
+				for (uint32_t j = 0; j < uniform.ids.size(); j += 2) {
+					samplers[binding.sampler_descriptor_offset + j / 2] = { uniform.ids[j].id, DescriptorKind::SAMPLER };
+					resources[binding.resource_descriptor_offset + j / 2] = { uniform.ids[j + 1].id, DescriptorKind::TEXTURE_SRV };
+				}
+			} break;
+			case UNIFORM_TYPE_TEXTURE:
+			case UNIFORM_TYPE_INPUT_ATTACHMENT:
+			case UNIFORM_TYPE_IMAGE: {
+				ERR_FAIL_COND_V(uint64_t(binding.resource_descriptor_offset) + uniform.ids.size() > uint64_t(r_resources.slots.size()), ERR_INVALID_DATA);
+				const DescriptorKind kind = uniform.type == UNIFORM_TYPE_IMAGE ? DescriptorKind::TEXTURE_UAV : DescriptorKind::TEXTURE_SRV;
+				for (uint32_t j = 0; j < uniform.ids.size(); j++) {
+					resources[binding.resource_descriptor_offset + j] = { uniform.ids[j].id, kind };
+				}
+			} break;
+			case UNIFORM_TYPE_UNIFORM_BUFFER: {
+				ERR_FAIL_UNSIGNED_INDEX_V(binding.resource_descriptor_offset, uint64_t(r_resources.slots.size()), ERR_INVALID_DATA);
+				resources[binding.resource_descriptor_offset] = { uniform.ids[0].id, DescriptorKind::BUFFER_CBV };
+			} break;
+			case UNIFORM_TYPE_STORAGE_BUFFER: {
+				ERR_FAIL_UNSIGNED_INDEX_V(binding.resource_descriptor_offset, uint64_t(r_resources.slots.size()), ERR_INVALID_DATA);
+				resources[binding.resource_descriptor_offset] = { uniform.ids[0].id, binding.writable ? DescriptorKind::BUFFER_UAV : DescriptorKind::BUFFER_SRV };
+			} break;
+			default: {
+				// Dynamic buffers bind through root descriptors and do not occupy a table slot.
+			} break;
+		}
+	}
+	return OK;
+}
+
+Error RenderingDeviceDriverD3D12::_acquire_descriptor_table(DescriptorHeap &p_heap, DescriptorTableCache &p_cache, DescriptorTableKey &p_key, const ShaderInfo &p_shader, uint32_t p_shader_set, DescriptorTableCache::Iterator &r_table, bool &r_reused) {
+	if (p_key.slots.is_empty()) {
+		return OK;
+	}
+
+	p_key.finalize();
+	r_table = p_cache.find(p_key);
+	if (r_table) {
+		++r_table->value.uses;
+		r_reused = true;
+		return OK;
+	}
+
+	const char *shader_name = nullptr;
+#ifdef GODOT_USE_PERFETTO
+	shader_name = p_shader.profiling_name.get_data();
+#else
+	(void)p_shader;
+#endif
+	DescriptorTableAllocation allocation;
+	const Error err = p_heap.allocate(p_key.slots.size(), allocation, DescriptorHeap::AllocationUse::UNIFORM_SET, shader_name, p_shader_set);
+	if (err == OK) {
+		r_table = p_cache.insert(p_key, allocation);
+	}
+	return err;
+}
+
+void RenderingDeviceDriverD3D12::_release_descriptor_table(DescriptorHeap &p_heap, DescriptorTableCache &p_cache, DescriptorTableCache::Iterator p_table) {
+	if (p_table && --p_table->value.uses == 0) {
+		// Uniform sets retire after their frame fence. Until the last user retires, table slots stay immutable.
+		p_heap.free(p_table->value);
+		p_cache.erase(p_table->key);
+	}
+}
+
+#ifdef GODOT_USE_PERFETTO
+void RenderingDeviceDriverD3D12::_profile_descriptor_tables(bool p_allocation_failed) {
+	if (!TRACE_EVENT_CATEGORY_ENABLED("godot_render")) {
+		return;
+	}
+	const uint64_t generation = godot_perfetto_capture_generation();
+	if (descriptor_table_profile_generation != generation) {
+		descriptor_table_failure_profiled = false;
+	} else if (frames_drawn - descriptor_table_profile_frame < 60 && (!p_allocation_failed || descriptor_table_failure_profiled)) {
+		return;
+	}
+	descriptor_table_profile_generation = generation;
+	descriptor_table_profile_frame = frames_drawn;
+	descriptor_table_failure_profiled |= p_allocation_failed;
+	TRACE_EVENT_INSTANT("godot_render", "D3D12 uniform descriptor tables", "heap_id", resource_descriptor_heap.profiling_id,
+			"frames_drawn", frames_drawn, "allocation_failed", p_allocation_failed, "resource_capacity", resource_descriptor_heap.capacity,
+			"resource_physical_slots", resource_descriptor_heap.active, "resource_physical_tables", resource_descriptor_tables.size(),
+			"resource_logical_slots", resource_descriptor_logical_slots, "resource_logical_tables", resource_descriptor_logical_tables,
+			"resource_logical_cbv_tables", resource_descriptor_cbv_tables, "resource_reuses", resource_descriptor_table_hits,
+			"resource_slots_saved_total", resource_descriptor_slots_saved, "sampler_physical_tables", sampler_descriptor_tables.size(),
+			"sampler_reuses", sampler_descriptor_table_hits);
+}
+#endif
+
 RDD::UniformSetID RenderingDeviceDriverD3D12::uniform_set_create(VectorView<BoundUniform> p_uniforms, ShaderID p_shader, uint32_t p_set_index, int p_linear_pool_index) {
-	// Pre-bookkeep.
-	UniformSetInfo *uniform_set_info = VersatileResource::allocate<UniformSetInfo>(resources_allocator);
+	MutexLock lock(descriptor_table_mutex);
+	// Roll back descriptor allocations and sampler references if creation fails.
+	auto free_uniform_set = [this](UniformSetInfo *p_info) {
+		_release_descriptor_table(resource_descriptor_heap, resource_descriptor_tables, p_info->resource_descriptor_table);
+		_release_descriptor_table(sampler_descriptor_heap, sampler_descriptor_tables, p_info->sampler_descriptor_table);
+		VersatileResource::free(resources_allocator, p_info);
+	};
+	std::unique_ptr<UniformSetInfo, decltype(free_uniform_set)> uniform_set_info(VersatileResource::allocate<UniformSetInfo>(resources_allocator), free_uniform_set);
 
 	const ShaderInfo *shader_info_in = (const ShaderInfo *)p_shader.id;
 	const ShaderInfo::UniformSet &uniform_set = shader_info_in->sets[p_set_index];
@@ -3544,77 +3799,39 @@ RDD::UniformSetID RenderingDeviceDriverD3D12::uniform_set_create(VectorView<Boun
 	UniformSetInfo::DynamicBuffer dynamic_buffers[MAX_DYNAMIC_BUFFERS];
 	uint32_t num_dynamic_buffers = 0u;
 
-	// Allocate range for resource descriptors.
-	if (uniform_set.resource_descriptor_count > 0) {
-		Error err;
-		{
-			MutexLock lock(resource_descriptor_heap_mutex);
+	DescriptorTableKey resource_key;
+	DescriptorTableKey sampler_key;
+	Error err = _get_descriptor_table_keys(p_uniforms, uniform_set, resource_key, sampler_key);
+	ERR_FAIL_COND_V(err != OK, UniformSetID());
+	bool reuse_resources = false;
+	bool reuse_samplers = false;
 
-			err = resource_descriptor_heap.allocate(uniform_set.resource_descriptor_count, uniform_set_info->resource_descriptor_heap_alloc);
-		}
-
-		if (unlikely(err != OK)) {
-			VersatileResource::free(resources_allocator, uniform_set_info);
-
-			ERR_FAIL_COND_V_MSG(err == ERR_OUT_OF_MEMORY, UniformSetID(), "Cannot create uniform set because there's not enough room in the RESOURCES descriptor heap.\n"
-																		  "Please increase the value of the rendering/rendering_device/d3d12/max_resource_descriptors project setting.");
-
-			ERR_FAIL_V_MSG(UniformSetID(), "Failed to allocate resource descriptors.");
-		}
+	err = _acquire_descriptor_table(resource_descriptor_heap, resource_descriptor_tables, resource_key, *shader_info_in, p_set_index, uniform_set_info->resource_descriptor_table, reuse_resources);
+	if (unlikely(err != OK)) {
+#ifdef GODOT_USE_PERFETTO
+		_profile_descriptor_tables(true);
+#endif
+		ERR_FAIL_COND_V_MSG(err == ERR_OUT_OF_MEMORY, UniformSetID(), "Cannot create uniform set because there's not enough room in the RESOURCES descriptor heap.\n"
+																	  "Please increase the value of the rendering/rendering_device/d3d12/max_resource_descriptors project setting.");
+		ERR_FAIL_V_MSG(UniformSetID(), "Failed to allocate resource descriptors.");
 	}
 
-	// Allocate range for sampler descriptors. Since we do not have much space for samplers, and many uniform sets use identical ones, it's very beneficial to cache and reuse them.
-	bool create_samplers = false;
-	if (uniform_set.sampler_descriptor_count > 0) {
-		uint32_t sampler_key = HASH_MURMUR3_SEED;
-		for (uint32_t i = 0; i < p_uniforms.size(); i++) {
-			const BoundUniform &uniform = p_uniforms[i];
+	err = _acquire_descriptor_table(sampler_descriptor_heap, sampler_descriptor_tables, sampler_key, *shader_info_in, p_set_index, uniform_set_info->sampler_descriptor_table, reuse_samplers);
+	if (unlikely(err != OK)) {
+		ERR_FAIL_COND_V_MSG(err == ERR_OUT_OF_MEMORY, UniformSetID(), "Cannot create uniform set because there's not enough room in the SAMPLERS descriptors heap.\n"
+																	  "Please increase the value of the rendering/rendering_device/d3d12/max_sampler_descriptors project setting.");
+		ERR_FAIL_V_MSG(UniformSetID(), "Failed to allocate sampler descriptors.");
+	}
 
-			switch (uniform.type) {
-				case UNIFORM_TYPE_SAMPLER: {
-					for (uint32_t j = 0; j < uniform.ids.size(); j++) {
-						sampler_key = hash_murmur3_one_64(uniform.ids[j].id, sampler_key);
-					}
-				} break;
-				case UNIFORM_TYPE_SAMPLER_WITH_TEXTURE: {
-					for (uint32_t j = 0; j < uniform.ids.size(); j += 2) {
-						sampler_key = hash_murmur3_one_64(uniform.ids[j].id, sampler_key);
-					}
-				} break;
-				default: {
-				} break;
-			}
-		}
-		sampler_key = hash_fmix32(sampler_key);
-
-		MutexLock lock(sampler_descriptor_heap_mutex);
-
-		RBMap<uint32_t, SamplerDescriptorHeapAllocation>::Iterator find_result = sampler_descriptor_heap_allocations.find(sampler_key);
-		if (find_result != sampler_descriptor_heap_allocations.end()) {
-			uniform_set_info->sampler_descriptor_heap_alloc = &find_result->value;
-			++uniform_set_info->sampler_descriptor_heap_alloc->use_count;
-		} else {
-			uniform_set_info->sampler_descriptor_heap_alloc = &sampler_descriptor_heap_allocations.insert(sampler_key, SamplerDescriptorHeapAllocation())->get();
-			uniform_set_info->sampler_descriptor_heap_alloc->key = sampler_key;
-
-			Error err = sampler_descriptor_heap.allocate(uniform_set.sampler_descriptor_count, *uniform_set_info->sampler_descriptor_heap_alloc);
-			if (unlikely(err != OK)) {
-				{
-					MutexLock resource_descriptor_heap_mutex_lock(resource_descriptor_heap_mutex);
-
-					resource_descriptor_heap.free(uniform_set_info->resource_descriptor_heap_alloc);
-				}
-
-				VersatileResource::free(resources_allocator, uniform_set_info);
-
-				ERR_FAIL_COND_V_MSG(err == ERR_OUT_OF_MEMORY, UniformSetID(), "Cannot create uniform set because there's not enough room in the SAMPLERS descriptors heap.\n"
-																			  "Please increase the value of the rendering/rendering_device/d3d12/max_sampler_descriptors project setting.");
-
-				ERR_FAIL_V_MSG(UniformSetID(), "Failed to allocate sampler descriptors.");
-			}
-
-			create_samplers = true;
-		}
+	const bool create_resources = uniform_set_info->resource_descriptor_table && !reuse_resources;
+	const bool create_samplers = uniform_set_info->sampler_descriptor_table && !reuse_samplers;
+	const D3D12_CPU_DESCRIPTOR_HANDLE resource_handle = create_resources ? uniform_set_info->resource_descriptor_table->value.cpu_handle : D3D12_CPU_DESCRIPTOR_HANDLE{};
+	const D3D12_CPU_DESCRIPTOR_HANDLE sampler_handle = create_samplers ? uniform_set_info->sampler_descriptor_table->value.cpu_handle : D3D12_CPU_DESCRIPTOR_HANDLE{};
+	if (uniform_set_info->resource_descriptor_table) {
+		uniform_set_info->resource_gpu_handle = uniform_set_info->resource_descriptor_table->value.gpu_handle;
+	}
+	if (uniform_set_info->sampler_descriptor_table) {
+		uniform_set_info->sampler_gpu_handle = uniform_set_info->sampler_descriptor_table->value.gpu_handle;
 	}
 
 	struct NeededState {
@@ -3633,7 +3850,7 @@ RDD::UniformSetID RenderingDeviceDriverD3D12::uniform_set_create(VectorView<Boun
 				if (create_samplers) {
 					for (uint32_t j = 0; j < uniform.ids.size(); j++) {
 						const D3D12_SAMPLER_DESC &sampler_desc = samplers[uniform.ids[j].id];
-						device->CreateSampler(&sampler_desc, get_cpu_handle(uniform_set_info->sampler_descriptor_heap_alloc->cpu_handle, binding.sampler_descriptor_offset + j, sampler_descriptor_heap.increment_size));
+						device->CreateSampler(&sampler_desc, get_cpu_handle(sampler_handle, binding.sampler_descriptor_offset + j, sampler_descriptor_heap.increment_size));
 					}
 				}
 			} break;
@@ -3641,11 +3858,13 @@ RDD::UniformSetID RenderingDeviceDriverD3D12::uniform_set_create(VectorView<Boun
 				for (uint32_t j = 0; j < uniform.ids.size(); j += 2) {
 					if (create_samplers) {
 						const D3D12_SAMPLER_DESC &sampler_desc = samplers[uniform.ids[j].id];
-						device->CreateSampler(&sampler_desc, get_cpu_handle(uniform_set_info->sampler_descriptor_heap_alloc->cpu_handle, binding.sampler_descriptor_offset + (j / 2), sampler_descriptor_heap.increment_size));
+						device->CreateSampler(&sampler_desc, get_cpu_handle(sampler_handle, binding.sampler_descriptor_offset + (j / 2), sampler_descriptor_heap.increment_size));
 					}
 
 					TextureInfo *texture_info = (TextureInfo *)uniform.ids[j + 1].id;
-					device->CreateShaderResourceView(texture_info->resource, &texture_info->view_descs.srv, get_cpu_handle(uniform_set_info->resource_descriptor_heap_alloc.cpu_handle, binding.resource_descriptor_offset + (j / 2), resource_descriptor_heap.increment_size));
+					if (create_resources) {
+						device->CreateShaderResourceView(texture_info->resource, &texture_info->view_descs.srv, get_cpu_handle(resource_handle, binding.resource_descriptor_offset + (j / 2), resource_descriptor_heap.increment_size));
+					}
 
 					NeededState &ns = resource_states[texture_info];
 					ns.shader_uniform_idx_mask |= ((uint64_t)1 << i);
@@ -3655,7 +3874,9 @@ RDD::UniformSetID RenderingDeviceDriverD3D12::uniform_set_create(VectorView<Boun
 			case UNIFORM_TYPE_TEXTURE: {
 				for (uint32_t j = 0; j < uniform.ids.size(); j++) {
 					TextureInfo *texture_info = (TextureInfo *)uniform.ids[j].id;
-					device->CreateShaderResourceView(texture_info->resource, &texture_info->view_descs.srv, get_cpu_handle(uniform_set_info->resource_descriptor_heap_alloc.cpu_handle, binding.resource_descriptor_offset + j, resource_descriptor_heap.increment_size));
+					if (create_resources) {
+						device->CreateShaderResourceView(texture_info->resource, &texture_info->view_descs.srv, get_cpu_handle(resource_handle, binding.resource_descriptor_offset + j, resource_descriptor_heap.increment_size));
+					}
 
 					NeededState &ns = resource_states[texture_info];
 					ns.shader_uniform_idx_mask |= ((uint64_t)1 << i);
@@ -3665,7 +3886,9 @@ RDD::UniformSetID RenderingDeviceDriverD3D12::uniform_set_create(VectorView<Boun
 			case UNIFORM_TYPE_IMAGE: {
 				for (uint32_t j = 0; j < uniform.ids.size(); j++) {
 					TextureInfo *texture_info = (TextureInfo *)uniform.ids[j].id;
-					device->CreateUnorderedAccessView(texture_info->resource, nullptr, &texture_info->view_descs.uav, get_cpu_handle(uniform_set_info->resource_descriptor_heap_alloc.cpu_handle, binding.resource_descriptor_offset + j, resource_descriptor_heap.increment_size));
+					if (create_resources) {
+						device->CreateUnorderedAccessView(texture_info->resource, nullptr, &texture_info->view_descs.uav, get_cpu_handle(resource_handle, binding.resource_descriptor_offset + j, resource_descriptor_heap.increment_size));
+					}
 
 					NeededState &ns = resource_states[texture_info];
 					ns.shader_uniform_idx_mask |= ((uint64_t)1 << i);
@@ -3687,11 +3910,12 @@ RDD::UniformSetID RenderingDeviceDriverD3D12::uniform_set_create(VectorView<Boun
 					ERR_FAIL_COND_V_MSG(buf_info->is_dynamic(), UniformSetID(),
 							"Sent a buffer with BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT but binding (" + itos(uniform.binding) + "), set (" + itos(p_set_index) + ") is UNIFORM_TYPE_UNIFORM_BUFFER instead of UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC.");
 
-					D3D12_CONSTANT_BUFFER_VIEW_DESC cbv_desc = {};
-					cbv_desc.BufferLocation = buf_info->gpu_virtual_address;
-					cbv_desc.SizeInBytes = STEPIFY(buf_info->size, D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
-
-					device->CreateConstantBufferView(&cbv_desc, get_cpu_handle(uniform_set_info->resource_descriptor_heap_alloc.cpu_handle, binding.resource_descriptor_offset, resource_descriptor_heap.increment_size));
+					if (create_resources) {
+						D3D12_CONSTANT_BUFFER_VIEW_DESC cbv_desc = {};
+						cbv_desc.BufferLocation = buf_info->gpu_virtual_address;
+						cbv_desc.SizeInBytes = STEPIFY(buf_info->size, D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
+						device->CreateConstantBufferView(&cbv_desc, get_cpu_handle(resource_handle, binding.resource_descriptor_offset, resource_descriptor_heap.increment_size));
+					}
 				} else {
 					ERR_FAIL_COND_V_MSG(!buf_info->is_dynamic(), UniformSetID(),
 							"Sent a buffer without BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT but binding (" + itos(uniform.binding) + "), set (" + itos(p_set_index) + ") is UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC instead of UNIFORM_TYPE_UNIFORM_BUFFER.");
@@ -3717,7 +3941,7 @@ RDD::UniformSetID RenderingDeviceDriverD3D12::uniform_set_create(VectorView<Boun
 							"Sent a buffer with BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT but binding (" + itos(uniform.binding) + "), set (" + itos(p_set_index) + ") is UNIFORM_TYPE_STORAGE_BUFFER instead of UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC.");
 
 					// Create UAV or SRV depending on whether the uniform is writable.
-					if (binding.writable) {
+					if (create_resources && binding.writable) {
 						D3D12_UNORDERED_ACCESS_VIEW_DESC uav_desc = {};
 						uav_desc.Format = DXGI_FORMAT_R32_TYPELESS;
 						uav_desc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
@@ -3726,8 +3950,8 @@ RDD::UniformSetID RenderingDeviceDriverD3D12::uniform_set_create(VectorView<Boun
 						uav_desc.Buffer.StructureByteStride = 0;
 						uav_desc.Buffer.CounterOffsetInBytes = 0;
 						uav_desc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
-						device->CreateUnorderedAccessView(buf_info->resource, nullptr, &uav_desc, get_cpu_handle(uniform_set_info->resource_descriptor_heap_alloc.cpu_handle, binding.resource_descriptor_offset, resource_descriptor_heap.increment_size));
-					} else {
+						device->CreateUnorderedAccessView(buf_info->resource, nullptr, &uav_desc, get_cpu_handle(resource_handle, binding.resource_descriptor_offset, resource_descriptor_heap.increment_size));
+					} else if (create_resources) {
 						D3D12_SHADER_RESOURCE_VIEW_DESC srv_desc = {};
 						srv_desc.Format = DXGI_FORMAT_R32_TYPELESS;
 						srv_desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
@@ -3736,7 +3960,7 @@ RDD::UniformSetID RenderingDeviceDriverD3D12::uniform_set_create(VectorView<Boun
 						srv_desc.Buffer.NumElements = (buf_info->size + 3u) / 4u;
 						srv_desc.Buffer.StructureByteStride = 0;
 						srv_desc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
-						device->CreateShaderResourceView(buf_info->resource, &srv_desc, get_cpu_handle(uniform_set_info->resource_descriptor_heap_alloc.cpu_handle, binding.resource_descriptor_offset, resource_descriptor_heap.increment_size));
+						device->CreateShaderResourceView(buf_info->resource, &srv_desc, get_cpu_handle(resource_handle, binding.resource_descriptor_offset, resource_descriptor_heap.increment_size));
 					}
 
 				} else {
@@ -3759,7 +3983,9 @@ RDD::UniformSetID RenderingDeviceDriverD3D12::uniform_set_create(VectorView<Boun
 				for (uint32_t j = 0; j < uniform.ids.size(); j++) {
 					TextureInfo *texture_info = (TextureInfo *)uniform.ids[j].id;
 
-					device->CreateShaderResourceView(texture_info->resource, &texture_info->view_descs.srv, get_cpu_handle(uniform_set_info->resource_descriptor_heap_alloc.cpu_handle, binding.resource_descriptor_offset + j, resource_descriptor_heap.increment_size));
+					if (create_resources) {
+						device->CreateShaderResourceView(texture_info->resource, &texture_info->view_descs.srv, get_cpu_handle(resource_handle, binding.resource_descriptor_offset + j, resource_descriptor_heap.increment_size));
+					}
 
 					NeededState &ns = resource_states[texture_info];
 					ns.shader_uniform_idx_mask |= ((uint64_t)1 << i);
@@ -3789,26 +4015,44 @@ RDD::UniformSetID RenderingDeviceDriverD3D12::uniform_set_create(VectorView<Boun
 		}
 	}
 
-	return UniformSetID(uniform_set_info);
+#ifdef GODOT_USE_PERFETTO
+	if (!resource_key.slots.is_empty()) {
+		const uint32_t slots = resource_key.slots.size();
+		uniform_set_info->profiling_resource_slots = slots;
+		for (const DescriptorTableKey::Slot &slot : resource_key.slots) {
+			if (slot.kind == DescriptorKind::BUFFER_CBV) {
+				uniform_set_info->profiling_has_cbv = true;
+				++resource_descriptor_cbv_tables;
+				break;
+			}
+		}
+		resource_descriptor_logical_slots += slots;
+		++resource_descriptor_logical_tables;
+		if (reuse_resources) {
+			++resource_descriptor_table_hits;
+			resource_descriptor_slots_saved += slots;
+		}
+	}
+	if (reuse_samplers) {
+		++sampler_descriptor_table_hits;
+	}
+#endif
+	return UniformSetID(uniform_set_info.release());
 }
 
 void RenderingDeviceDriverD3D12::uniform_set_free(UniformSetID p_uniform_set) {
+	MutexLock lock(descriptor_table_mutex);
 	UniformSetInfo *uniform_set_info = (UniformSetInfo *)p_uniform_set.id;
 
-	if (uniform_set_info->resource_descriptor_heap_alloc.virtual_alloc_handle != 0) {
-		MutexLock lock(resource_descriptor_heap_mutex);
-
-		resource_descriptor_heap.free(uniform_set_info->resource_descriptor_heap_alloc);
+	_release_descriptor_table(resource_descriptor_heap, resource_descriptor_tables, uniform_set_info->resource_descriptor_table);
+	_release_descriptor_table(sampler_descriptor_heap, sampler_descriptor_tables, uniform_set_info->sampler_descriptor_table);
+#ifdef GODOT_USE_PERFETTO
+	if (uniform_set_info->profiling_resource_slots != 0) {
+		resource_descriptor_logical_slots -= uniform_set_info->profiling_resource_slots;
+		--resource_descriptor_logical_tables;
+		resource_descriptor_cbv_tables -= uniform_set_info->profiling_has_cbv;
 	}
-
-	if (uniform_set_info->sampler_descriptor_heap_alloc != nullptr) {
-		MutexLock lock(sampler_descriptor_heap_mutex);
-
-		if ((--uniform_set_info->sampler_descriptor_heap_alloc->use_count) == 0) {
-			sampler_descriptor_heap.free(*uniform_set_info->sampler_descriptor_heap_alloc);
-			sampler_descriptor_heap_allocations.erase(uniform_set_info->sampler_descriptor_heap_alloc->key);
-		}
-	}
+#endif
 
 	VersatileResource::free(resources_allocator, uniform_set_info);
 }
@@ -3983,6 +4227,7 @@ void RenderingDeviceDriverD3D12::_command_check_descriptor_sets(CommandBufferID 
 /******************/
 
 RenderingDeviceDriverD3D12::DescriptorHeap::Allocation RenderingDeviceDriverD3D12::_command_allocate_per_frame_descriptor() {
+	MutexLock lock(descriptor_table_mutex);
 	FrameInfo &f = frames[frame_idx];
 	if (f.descriptor_allocation_count < f.descriptor_allocations.size()) {
 		uint32_t allocation_index = f.descriptor_allocation_count;
@@ -3991,13 +4236,7 @@ RenderingDeviceDriverD3D12::DescriptorHeap::Allocation RenderingDeviceDriverD3D1
 	} else {
 		DescriptorHeap::Allocation descriptor_allocation = {};
 
-		Error err;
-		{
-			MutexLock lock(resource_descriptor_heap_mutex);
-
-			err = resource_descriptor_heap.allocate(1, descriptor_allocation);
-		}
-
+		Error err = resource_descriptor_heap.allocate(1, descriptor_allocation, DescriptorHeap::AllocationUse::FRAME);
 		ERR_FAIL_COND_V_MSG(err == ERR_OUT_OF_MEMORY, DescriptorHeap::Allocation(), "Cannot allocate per frame descriptor because there's not enough room in the RESOURCES descriptor heap.\n"
 																					"Please increase the value of the rendering/rendering_device/d3d12/max_resource_descriptors project setting.");
 
@@ -5102,10 +5341,10 @@ void RenderingDeviceDriverD3D12::command_bind_render_uniform_sets(CommandBufferI
 		}
 
 		if (uniform_set_shader_info.resource_root_param_idx != UINT_MAX) {
-			cmd_buf_info->cmd_list->SetGraphicsRootDescriptorTable(uniform_set_shader_info.resource_root_param_idx, uniform_set_info->resource_descriptor_heap_alloc.gpu_handle);
+			cmd_buf_info->cmd_list->SetGraphicsRootDescriptorTable(uniform_set_shader_info.resource_root_param_idx, uniform_set_info->resource_gpu_handle);
 		}
 		if (uniform_set_shader_info.sampler_root_param_idx != UINT_MAX) {
-			cmd_buf_info->cmd_list->SetGraphicsRootDescriptorTable(uniform_set_shader_info.sampler_root_param_idx, uniform_set_info->sampler_descriptor_heap_alloc->gpu_handle);
+			cmd_buf_info->cmd_list->SetGraphicsRootDescriptorTable(uniform_set_shader_info.sampler_root_param_idx, uniform_set_info->sampler_gpu_handle);
 		}
 	}
 }
@@ -5663,10 +5902,10 @@ void RenderingDeviceDriverD3D12::command_bind_compute_uniform_sets(CommandBuffer
 		}
 
 		if (uniform_set_shader_info.resource_root_param_idx != UINT_MAX) {
-			cmd_buf_info->cmd_list->SetComputeRootDescriptorTable(uniform_set_shader_info.resource_root_param_idx, uniform_set_info->resource_descriptor_heap_alloc.gpu_handle);
+			cmd_buf_info->cmd_list->SetComputeRootDescriptorTable(uniform_set_shader_info.resource_root_param_idx, uniform_set_info->resource_gpu_handle);
 		}
 		if (uniform_set_shader_info.sampler_root_param_idx != UINT_MAX) {
-			cmd_buf_info->cmd_list->SetComputeRootDescriptorTable(uniform_set_shader_info.sampler_root_param_idx, uniform_set_info->sampler_descriptor_heap_alloc->gpu_handle);
+			cmd_buf_info->cmd_list->SetComputeRootDescriptorTable(uniform_set_shader_info.sampler_root_param_idx, uniform_set_info->sampler_gpu_handle);
 		}
 	}
 }
@@ -5902,6 +6141,7 @@ void RenderingDeviceDriverD3D12::command_insert_breadcrumb(CommandBufferID p_cmd
 /********************/
 
 void RenderingDeviceDriverD3D12::begin_segment(uint32_t p_frame_index, uint32_t p_frames_drawn) {
+	MutexLock lock(descriptor_table_mutex);
 	frame_idx = p_frame_index;
 	frames[frame_idx].descriptor_allocation_count = 0;
 
@@ -5912,11 +6152,11 @@ void RenderingDeviceDriverD3D12::begin_segment(uint32_t p_frame_index, uint32_t 
 }
 
 void RenderingDeviceDriverD3D12::end_segment() {
+	MutexLock lock(descriptor_table_mutex);
 	FrameInfo &f = frames[frame_idx];
 
 	// Free leftover descriptors.
 	if (f.descriptor_allocation_count < f.descriptor_allocations.size()) {
-		MutexLock lock(resource_descriptor_heap_mutex);
 
 		for (uint32_t i = f.descriptor_allocation_count; i < f.descriptor_allocations.size(); i++) {
 			resource_descriptor_heap.free(f.descriptor_allocations[i]);
@@ -5925,6 +6165,9 @@ void RenderingDeviceDriverD3D12::end_segment() {
 		f.descriptor_allocations.resize(f.descriptor_allocation_count);
 	}
 
+#ifdef GODOT_USE_PERFETTO
+	_profile_descriptor_tables();
+#endif
 	segment_begun = false;
 }
 
@@ -6191,7 +6434,7 @@ RenderingDeviceDriverD3D12::~RenderingDeviceDriverD3D12() {
 	rtv_descriptor_heap_pool.free(null_rtv_alloc);
 
 	{
-		MutexLock lock(resource_descriptor_heap_mutex);
+		MutexLock lock(descriptor_table_mutex);
 
 		for (FrameInfo &f : frames) {
 			for (DescriptorHeap::Allocation &alloc : f.descriptor_allocations) {
@@ -6199,6 +6442,11 @@ RenderingDeviceDriverD3D12::~RenderingDeviceDriverD3D12() {
 			}
 		}
 	}
+
+#ifdef GODOT_USE_PERFETTO
+	resource_descriptor_heap.profile_retirement();
+	sampler_descriptor_heap.profile_retirement();
+#endif
 
 	if (D3D12Hooks::get_singleton() != nullptr) {
 		D3D12Hooks::get_singleton()->cleanup_device();

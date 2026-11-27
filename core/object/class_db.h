@@ -201,9 +201,6 @@ public:
 
 	static void _add_class(GDType &p_class, const GDType *p_inherits);
 
-	static HashMap<StringName, HashMap<StringName, Variant>> default_values;
-	static HashSet<StringName> default_values_cached;
-
 	// Native structs, used by binder
 	struct NativeStruct {
 		String ccode; // C code to create the native struct, fields separated by ; Arrays accepted (even containing other structs), also function pointers. All types must be Godot types.
@@ -229,9 +226,6 @@ private:
 	static Object *_instantiate_internal(const StringName &p_class, bool p_require_real_class = false, bool p_notify_postinitialize = true, bool p_exposed_only = true, bool p_with_refcount = false);
 
 	static bool _can_instantiate(ClassInfo *p_class_info, bool p_exposed_only = true);
-
-	// Read-lock-only variant of class_get_default_property_value.
-	static Variant _class_get_cached_default_property_value(const StringName &p_class, const StringName &p_property, bool *r_valid = nullptr);
 
 public:
 	template <typename T>

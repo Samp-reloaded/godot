@@ -225,6 +225,7 @@ public:
 	void set_speed_scale(float p_speed);
 	float get_speed_scale() const;
 	float get_playing_speed() const;
+	bool set_current_animation_custom_speed(float p_custom_speed);
 
 	void set_autoplay(const StringName &p_name);
 	StringName get_autoplay() const;

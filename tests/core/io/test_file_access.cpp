@@ -34,9 +34,103 @@ TEST_FORCE_LINK(test_file_access)
 
 #include "core/io/dir_access.h"
 #include "core/io/file_access.h"
+#include "core/io/file_access_encrypted.h"
 #include "tests/test_utils.h"
 
 namespace TestFileAccess {
+
+TEST_CASE("[FileAccess] Stream file digests over chunk boundaries") {
+	const String first_path = TestUtils::get_temp_path("digest_first.bin");
+	const String second_path = TestUtils::get_temp_path("digest_second.bin");
+	Vector<uint8_t> payload;
+	REQUIRE(payload.resize(2 * 65536 + 113) == OK);
+	uint8_t *bytes = payload.ptrw();
+	for (int i = 0; i < payload.size(); i++) {
+		bytes[i] = uint8_t(i * 31 + i / 257);
+	}
+
+	constexpr int split = 65536 + 31;
+	Ref<FileAccess> first = FileAccess::open(first_path, FileAccess::WRITE);
+	REQUIRE(first.is_valid());
+	REQUIRE(first->store_buffer(bytes, split));
+	first.unref();
+	Ref<FileAccess> second = FileAccess::open(second_path, FileAccess::WRITE);
+	REQUIRE(second.is_valid());
+	REQUIRE(second->store_buffer(bytes + split, payload.size() - split));
+	second.unref();
+
+	uint8_t md5[16];
+	uint8_t sha256[32];
+	REQUIRE(CryptoCore::md5(bytes, split, md5) == OK);
+	REQUIRE(CryptoCore::sha256(bytes, split, sha256) == OK);
+	CHECK_EQ(FileAccess::get_md5(first_path), String::md5(md5));
+	CHECK_EQ(FileAccess::get_sha256(first_path), String::hex_encode_buffer(sha256, sizeof(sha256)));
+	REQUIRE(CryptoCore::md5(bytes, payload.size(), md5) == OK);
+	CHECK_EQ(FileAccess::get_multiple_md5({ first_path, second_path }), String::md5(md5));
+}
+
+TEST_CASE("[FileAccess] Chunked encrypted records match single-pass AES-CFB records") {
+	const String path = TestUtils::get_temp_path("encrypted_chunk_roundtrip.bin");
+	Vector<uint8_t> key;
+	Vector<uint8_t> iv;
+	REQUIRE(key.resize(32) == OK);
+	REQUIRE(iv.resize(16) == OK);
+	key.fill(0x83);
+	iv.fill(0xa5);
+
+	for (const int length : { 0, 16, 2 * 32768, 2 * 32768 + 13 }) {
+		const int padded_length = (length + 15) & ~15;
+		Vector<uint8_t> plaintext;
+		REQUIRE(plaintext.resize(length) == OK);
+		if (length > 0) {
+			uint8_t *bytes = plaintext.ptrw();
+			for (int i = 0; i < length; i++) {
+				bytes[i] = uint8_t(19 * i + i / 255);
+			}
+		}
+
+		Vector<uint8_t> expected_ciphertext = plaintext;
+		if (padded_length > 0) {
+			REQUIRE(expected_ciphertext.resize_initialized(padded_length) == OK);
+			uint8_t *ciphertext = expected_ciphertext.ptrw();
+			REQUIRE(CryptoCore::encrypt_cfb(ciphertext, ciphertext, padded_length, key.ptr(), key.size(), iv.ptr()) == OK);
+		}
+		uint8_t expected_md5[16];
+		REQUIRE(CryptoCore::md5(plaintext.ptr(), length, expected_md5) == OK);
+
+		Ref<FileAccess> file = FileAccess::open(path, FileAccess::WRITE);
+		REQUIRE(file.is_valid());
+		uint8_t written_md5[16];
+		REQUIRE(FileAccessEncrypted::store_encrypted(*file.ptr(), plaintext, key, written_md5, true, iv) == OK);
+		CHECK(memcmp(written_md5, expected_md5, sizeof(written_md5)) == 0);
+		file.unref();
+
+		file = FileAccess::open(path, FileAccess::READ);
+		REQUIRE(file.is_valid());
+		CHECK_EQ(file->get_32(), ENCRYPTED_HEADER_MAGIC);
+		uint8_t header_md5[16];
+		REQUIRE(file->get_buffer(header_md5, sizeof(header_md5)) == sizeof(header_md5));
+		CHECK(memcmp(header_md5, expected_md5, sizeof(header_md5)) == 0);
+		CHECK_EQ(file->get_64(), uint64_t(length));
+		CHECK(file->get_buffer(iv.size()) == iv);
+		CHECK(file->get_buffer(padded_length) == expected_ciphertext);
+		CHECK_EQ(file->get_length(), file->get_position());
+		file.unref();
+
+		Ref<FileAccess> decrypted = FileAccess::open_encrypted(path, FileAccess::READ, key);
+		REQUIRE(decrypted.is_valid());
+		CHECK(decrypted->get_buffer(length) == plaintext);
+		decrypted.unref();
+
+		if (length > 0) {
+			Vector<uint8_t> wrong_key = key;
+			wrong_key.write[0] ^= 1;
+			ERR_PRINT_OFF;
+			CHECK(FileAccess::open_encrypted(path, FileAccess::READ, wrong_key).is_null());
+			ERR_PRINT_ON;
+		}
+	}
+}
 
 TEST_CASE("[FileAccess] CSV read") {
 	Ref<FileAccess> f = FileAccess::open(TestUtils::get_data_path("testdata.csv"), FileAccess::READ);

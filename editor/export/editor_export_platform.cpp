@@ -398,8 +398,6 @@ Error EditorExportPlatform::_encrypt_and_store_data(Ref<FileAccess> p_fd, const 
 		}
 	}
 
-	Ref<FileAccessEncrypted> fae;
-	Ref<FileAccess> ftmp = p_fd;
 	if (r_encrypt) {
 		Vector<uint8_t> key = p_preset->resolve_script_encryption_key();
 		Vector<uint8_t> iv;
@@ -418,21 +416,11 @@ Error EditorExportPlatform::_encrypt_and_store_data(Ref<FileAccess> p_fd, const 
 			}
 		}
 
-		fae.instantiate();
-		ERR_FAIL_COND_V(fae.is_null(), ERR_FILE_CANT_OPEN);
-
-		Error err = fae->open_and_parse(ftmp, key, FileAccessEncrypted::MODE_WRITE_AES256, false, iv);
-		ERR_FAIL_COND_V(err != OK, ERR_FILE_CANT_OPEN);
-		ftmp = fae;
+		uint8_t envelope_md5[16];
+		return FileAccessEncrypted::store_encrypted(*p_fd.ptr(), p_data, key, envelope_md5, false, iv);
 	}
 
-	// Store file content.
-	ftmp->store_buffer(p_data.ptr(), p_data.size());
-
-	if (fae.is_valid()) {
-		ftmp.unref();
-		fae.unref();
-	}
+	ERR_FAIL_COND_V(!p_fd->store_buffer(p_data), ERR_FILE_CANT_WRITE);
 	return OK;
 }
 
@@ -446,6 +434,7 @@ Error EditorExportPlatform::_save_pack_file(const Ref<EditorExportPreset> &p_pre
 	Ref<FileAccess> ftmp;
 	if (pd->use_sparse_pck) {
 		ftmp = FileAccess::open(pd->path.get_base_dir().path_join(simplified_path.trim_prefix("res://")), FileAccess::WRITE);
+		ERR_FAIL_COND_V(ftmp.is_null(), ERR_FILE_CANT_OPEN);
 	} else {
 		ftmp = pd->f;
 	}

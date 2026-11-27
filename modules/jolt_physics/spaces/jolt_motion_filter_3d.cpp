@@ -32,6 +32,7 @@
 
 #include "../objects/jolt_body_3d.h"
 #include "../objects/jolt_object_3d.h"
+#include "core/profiling/execution_detail_profile.h"
 #include "../shapes/jolt_custom_motion_shape.h"
 #include "../shapes/jolt_custom_ray_shape.h"
 #include "../shapes/jolt_custom_shape_type.h"
@@ -97,6 +98,7 @@ bool JoltMotionFilter3D::ShouldCollide(const JPH::Shape *p_jolt_shape, const JPH
 }
 
 bool JoltMotionFilter3D::ShouldCollide(const JPH::Shape *p_jolt_shape_self, const JPH::SubShapeID &p_jolt_shape_id_self, const JPH::Shape *p_jolt_shape_other, const JPH::SubShapeID &p_jolt_shape_id_other) const {
+	GodotProfileExecutionDetail(GodotExecutionDetailKind::QUERY, "JoltMotionFilter3D::Shape", CharString());
 	if (collide_separation_ray) {
 		return true;
 	}

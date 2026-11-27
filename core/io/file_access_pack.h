@@ -34,6 +34,7 @@
 #include "core/io/dir_access.h"
 #include "core/io/file_access.h"
 #include "core/io/resource_uid.h"
+#include "core/os/rw_lock.h"
 #include "core/string/print_string.h"
 #include "core/templates/hash_set.h"
 #include "core/templates/list.h"
@@ -90,28 +91,11 @@ private:
 		HashSet<String> files;
 	};
 
-	struct PathMD5 {
-		uint64_t a = 0;
-		uint64_t b = 0;
-
-		bool operator==(const PathMD5 &p_val) const {
-			return (a == p_val.a) && (b == p_val.b);
-		}
-		static uint32_t hash(const PathMD5 &p_val) {
-			uint32_t h = hash_murmur3_one_32(p_val.a);
-			return hash_fmix32(hash_murmur3_one_32(p_val.b, h));
-		}
-
-		PathMD5() {}
-
-		explicit PathMD5(const Vector<uint8_t> &p_buf) {
-			a = *((uint64_t *)&p_buf[0]);
-			b = *((uint64_t *)&p_buf[8]);
-		}
-	};
-
-	HashMap<PathMD5, PackedFile, PathMD5> files;
-	HashMap<PathMD5, Vector<PackedFile>, PathMD5> delta_patches;
+	// The in-memory index compares full normalized paths. The PCK's stored digests
+	// describe payload bytes and are independent of this lookup.
+	HashMap<String, PackedFile> files;
+	HashMap<String, Vector<PackedFile>> delta_patches;
+	mutable RWLock index_lock;
 
 	Vector<PackSource *> sources;
 
@@ -123,13 +107,12 @@ private:
 	void _free_packed_dirs(PackedDir *p_dir);
 	void _get_file_paths(PackedDir *p_dir, const String &p_parent_dir, HashSet<String> &r_paths) const;
 
-	_FORCE_INLINE_ PathMD5 _get_simplified_path(const String &p_path) {
+	_FORCE_INLINE_ String _get_simplified_path(const String &p_path) {
 		String simplified_path = p_path;
 		if (simplified_path.begins_with("uid://")) {
 			simplified_path = ResourceUID::uid_to_path(simplified_path);
 		}
-		simplified_path = simplified_path.simplify_path().trim_prefix("res://");
-		return PathMD5(simplified_path.md5_buffer());
+		return simplified_path.simplify_path().trim_prefix("res://");
 	}
 
 public:
@@ -138,14 +121,14 @@ public:
 	void add_path(const String &p_pkg_path, const String &p_path, uint64_t p_ofs, uint64_t p_size, const Vector<uint8_t> &p_digest, HashingContext::HashType p_hash_algorithm, PackSource *p_src, bool p_replace_files, bool p_encrypted = false, bool p_bundle = false, bool p_delta = false, const String &p_salt = String());
 	void remove_path(const String &p_path);
 	// The legacy accessor only returns MD5 digests.
-	uint8_t *get_file_hash(const String &p_path);
+	Vector<uint8_t> get_file_hash(const String &p_path);
 	Vector<uint8_t> get_file_content_hash(const String &p_path, HashingContext::HashType &r_algorithm);
 	Vector<PackedFile> get_delta_patches(const String &p_path) const;
 	bool has_delta_patches(const String &p_path) const;
 	HashSet<String> get_file_paths() const;
 
-	void set_disabled(bool p_disabled) { disabled = p_disabled; }
-	_FORCE_INLINE_ bool is_disabled() const { return disabled; }
+	void set_disabled(bool p_disabled) { RWLockWrite lock(index_lock); disabled = p_disabled; }
+	_FORCE_INLINE_ bool is_disabled() const { RWLockRead lock(index_lock); return disabled; }
 
 	static PackedData *get_singleton() { return singleton; }
 	Error add_pack(const String &p_path, bool p_replace_files, uint64_t p_offset, const Vector<uint8_t> &p_decryption_key = Vector<uint8_t>());
@@ -238,7 +221,9 @@ public:
 };
 
 int64_t PackedData::get_size(const String &p_path) {
-	HashMap<PathMD5, PackedFile, PathMD5>::Iterator E = files.find(_get_simplified_path(p_path));
+	const String path = _get_simplified_path(p_path);
+	RWLockRead lock(index_lock);
+	auto E = files.find(path);
 	if (!E) {
 		return -1; // File not found.
 	}
@@ -249,16 +234,25 @@ int64_t PackedData::get_size(const String &p_path) {
 }
 
 Ref<FileAccess> PackedData::try_open_path(const String &p_path, const Vector<uint8_t> &p_decryption_key) {
-	HashMap<PathMD5, PackedFile, PathMD5>::Iterator E = files.find(_get_simplified_path(p_path));
-	if (!E) {
-		return nullptr; // Not found.
+	// Resolving a UID can invoke an editor scan which also uses the pack index.
+	const String path = _get_simplified_path(p_path);
+	PackedFile file;
+	{
+		RWLockRead lock(index_lock);
+		auto E = files.find(path);
+		if (!E) {
+			return nullptr; // Not found.
+		}
+		file = E->value;
 	}
-
-	return E->value.src->get_file(p_path, &E->value, p_decryption_key);
+	// Opening a pack member can itself open the backing file and query delta patches.
+	return file.src->get_file(p_path, &file, p_decryption_key);
 }
 
 bool PackedData::has_path(const String &p_path) {
-	return files.has(_get_simplified_path(p_path));
+	const String path = _get_simplified_path(p_path);
+	RWLockRead lock(index_lock);
+	return files.has(path);
 }
 
 bool PackedData::has_directory(const String &p_path) {

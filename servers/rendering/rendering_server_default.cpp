@@ -32,7 +32,7 @@
 
 #include "core/object/callable_mp.h"
 #include "core/os/os.h"
-#include "core/profiling/profiling.h"
+#include "core/profiling/execution_detail_profile.h"
 #include "servers/display/display_server.h"
 #include "servers/rendering/renderer_canvas_cull.h"
 #include "servers/rendering/renderer_scene_cull.h"
@@ -53,6 +53,10 @@ void RenderingServerDefault::_free(RID p_rid) {
 	if (unlikely(p_rid.is_null())) {
 		return;
 	}
+#ifdef GODOT_USE_PERFETTO
+	TRACE_EVENT("godot_render", "RenderingServerDefault::free_rid_execute",
+			"rid", p_rid.get_id(), "source file", __FILE__, "line number", __LINE__);
+#endif
 	if (RSG::utilities->free(p_rid)) {
 		return;
 	}
@@ -73,11 +77,23 @@ void RenderingServerDefault::request_frame_drawn_callback(const Callable &p_call
 	frame_drawn_callbacks.push_back(p_callable);
 }
 
-void RenderingServerDefault::_draw(bool p_swap_buffers, double frame_step) {
+void RenderingServerDefault::_draw(bool p_swap_buffers, double frame_step, uint64_t p_submission_id) {
+#ifdef GODOT_USE_PERFETTO
+	GodotProfileRenderSubmission submission(p_submission_id);
+	TRACE_EVENT("godot_render", "RenderingServerDefault::draw", "render_submission_id", p_submission_id, "present_requested", p_swap_buffers);
+	const bool capture_render_gpu = RD::get_singleton() != nullptr && TRACE_EVENT_CATEGORY_ENABLED("godot_gpu");
+#else
+	(void)p_submission_id;
+#endif
 	GodotProfileZoneGroupedFirst(_profile_zone, "rasterizer->begin_frame");
 	RSG::rasterizer->begin_frame(frame_step);
 
 	TIMESTAMP_BEGIN()
+#ifdef GODOT_USE_PERFETTO
+	if (capture_render_gpu) {
+		RD::get_singleton()->capture_timestamp("Samp Render Begin");
+	}
+#endif
 
 	uint64_t time_usec = OS::get_singleton()->get_ticks_usec();
 
@@ -112,6 +128,11 @@ void RenderingServerDefault::_draw(bool p_swap_buffers, double frame_step) {
 	RSG::canvas_render->update();
 
 	GodotProfileZoneGrouped(_profile_zone, "rasterizer->end_frame");
+#ifdef GODOT_USE_PERFETTO
+	if (capture_render_gpu) {
+		RD::get_singleton()->capture_timestamp("Samp Render End");
+	}
+#endif
 	RSG::rasterizer->end_frame(p_swap_buffers);
 
 #ifndef XR_DISABLED
@@ -437,6 +458,7 @@ void RenderingServerDefault::set_physics_interpolation_enabled(bool p_enabled) {
 /* EVENT QUEUING */
 
 void RenderingServerDefault::sync() {
+	GodotProfileExecutionZone("godot_render", "RenderingServerDefault::sync");
 	if (create_thread) {
 		command_queue.sync();
 	} else {
@@ -449,10 +471,17 @@ void RenderingServerDefault::draw(bool p_present, double frame_step) {
 	// Needs to be done before changes is reset to 0, to not force the editor to redraw.
 	RS::get_singleton()->emit_signal(SNAME("frame_pre_draw"));
 	changes = 0;
+#ifdef GODOT_USE_PERFETTO
+	const uint64_t submission_id = godot_profile_render_submission();
+	TRACE_EVENT_INSTANT("godot_render", "RenderingServerDefault::submit", "render_submission_id", submission_id,
+			"render_thread", create_thread, "present_requested", p_present);
+#else
+	const uint64_t submission_id = 0;
+#endif
 	if (create_thread) {
-		command_queue.push(this, &RenderingServerDefault::_draw, p_present, frame_step);
+		command_queue.push(this, &RenderingServerDefault::_draw, p_present, frame_step, submission_id);
 	} else {
-		_draw(p_present, frame_step);
+		_draw(p_present, frame_step, submission_id);
 	}
 }
 

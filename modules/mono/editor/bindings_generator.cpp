@@ -3400,6 +3400,7 @@ Error BindingsGenerator::_generate_cs_native_calls(const InternalCall &p_icall, 
 	StringBuilder c_func_sig;
 	StringBuilder c_in_statements;
 	StringBuilder c_args_var_content;
+	StringBuilder c_keep_alive_statements;
 
 	c_func_sig << "IntPtr " CS_PARAM_METHODBIND;
 
@@ -3441,6 +3442,9 @@ Error BindingsGenerator::_generate_cs_native_calls(const InternalCall &p_icall, 
 						String(), String(), String(), INDENT2);
 			}
 			c_args_var_content << sformat(arg_type->c_arg_in, c_param_name);
+			if (arg_type_ref.cname == name_cache.type_Variant) {
+				c_keep_alive_statements << INDENT2 << c_param_name << ".KeepAlive();\n";
+			}
 		}
 
 		c_func_sig << ", " << arg_type->c_type_in << " " << c_param_name;
@@ -3524,6 +3528,8 @@ Error BindingsGenerator::_generate_cs_native_calls(const InternalCall &p_icall, 
 					 << ", " << (p_icall.get_arguments_count() ? "(godot_variant**)" C_LOCAL_PTRCALL_ARGS : "null")
 					 << ", total_length, vcall_error);\n";
 
+			r_output << base_indent << "Variant.KeepAliveArguments(arg" << argc_str << ");\n";
+
 			if (!ret_void) {
 				if (return_type->cname != name_cache.type_Variant) {
 					if (return_type->cname == name_cache.enum_Error) {
@@ -3541,6 +3547,7 @@ Error BindingsGenerator::_generate_cs_native_calls(const InternalCall &p_icall, 
 					 << CS_PARAM_METHODBIND ", " << (p_icall.is_static ? "IntPtr.Zero" : CS_PARAM_INSTANCE)
 					 << ", " << (p_icall.get_arguments_count() ? C_LOCAL_PTRCALL_ARGS : "null")
 					 << ", " << (!ret_void ? "&" C_LOCAL_RET ");\n" : "null);\n");
+			r_output << c_keep_alive_statements.as_string();
 		}
 
 		// Return statement

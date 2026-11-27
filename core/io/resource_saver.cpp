@@ -35,6 +35,7 @@
 #include "core/io/resource_loader.h"
 #include "core/object/class_db.h"
 #include "core/object/script_language.h"
+#include "core/profiling/execution_detail_profile.h"
 
 Ref<ResourceFormatSaver> ResourceSaver::saver[MAX_SAVERS];
 
@@ -100,6 +101,8 @@ void ResourceFormatSaver::_bind_methods() {
 }
 
 Error ResourceSaver::save(RequiredParam<Resource> p_resource, const String &p_path, uint32_t p_flags) {
+	GodotProfileExecutionZone("godot_resources", "ResourceSaver::save");
+	GodotProfileExecutionDetail(GodotExecutionDetailKind::IO, "Resource save path", p_path.left(2048).utf8());
 	EXTRACT_PARAM_OR_FAIL_V_MSG(resource, p_resource, ERR_INVALID_PARAMETER, vformat("Can't save empty resource to path '%s'.", p_path));
 	String path = p_path;
 	if (path.is_empty()) {

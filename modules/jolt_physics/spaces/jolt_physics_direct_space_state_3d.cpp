@@ -30,6 +30,9 @@
 
 #include "jolt_physics_direct_space_state_3d.h"
 
+#include "core/profiling/execution_detail_profile.h"
+#include "core/profiling/profiling.h"
+
 #include "../jolt_physics_server_3d.h"
 #include "../jolt_project_settings.h"
 #include "../misc/jolt_math_funcs.h"
@@ -57,6 +60,7 @@
 #include <Jolt/Physics/PhysicsSystem.h>
 
 bool JoltPhysicsDirectSpaceState3D::_cast_motion_impl(const JPH::Shape &p_jolt_shape, const Transform3D &p_transform_com, const Vector3 &p_scale, const Vector3 &p_motion, bool p_use_edge_removal, bool p_ignore_overlaps, const JPH::CollideShapeSettings &p_settings, const JPH::BroadPhaseLayerFilter &p_broad_phase_layer_filter, const JPH::ObjectLayerFilter &p_object_layer_filter, const JPH::BodyFilter &p_body_filter, const JPH::ShapeFilter &p_shape_filter, real_t &r_closest_safe, real_t &r_closest_unsafe) const {
+	GodotProfileZone("Jolt/_cast_motion_impl");
 	r_closest_safe = 1.0f;
 	r_closest_unsafe = 1.0f;
 
@@ -79,7 +83,10 @@ bool JoltPhysicsDirectSpaceState3D::_cast_motion_impl(const JPH::Shape &p_jolt_s
 	aabb.Encapsulate(aabb_translated);
 
 	JoltQueryCollectorAnyMulti<JPH::CollideShapeBodyCollector, 1024> aabb_collector;
-	space->get_broad_phase_query().CollideAABox(aabb, aabb_collector, p_broad_phase_layer_filter, p_object_layer_filter);
+	{
+		GodotProfileZone("Jolt/BroadPhase/CollideAABox");
+		space->get_broad_phase_query().CollideAABox(aabb, aabb_collector, p_broad_phase_layer_filter, p_object_layer_filter);
+	}
 
 	if (!aabb_collector.had_hit()) {
 		return false;
@@ -90,6 +97,7 @@ bool JoltPhysicsDirectSpaceState3D::_cast_motion_impl(const JPH::Shape &p_jolt_s
 	JoltCustomMotionShape motion_shape(static_cast<const JPH::ConvexShape &>(p_jolt_shape));
 
 	auto collides = [&](const JPH::Body &p_other_body, float p_fraction) {
+		GodotProfileExecutionDetail(GodotExecutionDetailKind::QUERY, "Jolt sweep candidate narrowphase", CharString());
 		motion_shape.set_motion(motion_local * p_fraction);
 
 		const JPH::TransformedShape other_shape = p_other_body.GetTransformedShape();
@@ -173,6 +181,7 @@ bool JoltPhysicsDirectSpaceState3D::_cast_motion_impl(const JPH::Shape &p_jolt_s
 }
 
 bool JoltPhysicsDirectSpaceState3D::_body_motion_recover(const JoltBody3D &p_body, const Transform3D &p_transform, float p_margin, const HashSet<RID> &p_excluded_bodies, const HashSet<ObjectID> &p_excluded_objects, Vector3 &r_recovery) const {
+	GodotProfileZone("Jolt/_body_motion_recover");
 	const JPH::Shape *jolt_shape = p_body.get_jolt_shape();
 
 	const Vector3 com_scaled = to_godot(jolt_shape->GetCenterOfMass());
@@ -184,7 +193,8 @@ bool JoltPhysicsDirectSpaceState3D::_body_motion_recover(const JoltBody3D &p_bod
 	const Vector3 &base_offset = transform_com.origin;
 
 	const JoltMotionFilter3D motion_filter(p_body, p_excluded_bodies, p_excluded_objects);
-	JoltQueryCollectorAnyMulti<JPH::CollideShapeCollector, 32> collector;
+	constexpr int max_hits = 32;
+	JoltQueryCollectorAnyMulti<JPH::CollideShapeCollector, max_hits> collector;
 
 	bool recovered = false;
 
@@ -199,6 +209,10 @@ bool JoltPhysicsDirectSpaceState3D::_body_motion_recover(const JoltBody3D &p_bod
 
 		const int hit_count = collector.get_hit_count();
 
+		// Collection is complete and body removal is serialized with motion queries.
+		// Carry only the priority from each hit into the second pass.
+		float priorities[max_hits];
+		uint32_t valid_priorities = 0;
 		float combined_priority = 0.0;
 
 		for (int j = 0; j < hit_count; j++) {
@@ -206,7 +220,9 @@ bool JoltPhysicsDirectSpaceState3D::_body_motion_recover(const JoltBody3D &p_bod
 			const JoltBody3D *other_body = space->try_get_body(hit.mBodyID2);
 			ERR_CONTINUE(other_body == nullptr);
 
-			combined_priority += other_body->get_collision_priority();
+			priorities[j] = other_body->get_collision_priority();
+			combined_priority += priorities[j];
+			valid_priorities |= uint32_t(1) << j;
 		}
 
 		const float average_priority = MAX(combined_priority / (float)hit_count, (float)CMP_EPSILON);
@@ -216,6 +232,10 @@ bool JoltPhysicsDirectSpaceState3D::_body_motion_recover(const JoltBody3D &p_bod
 		Vector3 recovery;
 
 		for (int j = 0; j < hit_count; ++j) {
+			if ((valid_priorities & (uint32_t(1) << j)) == 0) {
+				continue;
+			}
+
 			const JPH::CollideShapeResult &hit = collector.get_hit(j);
 
 			const Vector3 penetration_axis = to_godot(hit.mPenetrationAxis.Normalized());
@@ -233,12 +253,8 @@ bool JoltPhysicsDirectSpaceState3D::_body_motion_recover(const JoltBody3D &p_bod
 				continue;
 			}
 
-			const JoltBody3D *other_body = space->try_get_body(hit.mBodyID2);
-			ERR_CONTINUE(other_body == nullptr);
-
 			const float recovery_distance = penetration_depth * JoltProjectSettings::motion_query_recovery_amount;
-			const float other_priority = other_body->get_collision_priority();
-			const float other_priority_normalized = other_priority / average_priority;
+			const float other_priority_normalized = priorities[j] / average_priority;
 			const float scaled_recovery_distance = recovery_distance * other_priority_normalized;
 
 			recovery -= penetration_axis * scaled_recovery_distance;
@@ -256,6 +272,7 @@ bool JoltPhysicsDirectSpaceState3D::_body_motion_recover(const JoltBody3D &p_bod
 }
 
 bool JoltPhysicsDirectSpaceState3D::_body_motion_cast(const JoltBody3D &p_body, const Transform3D &p_transform, const Vector3 &p_scale, const Vector3 &p_motion, bool p_collide_separation_ray, const HashSet<RID> &p_excluded_bodies, const HashSet<ObjectID> &p_excluded_objects, real_t &r_safe_fraction, real_t &r_unsafe_fraction) const {
+	GodotProfileZone("Jolt/_body_motion_cast");
 	const Transform3D body_transform = p_transform.scaled_local(p_scale);
 
 	const JPH::CollideShapeSettings settings;
@@ -301,6 +318,7 @@ bool JoltPhysicsDirectSpaceState3D::_body_motion_cast(const JoltBody3D &p_body, 
 }
 
 bool JoltPhysicsDirectSpaceState3D::_body_motion_collide(const JoltBody3D &p_body, const Transform3D &p_transform, const Vector3 &p_motion, float p_margin, int p_max_collisions, const HashSet<RID> &p_excluded_bodies, const HashSet<ObjectID> &p_excluded_objects, PS3DT::MotionResult *p_result) const {
+	GodotProfileZone("Jolt/_body_motion_collide");
 	if (p_max_collisions == 0) {
 		return false;
 	}
@@ -421,8 +439,10 @@ void JoltPhysicsDirectSpaceState3D::_collide_shape_queries(
 		const JPH::BodyFilter &p_body_filter,
 		const JPH::ShapeFilter &p_shape_filter) const {
 	if (JoltProjectSettings::use_enhanced_internal_edge_removal_for_queries) {
+		GodotProfileExecutionZone("godot_jolt_queries", "Jolt narrowphase/CollideShapeWithInternalEdgeRemoval");
 		space->get_narrow_phase_query().CollideShapeWithInternalEdgeRemoval(p_shape, p_scale, p_transform_com, p_settings, p_base_offset, p_collector, p_broad_phase_layer_filter, p_object_layer_filter, p_body_filter, p_shape_filter);
 	} else {
+		GodotProfileExecutionZone("godot_jolt_queries", "Jolt narrowphase/CollideShape");
 		space->get_narrow_phase_query().CollideShape(p_shape, p_scale, p_transform_com, p_settings, p_base_offset, p_collector, p_broad_phase_layer_filter, p_object_layer_filter, p_body_filter, p_shape_filter);
 	}
 }
@@ -439,8 +459,10 @@ void JoltPhysicsDirectSpaceState3D::_collide_shape_motion(
 		const JPH::BodyFilter &p_body_filter,
 		const JPH::ShapeFilter &p_shape_filter) const {
 	if (JoltProjectSettings::use_enhanced_internal_edge_removal_for_motion_queries) {
+		GodotProfileExecutionZone("godot_jolt_queries", "Jolt motion narrowphase/CollideShapeWithInternalEdgeRemoval");
 		space->get_narrow_phase_query().CollideShapeWithInternalEdgeRemoval(p_shape, p_scale, p_transform_com, p_settings, p_base_offset, p_collector, p_broad_phase_layer_filter, p_object_layer_filter, p_body_filter, p_shape_filter);
 	} else {
+		GodotProfileExecutionZone("godot_jolt_queries", "Jolt motion narrowphase/CollideShape");
 		space->get_narrow_phase_query().CollideShape(p_shape, p_scale, p_transform_com, p_settings, p_base_offset, p_collector, p_broad_phase_layer_filter, p_object_layer_filter, p_body_filter, p_shape_filter);
 	}
 }
@@ -450,6 +472,7 @@ JoltPhysicsDirectSpaceState3D::JoltPhysicsDirectSpaceState3D(JoltSpace3D *p_spac
 }
 
 bool JoltPhysicsDirectSpaceState3D::intersect_ray(const PS3DT::RayParameters &p_parameters, PS3DT::RayResult &r_result) {
+	GodotProfileZone("Jolt/intersect_ray");
 	ERR_FAIL_COND_V_MSG(space->is_stepping(), false, "intersect_ray must not be called while the physics space is being stepped.");
 
 	space->flush_pending_objects();
@@ -468,8 +491,15 @@ bool JoltPhysicsDirectSpaceState3D::intersect_ray(const PS3DT::RayParameters &p_
 	settings.mBackFaceModeTriangles = back_face_mode;
 
 	JoltQueryCollectorClosest<JPH::CastRayCollector> collector;
-	space->get_narrow_phase_query().CastRay(ray, settings, collector, query_filter, query_filter, query_filter);
+	{
+		GodotProfileExecutionZone("godot_jolt_queries", "Jolt narrowphase/CastRay");
+		space->get_narrow_phase_query().CastRay(ray, settings, collector, query_filter, query_filter, query_filter);
+	}
 
+#ifdef GODOT_USE_PERFETTO
+	TRACE_EVENT_INSTANT("godot_jolt_queries", "Jolt ray result", "had_candidate", collector.had_hit(),
+			"operation_id", godot_execution_context_get().operation_id);
+#endif
 	if (!collector.had_hit()) {
 		return false;
 	}
@@ -512,6 +542,7 @@ bool JoltPhysicsDirectSpaceState3D::intersect_ray(const PS3DT::RayParameters &p_
 }
 
 int JoltPhysicsDirectSpaceState3D::intersect_point(const PS3DT::PointParameters &p_parameters, PS3DT::ShapeResult *r_results, int p_result_max) {
+	GodotProfileZone("Jolt/intersect_point");
 	ERR_FAIL_COND_V_MSG(space->is_stepping(), false, "intersect_point must not be called while the physics space is being stepped.");
 
 	if (p_result_max == 0) {
@@ -522,7 +553,10 @@ int JoltPhysicsDirectSpaceState3D::intersect_point(const PS3DT::PointParameters 
 
 	const JoltQueryFilter3D query_filter(*this, p_parameters.collision_mask, p_parameters.collide_with_bodies, p_parameters.collide_with_areas, p_parameters.exclude);
 	JoltQueryCollectorAnyMulti<JPH::CollidePointCollector, 32> collector(p_result_max);
-	space->get_narrow_phase_query().CollidePoint(to_jolt_r(p_parameters.position), collector, query_filter, query_filter, query_filter);
+	{
+		GodotProfileExecutionZone("godot_jolt_queries", "Jolt narrowphase/CollidePoint");
+		space->get_narrow_phase_query().CollidePoint(to_jolt_r(p_parameters.position), collector, query_filter, query_filter, query_filter);
+	}
 
 	const int hit_count = collector.get_hit_count();
 
@@ -549,6 +583,7 @@ int JoltPhysicsDirectSpaceState3D::intersect_point(const PS3DT::PointParameters 
 }
 
 int JoltPhysicsDirectSpaceState3D::intersect_shape(const PS3DT::ShapeParameters &p_parameters, PS3DT::ShapeResult *r_results, int p_result_max) {
+	GodotProfileZone("Jolt/intersect_shape");
 	ERR_FAIL_COND_V_MSG(space->is_stepping(), false, "intersect_shape must not be called while the physics space is being stepped.");
 
 	if (p_result_max == 0) {
@@ -626,6 +661,7 @@ int JoltPhysicsDirectSpaceState3D::intersect_shape(const PS3DT::ShapeParameters 
 }
 
 bool JoltPhysicsDirectSpaceState3D::cast_motion(const PS3DT::ShapeParameters &p_parameters, real_t &r_closest_safe, real_t &r_closest_unsafe, PS3DT::ShapeRestInfo *r_info) {
+	GodotProfileZone("Jolt/cast_motion");
 	ERR_FAIL_COND_V_MSG(space->is_stepping(), false, "cast_motion must not be called while the physics space is being stepped.");
 	ERR_FAIL_COND_V_MSG(r_info != nullptr, false, "Providing rest info as part of cast_motion is not supported when using Jolt Physics.");
 
@@ -657,6 +693,7 @@ bool JoltPhysicsDirectSpaceState3D::cast_motion(const PS3DT::ShapeParameters &p_
 }
 
 bool JoltPhysicsDirectSpaceState3D::collide_shape(const PS3DT::ShapeParameters &p_parameters, Vector3 *r_results, int p_result_max, int &r_result_count) {
+	GodotProfileZone("Jolt/collide_shape");
 	r_result_count = 0;
 
 	ERR_FAIL_COND_V_MSG(space->is_stepping(), false, "collide_shape must not be called while the physics space is being stepped.");
@@ -732,6 +769,7 @@ bool JoltPhysicsDirectSpaceState3D::collide_shape(const PS3DT::ShapeParameters &
 }
 
 bool JoltPhysicsDirectSpaceState3D::rest_info(const PS3DT::ShapeParameters &p_parameters, PS3DT::ShapeRestInfo *r_info) {
+	GodotProfileZone("Jolt/rest_info");
 	ERR_FAIL_COND_V_MSG(space->is_stepping(), false, "get_rest_info must not be called while the physics space is being stepped.");
 
 	space->flush_pending_objects();
@@ -869,6 +907,7 @@ Vector3 JoltPhysicsDirectSpaceState3D::get_closest_point_to_object_volume(RID p_
 }
 
 bool JoltPhysicsDirectSpaceState3D::body_test_motion(const JoltBody3D &p_body, const PS3DT::MotionParameters &p_parameters, PS3DT::MotionResult *r_result) const {
+	GodotProfileZone("Jolt/body_test_motion");
 	ERR_FAIL_COND_V_MSG(space->is_stepping(), false, "body_test_motion (maybe from move_and_slide?) must not be called while the physics space is being stepped.");
 
 	if (!p_body.in_space()) {

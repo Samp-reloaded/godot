@@ -37,6 +37,7 @@
 #include "core/object/callable_mp.h"
 #include "core/object/class_db.h"
 #include "core/object/script_language.h"
+#include "core/profiling/execution_detail_profile.h"
 #include "core/templates/local_vector.h"
 #include "core/variant/callable_bind.h"
 #include "core/variant/container_type_validate.h"
@@ -242,6 +243,9 @@ Node *SceneState::_instantiate(GenEditState p_edit_state, LocalVector<DeferredNo
 
 	int nc = nodes.size();
 	ERR_FAIL_COND_V_MSG(nc == 0, nullptr, vformat("Failed to instantiate scene state of \"%s\", node count is 0. Make sure the PackedScene resource is valid.", path));
+#ifdef GODOT_USE_PERFETTO
+	TRACE_EVENT_INSTANT("godot_lifecycle", "SceneState::instantiate_counts", "nodes", nc, "connections", connections.size(), "edit_state", int(p_edit_state));
+#endif
 
 	const StringName *snames = nullptr;
 	int sname_count = names.size();
@@ -298,6 +302,7 @@ Node *SceneState::_instantiate(GenEditState p_edit_state, LocalVector<DeferredNo
 		bool is_inherited_scene = false;
 
 		if (i == 0 && base_scene_idx >= 0) {
+			GodotProfileExecutionZone("godot_lifecycle", "SceneState::instantiate_base");
 			// Scene inheritance on root node.
 			Ref<PackedScene> sdata = props[base_scene_idx];
 			ERR_FAIL_COND_V(sdata.is_null(), nullptr);
@@ -308,6 +313,7 @@ Node *SceneState::_instantiate(GenEditState p_edit_state, LocalVector<DeferredNo
 			}
 			is_inherited_scene = true;
 		} else if (n.instance >= 0) {
+			GodotProfileExecutionZone("godot_lifecycle", "SceneState::instantiate_subscene");
 			// Instance a scene into this node.
 			if (n.instance & FLAG_INSTANCE_IS_PLACEHOLDER) {
 				const String scene_path = props[n.instance & FLAG_MASK];
@@ -351,6 +357,7 @@ Node *SceneState::_instantiate(GenEditState p_edit_state, LocalVector<DeferredNo
 			}
 
 		} else if (n.type == TYPE_INSTANTIATED) {
+			GodotProfileExecutionZone("godot_lifecycle", "SceneState::resolve_inherited_node");
 			// Get the node from somewhere, it likely already exists from another instance.
 			if (parent) {
 				node = parent->_get_child_by_name(snames[n.name]);
@@ -385,6 +392,7 @@ Node *SceneState::_instantiate(GenEditState p_edit_state, LocalVector<DeferredNo
 #endif
 			}
 		} else {
+			GodotProfileExecutionZone("godot_lifecycle", "SceneState::construct_node");
 			// Node belongs to this scene and must be created.
 			Object *obj = ClassDB::instantiate(snames[n.type]);
 
@@ -437,6 +445,7 @@ Node *SceneState::_instantiate(GenEditState p_edit_state, LocalVector<DeferredNo
 			//properties
 			int nprop_count = n.properties.size();
 			if (nprop_count) {
+				GodotProfileExecutionZone("godot_lifecycle", "SceneState::restore_node_properties");
 				const NodeData::Property *nprops = &n.properties[0];
 
 				Dictionary missing_resource_properties;
@@ -616,6 +625,7 @@ Node *SceneState::_instantiate(GenEditState p_edit_state, LocalVector<DeferredNo
 						}
 #endif
 						if (pending_add) {
+							GodotProfileExecutionZone("godot_lifecycle", "SceneState::link_detached_child");
 							parent->_add_child_nocheck(node, snames[n.name]);
 						}
 						if (n.index >= 0 && n.index < parent->get_child_count() - 1) {
@@ -678,6 +688,7 @@ Node *SceneState::_instantiate(GenEditState p_edit_state, LocalVector<DeferredNo
 		}
 	} else {
 		for (const DeferredNodePathProperties &dnp : deferred_node_paths) {
+			GodotProfileExecutionZone("godot_lifecycle", "SceneState::resolve_deferred_node_path");
 			// Replace properties stored as NodePaths with actual Nodes.
 			Node *base = ObjectDB::get_instance<Node>(dnp.base);
 			ERR_CONTINUE_EDMSG(!base, vformat("Failed to set deferred property '%s' as the base node disappeared.", dnp.property));
@@ -725,6 +736,7 @@ Node *SceneState::_instantiate(GenEditState p_edit_state, LocalVector<DeferredNo
 	}
 
 	for (KeyValue<Node *, HashMap<Ref<Resource>, Ref<Resource>>> &E : resources_local_to_scenes) {
+		GodotProfileExecutionZone("godot_lifecycle", "SceneState::setup_local_scene_resources");
 		for (KeyValue<Ref<Resource>, Ref<Resource>> &R : E.value) {
 			R.value->setup_local_to_scene(); // Setup may be required for the resource to work properly.
 		}
@@ -736,6 +748,7 @@ Node *SceneState::_instantiate(GenEditState p_edit_state, LocalVector<DeferredNo
 	const ConnectionData *cdata = connections.ptr();
 
 	for (int i = 0; i < cc; i++) {
+		GodotProfileExecutionZone("godot_lifecycle", "SceneState::restore_connection");
 		const ConnectionData &c = cdata[i];
 		//ERR_FAIL_INDEX_V( c.from, nc, nullptr );
 		//ERR_FAIL_INDEX_V( c.to, nc, nullptr );
@@ -2370,6 +2383,230 @@ Vector<Ref<Resource>> SceneState::get_sub_resources() {
 		}
 	}
 	return sub_resources;
+}
+
+namespace {
+
+constexpr int CANONICAL_TOPOLOGY_MAXIMUM_NODES = 256;
+constexpr const char *CANONICAL_TOPOLOGY_METADATA[] = {
+	"metadata/samp_static_region_key",
+	"metadata/samp_static_region_graph",
+	"metadata/samp_static_region_index",
+};
+
+bool canonical_topology_index(const String &p_text) {
+	if (p_text.is_empty() || p_text.length() > 10 || (p_text.length() > 1 && p_text[0] == '0')) {
+		return false;
+	}
+	for (int i = 0; i < p_text.length(); i++) {
+		if (p_text[i] < '0' || p_text[i] > '9') {
+			return false;
+		}
+	}
+	return p_text.length() < 10 || p_text <= "2147483647";
+}
+
+bool canonical_topology_atomic_name(const String &p_name) {
+	const int delimiter = p_name.find("_Atomic_", 6);
+	return p_name.begins_with("Clump_") && delimiter >= 0
+			&& canonical_topology_index(p_name.substr(6, delimiter - 6))
+			&& canonical_topology_index(p_name.substr(delimiter + 8));
+}
+
+bool canonical_topology_metadata(const String &p_text) {
+	if (p_text.length() != 32) {
+		return false;
+	}
+	for (int i = 0; i < p_text.length(); i++) {
+		const char32_t character = p_text[i];
+		if (!((character >= '0' && character <= '9') || (character >= 'a' && character <= 'f')
+				|| (character >= 'A' && character <= 'F'))) {
+			return false;
+		}
+	}
+	return true;
+}
+
+bool canonical_topology_columns(const PackedInt32Array &p_parents, const PackedStringArray &p_names,
+		const PackedInt32Array &p_kinds, const Array &p_transforms, const PackedByteArray &p_visible,
+		const PackedStringArray &p_metadata) {
+	const int count = p_parents.size();
+	if (count < 1 || count > CANONICAL_TOPOLOGY_MAXIMUM_NODES || p_names.size() != count || p_kinds.size() != count
+			|| p_transforms.size() != count || p_visible.size() != count || p_metadata.size() != 3) {
+		return false;
+	}
+	for (int i = 0; i < 3; i++) {
+		if (!canonical_topology_metadata(p_metadata[i])) {
+			return false;
+		}
+	}
+	HashSet<String> placements;
+	HashSet<String> atomics;
+	int placement = -1;
+	for (int i = 0; i < count; i++) {
+		if (p_transforms[i].get_type() != Variant::TRANSFORM3D || p_visible[i] > 1) {
+			return false;
+		}
+		const Transform3D transform = p_transforms[i];
+		if (!transform.is_finite()) {
+			return false;
+		}
+		if (i == 0) {
+			if (p_parents[i] != -1 || p_kinds[i] != 0 || p_names[i] != "CanonicalVisualChunk"
+					|| transform != Transform3D{} || p_visible[i] != 1) {
+				return false;
+			}
+		} else if (p_kinds[i] == 0) {
+			if (p_parents[i] != 0 || !p_names[i].begins_with("Placement_")
+					|| !canonical_topology_index(p_names[i].substr(10)) || placements.has(p_names[i])
+					|| transform != Transform3D{} || p_visible[i] != 1) {
+				return false;
+			}
+			placements.insert(p_names[i]);
+			atomics.clear();
+			placement = i;
+		} else if (p_kinds[i] == 1) {
+			if (placement < 0 || p_parents[i] != placement || !canonical_topology_atomic_name(p_names[i])
+					|| atomics.has(p_names[i])) {
+				return false;
+			}
+			atomics.insert(p_names[i]);
+		} else {
+			return false;
+		}
+	}
+	return true;
+}
+
+} // namespace
+
+Error SceneState::set_canonical_topology_descriptor(const PackedInt32Array &p_parents, const PackedStringArray &p_names,
+		const PackedInt32Array &p_kinds, const Array &p_transforms, const PackedByteArray &p_visible,
+		const PackedStringArray &p_metadata) {
+	if (!canonical_topology_columns(p_parents, p_names, p_kinds, p_transforms, p_visible, p_metadata)) {
+		return ERR_INVALID_PARAMETER;
+	}
+	clear();
+	const int node_type = add_name(SNAME("Node3D"));
+	const int mesh_type = add_name(SNAME("MeshInstance3D"));
+	const int transform_name = add_name(SNAME("transform"));
+	const int visible_name = add_name(SNAME("visible"));
+	for (int i = 0; i < p_parents.size(); i++) {
+		const int row = add_node(p_parents[i], i == 0 ? -1 : 0, p_kinds[i] == 0 ? node_type : mesh_type,
+				add_name(p_names[i]), -1, -1, i + 1);
+		if (i == 0) {
+			for (int metadata = 0; metadata < 3; metadata++) {
+				add_node_property(row, add_name(CANONICAL_TOPOLOGY_METADATA[metadata]), add_value(p_metadata[metadata]));
+			}
+		} else if (p_kinds[i] == 1) {
+			const Transform3D transform = p_transforms[i];
+			if (transform != Transform3D{}) {
+				add_node_property(row, transform_name, add_value(transform));
+			}
+			if (p_visible[i] == 0) {
+				add_node_property(row, visible_name, add_value(false));
+			}
+		}
+	}
+	return OK;
+}
+
+Dictionary SceneState::get_canonical_topology_descriptor() const {
+	Dictionary rejected;
+	rejected["error"] = ERR_INVALID_DATA;
+	const int count = nodes.size();
+	if (count < 1 || count > CANONICAL_TOPOLOGY_MAXIMUM_NODES || base_scene_idx != -1
+			|| !connections.is_empty() || !node_paths.is_empty() || !id_paths.is_empty() || !editable_instances.is_empty()
+			|| ids.size() != count || names.size() > count + 7 || variants.size() > count * 2 + 3) {
+		return rejected;
+	}
+	PackedInt32Array parents;
+	PackedStringArray node_names;
+	PackedInt32Array kinds;
+	Array transforms;
+	PackedByteArray visible;
+	PackedStringArray metadata;
+	parents.resize(count);
+	node_names.resize(count);
+	kinds.resize(count);
+	transforms.resize(count);
+	visible.resize(count);
+	metadata.resize(3);
+	HashSet<int> used_variants;
+	for (const Variant &variant : variants) {
+		// Even unused values must remain a bounded value-only scene.
+		if (variant.get_type() != Variant::STRING && variant.get_type() != Variant::BOOL
+				&& variant.get_type() != Variant::TRANSFORM3D) {
+			return rejected;
+		}
+	}
+	for (int i = 0; i < count; i++) {
+		const NodeData &node = nodes[i];
+		if (node.type < 0 || node.type >= names.size() || node.name < 0 || node.name >= names.size()
+				|| node.owner != (i == 0 ? -1 : 0) || node.instance != -1 || node.index != -1
+				|| ids[i] != i + 1 || !node.groups.is_empty()) {
+			return rejected;
+		}
+		const StringName type = names[node.type];
+		if (type != SNAME("Node3D") && type != SNAME("MeshInstance3D")) {
+			return rejected;
+		}
+		parents.set(i, node.parent);
+		node_names.set(i, names[node.name]);
+		kinds.set(i, type == SNAME("Node3D") ? 0 : 1);
+		transforms[i] = Transform3D{};
+		visible.set(i, 1);
+		HashSet<StringName> seen;
+		for (const NodeData::Property &property : node.properties) {
+			if (property.name < 0 || property.name >= names.size() || property.value < 0 || property.value >= variants.size()) {
+				return rejected;
+			}
+			const StringName name = names[property.name];
+			const Variant &value = variants[property.value];
+			used_variants.insert(property.value);
+			if (seen.has(name)) {
+				return rejected;
+			}
+			seen.insert(name);
+			if (i == 0) {
+				int metadata_index = -1;
+				for (int candidate = 0; candidate < 3; candidate++) {
+					if (name == CANONICAL_TOPOLOGY_METADATA[candidate]) {
+						metadata_index = candidate;
+						break;
+					}
+				}
+				if (metadata_index < 0 || value.get_type() != Variant::STRING) {
+					return rejected;
+				}
+				metadata.set(metadata_index, value);
+			} else if (kinds[i] == 1 && name == SNAME("transform") && value.get_type() == Variant::TRANSFORM3D) {
+				transforms[i] = value;
+			} else if (kinds[i] == 1 && name == SNAME("visible") && value.get_type() == Variant::BOOL) {
+				visible.set(i, bool(value) ? 1 : 0);
+			} else {
+				return rejected;
+			}
+		}
+		if (i == 0 && seen.size() != 3) {
+			return rejected;
+		}
+	}
+	if (used_variants.size() != variants.size()
+			|| !canonical_topology_columns(parents, node_names, kinds, transforms, visible, metadata)) {
+		return rejected;
+	}
+	Dictionary result;
+	result["error"] = OK;
+	result["topology_schema"] = 1;
+	result["node_count"] = count;
+	result["parents"] = parents;
+	result["names"] = node_names;
+	result["kinds"] = kinds;
+	result["transforms"] = transforms;
+	result["visible"] = visible;
+	result["metadata"] = metadata;
+	return result;
 }
 
 //add

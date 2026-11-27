@@ -385,13 +385,9 @@ static Variant get_documentation_default_value(const StringName &p_class_name, c
 		// Cannot get default value of classes that can't be instantiated.
 
 		// Let's see if the abstract class has an explicitly set default.
-		const HashMap<StringName, Variant> *default_properties = ClassDB::default_values.getptr(p_class_name);
-		if (default_properties) {
-			const Variant *property = default_properties->getptr(p_property_name);
-			if (property) {
-				r_default_value_valid = true;
-				return *property;
-			}
+		default_value = ClassDB::class_get_default_property_value(p_class_name, p_property_name, &r_default_value_valid);
+		if (r_default_value_valid) {
+			return default_value;
 		}
 
 		List<StringName> inheriting_classes;

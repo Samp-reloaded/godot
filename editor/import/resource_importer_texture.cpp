@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "resource_importer_texture.h"
+#include "core/profiling/execution_detail_profile.h"
 
 #include "core/config/project_settings.h"
 #include "core/io/config_file.h"
@@ -307,6 +308,10 @@ void ResourceImporterTexture::get_import_options(const String &p_path, List<Impo
 }
 
 void ResourceImporterTexture::save_to_ctex_format(Ref<FileAccess> f, const Ref<Image> &p_image, CompressMode p_compress_mode, Image::UsedChannels p_channels, Image::CompressMode p_compress_format, Image::CompressProfile p_compress_profile, float p_lossy_quality, const Image::BasisUniversalPackerParams &p_basisu_params, Image::BPTCFormat p_bptc_format) {
+#ifdef GODOT_USE_PERFETTO
+	TRACE_EVENT("godot_editor_import", "TextureImporter::encode_and_store", "width", p_image->get_width(), "height", p_image->get_height(),
+			"mip_count", p_image->get_mipmap_count(), "compression_mode", int(p_compress_mode));
+#endif
 	switch (p_compress_mode) {
 		case COMPRESS_LOSSLESS: {
 			bool lossless_force_png = GLOBAL_GET("rendering/textures/lossless_compression/force_png") || !Image::_webp_mem_loader_func; // WebP module disabled or png is forced.
@@ -387,6 +392,7 @@ void ResourceImporterTexture::save_to_ctex_format(Ref<FileAccess> f, const Ref<I
 }
 
 void ResourceImporterTexture::_save_ctex(const Ref<Image> &p_image, const String &p_to_path, CompressMode p_compress_mode, float p_lossy_quality, const Image::BasisUniversalPackerParams &p_basisu_params, Image::CompressMode p_vram_compression, Image::CompressProfile p_vram_compression_profile, bool p_mipmaps, bool p_detect_3d, bool p_detect_roughness, bool p_detect_normal, bool p_force_normal, bool p_srgb_friendly, uint32_t p_limit_mipmap, const Ref<Image> &p_normal, Image::RoughnessChannel p_roughness_channel, bool p_preserve_alpha_test_coverage, float p_alpha_test_coverage) {
+	GodotProfileExecutionZone("godot_editor_import", "ResourceImporterTexture::_save_ctex");
 	Ref<FileAccess> f = FileAccess::open(p_to_path, FileAccess::WRITE);
 	ERR_FAIL_COND(f.is_null());
 
@@ -432,6 +438,7 @@ void ResourceImporterTexture::_save_ctex(const Ref<Image> &p_image, const String
 	Ref<Image> image = p_image->duplicate();
 
 	if (p_mipmaps) {
+		GodotProfileExecutionZone("godot_editor_import", "TextureImporter::prepare_mipmaps");
 		if (!image->has_mipmaps() || p_force_normal) {
 			image->generate_mipmaps(p_force_normal, p_preserve_alpha_test_coverage, p_alpha_test_coverage);
 		}
@@ -442,6 +449,7 @@ void ResourceImporterTexture::_save_ctex(const Ref<Image> &p_image, const String
 
 	// Generate roughness mipmaps from normal texture.
 	if (image->has_mipmaps() && p_normal.is_valid()) {
+		GodotProfileExecutionZone("godot_editor_import", "TextureImporter::roughness_mipmaps");
 		image->generate_mipmap_roughness(p_roughness_channel, p_normal);
 	}
 
@@ -727,6 +735,7 @@ void ResourceImporterTexture::_clamp_hdr_exposure(Ref<Image> &r_image) {
 }
 
 Error ResourceImporterTexture::import(ResourceUID::ID p_source_id, const String &p_source_file, const String &p_save_path, const HashMap<StringName, Variant> &p_options, List<String> *r_platform_variants, List<String> *r_gen_files, Variant *r_metadata) {
+	GodotProfileExecutionZone("godot_editor_import", "ResourceImporterTexture::import");
 	// Parse import options.
 	int32_t loader_flags = ImageFormatLoader::FLAG_NONE;
 
@@ -806,6 +815,7 @@ Error ResourceImporterTexture::import(ResourceUID::ID p_source_id, const String 
 	Image::RoughnessChannel roughness_channel = Image::ROUGHNESS_CHANNEL_R;
 
 	if (mipmaps && roughness > 1 && FileAccess::exists(normal_map)) {
+		GodotProfileExecutionZone("godot_editor_import", "TextureImporter::decode_normal_image");
 		normal_image.instantiate();
 		if (ImageLoader::load_image(normal_map, normal_image) == OK) {
 			roughness_channel = Image::RoughnessChannel(roughness - 2);
@@ -815,7 +825,14 @@ Error ResourceImporterTexture::import(ResourceUID::ID p_source_id, const String 
 	// Load the main image.
 	Ref<Image> image;
 	image.instantiate();
-	RETURN_IF_ERROR(ImageLoader::load_image(p_source_file, image, nullptr, loader_flags, scale));
+	Error err;
+	{
+		GodotProfileExecutionZone("godot_editor_import", "TextureImporter::decode_source_image");
+		err = ImageLoader::load_image(p_source_file, image, nullptr, loader_flags, scale);
+	}
+	if (err != OK) {
+		return err;
+	}
 	images_imported.push_back(image);
 
 	// Load the editor-only image.
@@ -830,7 +847,10 @@ Error ResourceImporterTexture::import(ResourceUID::ID p_source_id, const String 
 		}
 
 		editor_image.instantiate();
-		Error err = ImageLoader::load_image(p_source_file, editor_image, nullptr, editor_loader_flags, editor_scale);
+		{
+			GodotProfileExecutionZone("godot_editor_import", "TextureImporter::decode_editor_image");
+			err = ImageLoader::load_image(p_source_file, editor_image, nullptr, editor_loader_flags, editor_scale);
+		}
 
 		if (err != OK) {
 			WARN_PRINT(vformat("Failed to import an image resource for editor use from '%s'.", p_source_file));
@@ -847,6 +867,7 @@ Error ResourceImporterTexture::import(ResourceUID::ID p_source_id, const String 
 	for (Ref<Image> &target_image : images_imported) {
 		// Apply the size limit.
 		if (size_limit > 0 && (target_image->get_width() > size_limit || target_image->get_height() > size_limit)) {
+			GodotProfileExecutionZone("godot_editor_import", "TextureImporter::resize");
 			if (target_image->get_width() >= target_image->get_height()) {
 				int new_width = size_limit;
 				int new_height = target_image->get_height() * new_width / target_image->get_width();

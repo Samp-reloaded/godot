@@ -29,12 +29,14 @@
 /**************************************************************************/
 
 #include "material_storage.h"
+#include "core/profiling/execution_detail_profile.h"
 
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
 #include "core/io/resource_loader.h"
 #include "core/math/projection.h"
 #include "core/templates/local_vector.h"
+#include "core/variant/variant_internal.h"
 #include "servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h"
 #include "servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
@@ -1179,7 +1181,15 @@ void MaterialStorage::MaterialData::free_parameters_uniform_set(RID p_uniform_se
 }
 
 bool MaterialStorage::MaterialData::update_parameters_uniform_set(const HashMap<StringName, Variant> &p_parameters, bool p_uniform_dirty, bool p_textures_dirty, const HashMap<StringName, ShaderLanguage::ShaderNode::Uniform> &p_uniforms, const uint32_t *p_uniform_offsets, const Vector<ShaderCompiler::GeneratedCode::Texture> &p_texture_uniforms, const HashMap<StringName, HashMap<int, RID>> &p_default_texture_params, uint32_t p_ubo_size, RID &uniform_set, RID p_shader, uint32_t p_shader_uniform_set, bool p_use_linear_color, bool p_3d_material) {
+	GodotProfileExecutionZone("godot_render", "MaterialStorage::update_parameters_uniform_set");
+#ifdef GODOT_USE_PERFETTO
+	TRACE_EVENT_INSTANT("godot_render", "MaterialStorage::material_uniform_work",
+			"material_rid", self.get_id(), "ubo_bytes", p_ubo_size,
+			"parameters", p_parameters.size(), "texture_bindings", p_texture_uniforms.size(),
+			"uniform_dirty", p_uniform_dirty, "texture_dirty", p_textures_dirty);
+#endif
 	if ((uint32_t)ubo_data[p_use_linear_color].size() != p_ubo_size) {
+		GodotProfileExecutionZone("godot_render", "MaterialStorage::resize_material_ubo");
 		p_uniform_dirty = true;
 		if (uniform_buffer[p_use_linear_color].is_valid()) {
 			RD::get_singleton()->free_rid(uniform_buffer[p_use_linear_color]);
@@ -1202,8 +1212,14 @@ bool MaterialStorage::MaterialData::update_parameters_uniform_set(const HashMap<
 
 	//check whether buffer changed
 	if (p_uniform_dirty && ubo_data[p_use_linear_color].size()) {
-		update_uniform_buffer(p_uniforms, p_uniform_offsets, p_parameters, ubo_data[p_use_linear_color].ptrw(), ubo_data[p_use_linear_color].size(), p_use_linear_color);
-		RD::get_singleton()->buffer_update(uniform_buffer[p_use_linear_color], 0, ubo_data[p_use_linear_color].size(), ubo_data[p_use_linear_color].ptrw());
+		{
+			GodotProfileExecutionZone("godot_render", "MaterialStorage::pack_material_uniforms");
+			update_uniform_buffer(p_uniforms, p_uniform_offsets, p_parameters, ubo_data[p_use_linear_color].ptrw(), ubo_data[p_use_linear_color].size(), p_use_linear_color);
+		}
+		{
+			GodotProfileExecutionZone("godot_render", "MaterialStorage::upload_material_ubo");
+			RD::get_singleton()->buffer_update(uniform_buffer[p_use_linear_color], 0, ubo_data[p_use_linear_color].size(), ubo_data[p_use_linear_color].ptrw());
+		}
 	}
 
 	uint32_t tex_uniform_count = 0U;
@@ -1212,6 +1228,7 @@ bool MaterialStorage::MaterialData::update_parameters_uniform_set(const HashMap<
 	}
 
 	if ((uint32_t)texture_cache.size() != tex_uniform_count || p_textures_dirty) {
+		GodotProfileExecutionZone("godot_render", "MaterialStorage::reset_material_texture_cache");
 		texture_cache.resize(tex_uniform_count);
 		render_target_cache.clear();
 		p_textures_dirty = true;
@@ -1225,6 +1242,7 @@ bool MaterialStorage::MaterialData::update_parameters_uniform_set(const HashMap<
 	}
 
 	if (p_textures_dirty && tex_uniform_count) {
+		GodotProfileExecutionZone("godot_render", "MaterialStorage::resolve_material_textures");
 		update_textures(p_parameters, p_default_texture_params, p_texture_uniforms, texture_cache.ptrw(), p_use_linear_color, p_3d_material);
 	}
 
@@ -1241,6 +1259,7 @@ bool MaterialStorage::MaterialData::update_parameters_uniform_set(const HashMap<
 	Vector<RD::Uniform> uniforms;
 
 	{
+		GodotProfileExecutionZone("godot_render", "MaterialStorage::build_material_bindings");
 		if (p_ubo_size) {
 			RD::Uniform u;
 			u.uniform_type = RD::UNIFORM_TYPE_UNIFORM_BUFFER;
@@ -1267,9 +1286,11 @@ bool MaterialStorage::MaterialData::update_parameters_uniform_set(const HashMap<
 		}
 	}
 
-	uniform_set = RD::get_singleton()->uniform_set_create(uniforms, p_shader, p_shader_uniform_set);
-
-	RD::get_singleton()->uniform_set_set_invalidation_callback(uniform_set, MaterialStorage::_material_uniform_set_erased, &self);
+	{
+		GodotProfileExecutionZone("godot_render", "MaterialStorage::create_material_uniform_set");
+		uniform_set = RD::get_singleton()->uniform_set_create(uniforms, p_shader, p_shader_uniform_set);
+		RD::get_singleton()->uniform_set_set_invalidation_callback(uniform_set, MaterialStorage::_material_uniform_set_erased, &self);
+	}
 
 	return true;
 }
@@ -2144,7 +2165,16 @@ void MaterialStorage::_update_global_shader_uniforms() {
 	MaterialStorage *material_storage = MaterialStorage::get_singleton();
 	if (global_shader_uniforms.buffer_dirty_region_count > 0) {
 		uint32_t total_regions = 1 + (global_shader_uniforms.buffer_size / GlobalShaderUniforms::BUFFER_DIRTY_REGION_SIZE);
-		if (total_regions / global_shader_uniforms.buffer_dirty_region_count <= 4) {
+		const bool upload_full_buffer = total_regions / global_shader_uniforms.buffer_dirty_region_count <= 4;
+#ifdef GODOT_USE_PERFETTO
+		TRACE_EVENT_INSTANT("godot_render", "MaterialStorage::global_uniform_upload",
+				"dirty_regions", global_shader_uniforms.buffer_dirty_region_count,
+				"total_regions", total_regions, "full_buffer", upload_full_buffer,
+				"requested_bytes", uint64_t(sizeof(GlobalShaderUniforms::Value)) *
+						(upload_full_buffer ? global_shader_uniforms.buffer_size :
+								uint64_t(GlobalShaderUniforms::BUFFER_DIRTY_REGION_SIZE) * global_shader_uniforms.buffer_dirty_region_count));
+#endif
+		if (upload_full_buffer) {
 			// 25% of regions dirty, just update all buffer
 			RD::get_singleton()->buffer_update(global_shader_uniforms.buffer, 0, sizeof(GlobalShaderUniforms::Value) * global_shader_uniforms.buffer_size, global_shader_uniforms.buffer_values);
 			memset(global_shader_uniforms.buffer_dirty_regions, 0, sizeof(bool) * total_regions);
@@ -2166,6 +2196,10 @@ void MaterialStorage::_update_global_shader_uniforms() {
 	if (global_shader_uniforms.must_update_buffer_materials) {
 		// only happens in the case of a buffer variable added or removed,
 		// so not often.
+#ifdef GODOT_USE_PERFETTO
+		TRACE_EVENT_INSTANT("godot_render", "MaterialStorage::global_uniform_fanout",
+				"materials", global_shader_uniforms.materials_using_buffer.size(), "textures", false);
+#endif
 		for (const RID &E : global_shader_uniforms.materials_using_buffer) {
 			Material *material = material_storage->get_material(E);
 			ERR_CONTINUE(!material); //wtf
@@ -2179,6 +2213,10 @@ void MaterialStorage::_update_global_shader_uniforms() {
 	if (global_shader_uniforms.must_update_texture_materials) {
 		// only happens in the case of a buffer variable added or removed,
 		// so not often.
+#ifdef GODOT_USE_PERFETTO
+		TRACE_EVENT_INSTANT("godot_render", "MaterialStorage::global_uniform_fanout",
+				"materials", global_shader_uniforms.materials_using_texture.size(), "textures", true);
+#endif
 		for (const RID &E : global_shader_uniforms.materials_using_texture) {
 			Material *material = material_storage->get_material(E);
 			ERR_CONTINUE(!material); //wtf
@@ -2240,6 +2278,7 @@ void MaterialStorage::shader_free(RID p_rid) {
 }
 
 void MaterialStorage::shader_set_code(RID p_shader, const String &p_code) {
+	GodotProfileExecutionZone("godot_render", "MaterialStorage::shader_set_code");
 	Shader *shader = shader_owner.get_or_null(p_shader);
 	ERR_FAIL_NULL(shader);
 
@@ -2457,6 +2496,7 @@ void MaterialStorage::_material_queue_update(Material *material, bool p_uniform,
 void MaterialStorage::_update_queued_materials() {
 	SelfList<Material>::List copy;
 	{
+		GodotProfileExecutionZone("godot_render", "MaterialStorage::collect_queued_materials");
 		MutexLock lock(material_update_list_mutex);
 		while (SelfList<Material> *E = material_update_list.first()) {
 			DEV_ASSERT(E == &E->self()->update_element);
@@ -2465,11 +2505,27 @@ void MaterialStorage::_update_queued_materials() {
 		}
 	}
 
+#ifdef GODOT_USE_PERFETTO
+	const bool profile_batch = TRACE_EVENT_CATEGORY_ENABLED("godot_render");
+	uint32_t dequeued = 0;
+	uint32_t uniform_updates = 0;
+	uint32_t texture_updates = 0;
+	uint32_t without_data = 0;
+	uint32_t dependency_notifications = 0;
+#endif
 	while (SelfList<Material> *E = copy.first()) {
 		Material *material = E->self();
 		copy.remove(E);
 		bool uniforms_changed = false;
 
+#ifdef GODOT_USE_PERFETTO
+		if (profile_batch) {
+			dequeued++;
+			uniform_updates += material->uniform_dirty;
+			texture_updates += material->texture_dirty;
+			without_data += material->data == nullptr;
+		}
+#endif
 		if (material->data) {
 			uniforms_changed = material->data->update_parameters(material->params, material->uniform_dirty, material->texture_dirty);
 		}
@@ -2478,9 +2534,37 @@ void MaterialStorage::_update_queued_materials() {
 
 		if (uniforms_changed) {
 			//some implementations such as 3D renderer cache the material uniform set, so update is required
+			GodotProfileExecutionZone("godot_render", "MaterialStorage::notify_material_dependencies");
 			material->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_MATERIAL);
+#ifdef GODOT_USE_PERFETTO
+			if (profile_batch) {
+				dependency_notifications++;
+			}
+#endif
 		}
 	}
+#ifdef GODOT_USE_PERFETTO
+	if (profile_batch) {
+		for (const KeyValue<StringName, ProfileMaterialParameterWrites> &entry : profile_material_parameter_writes) {
+			const CharString name = String(entry.key).utf8();
+			TRACE_EVENT_INSTANT("godot_render", "MaterialStorage::material_parameter_writes",
+					"parameter", name.get_data(), "changed", entry.value.changed, "redundant", entry.value.redundant);
+		}
+		if (profile_material_parameter_overflow != 0) {
+			TRACE_EVENT_INSTANT("godot_render", "MaterialStorage::material_parameter_writes_overflow",
+					"calls", profile_material_parameter_overflow);
+		}
+	}
+	if (!profile_material_parameter_writes.is_empty()) {
+		profile_material_parameter_writes.clear();
+	}
+	profile_material_parameter_overflow = 0;
+	if (dequeued != 0) {
+		TRACE_EVENT_INSTANT("godot_render", "MaterialStorage::material_update_batch",
+				"materials", dequeued, "uniform_dirty", uniform_updates, "texture_dirty", texture_updates,
+				"without_data", without_data, "dependency_notifications", dependency_notifications);
+	}
+#endif
 }
 
 RID MaterialStorage::material_allocate() {
@@ -2513,6 +2597,7 @@ void MaterialStorage::material_free(RID p_rid) {
 }
 
 void MaterialStorage::material_set_shader(RID p_material, RID p_shader) {
+	GodotProfileExecutionZone("godot_render", "MaterialStorage::material_set_shader");
 	Material *material = material_owner.get_or_null(p_material);
 	ERR_FAIL_NULL(material);
 
@@ -2571,15 +2656,69 @@ MaterialStorage::ShaderData *MaterialStorage::material_get_shader_data(RID p_mat
 	return nullptr;
 }
 
+// Preserve float bit patterns, including signed zero and NaN payloads.
+template <typename T>
+static bool _same_material_value(const T *p_previous, const T *p_next) {
+	return memcmp(p_previous, p_next, sizeof(T)) == 0;
+}
+
+static bool _same_material_parameter(const Variant &p_previous, const Variant &p_next) {
+	if (p_previous.get_type() != p_next.get_type()) {
+		return false;
+	}
+	switch (p_next.get_type()) {
+		case Variant::BOOL:
+			return *VariantInternal::get_bool(&p_previous) == *VariantInternal::get_bool(&p_next);
+		case Variant::INT:
+			return *VariantInternal::get_int(&p_previous) == *VariantInternal::get_int(&p_next);
+		case Variant::FLOAT:
+			return _same_material_value(VariantInternal::get_float(&p_previous), VariantInternal::get_float(&p_next));
+		case Variant::VECTOR2:
+			return _same_material_value(VariantInternal::get_vector2(&p_previous), VariantInternal::get_vector2(&p_next));
+		case Variant::VECTOR3:
+			return _same_material_value(VariantInternal::get_vector3(&p_previous), VariantInternal::get_vector3(&p_next));
+		case Variant::VECTOR4:
+			return _same_material_value(VariantInternal::get_vector4(&p_previous), VariantInternal::get_vector4(&p_next));
+		case Variant::COLOR:
+			return _same_material_value(VariantInternal::get_color(&p_previous), VariantInternal::get_color(&p_next));
+		default:
+			return false;
+	}
+}
+
 void MaterialStorage::material_set_param(RID p_material, const StringName &p_param, const Variant &p_value) {
 	Material *material = material_owner.get_or_null(p_material);
 	ERR_FAIL_NULL(material);
+	ERR_FAIL_COND(p_value.get_type() == Variant::OBJECT); //object not allowed
 
-	if (p_value.get_type() == Variant::NIL) {
+	Variant *previous = material->params.getptr(p_param);
+	const bool clear_parameter = p_value.get_type() == Variant::NIL;
+	const bool redundant = clear_parameter ? previous == nullptr : previous && _same_material_parameter(*previous, p_value);
+#ifdef GODOT_USE_PERFETTO
+	if (TRACE_EVENT_CATEGORY_ENABLED("godot_render")) {
+		constexpr uint32_t max_profile_parameter_names = 64;
+		ProfileMaterialParameterWrites *counts = profile_material_parameter_writes.getptr(p_param);
+		if (!counts && profile_material_parameter_writes.size() < max_profile_parameter_names) {
+			counts = &profile_material_parameter_writes.insert(p_param, {})->value;
+		}
+		if (!counts) {
+			profile_material_parameter_overflow++;
+		} else if (redundant) {
+			counts->redundant++;
+		} else {
+			counts->changed++;
+		}
+	}
+#endif
+	if (redundant) {
+		return;
+	}
+	if (clear_parameter) {
 		material->params.erase(p_param);
+	} else if (previous) {
+		*previous = p_value;
 	} else {
-		ERR_FAIL_COND(p_value.get_type() == Variant::OBJECT); //object not allowed
-		material->params[p_param] = p_value;
+		material->params.insert(p_param, p_value);
 	}
 
 	if (material->shader && material->shader->data) { //shader is valid

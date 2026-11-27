@@ -209,7 +209,7 @@ TEST_CASE("[PCKPacker] Content hash algorithms survive pack round trips") {
 			HashingContext::HashType stored_algorithm = HashingContext::HASH_MD5;
 			CHECK(ContentHash::hex(packed_data->get_file_content_hash(resource_path, stored_algorithm)) == expected_hashes[i]);
 			CHECK(stored_algorithm == algorithms[i]);
-			CHECK((packed_data->get_file_hash(resource_path) != nullptr) == (i == 0));
+			CHECK(packed_data->get_file_hash(resource_path).is_empty() == (i != 0));
 			Ref<FileAccess> restored = packed_data->try_open_path(resource_path);
 			REQUIRE(restored.is_valid());
 			CHECK(restored->get_buffer(restored->get_length()) == data);
@@ -231,7 +231,7 @@ TEST_CASE("[PCKPacker] Original v2 v3 and v4 layouts remain readable") {
 		HashingContext::HashType algorithm = HashingContext::HASH_XXH128;
 		CHECK(packed_data->get_file_content_hash(resource_path, algorithm) == HashingContext::hash_buffer(data, HashingContext::HASH_MD5));
 		CHECK(algorithm == HashingContext::HASH_MD5);
-		CHECK(packed_data->get_file_hash(resource_path) != nullptr);
+		CHECK_FALSE(packed_data->get_file_hash(resource_path).is_empty());
 		Ref<FileAccess> restored = packed_data->try_open_path(resource_path);
 		REQUIRE(restored.is_valid());
 		CHECK(restored->get_buffer(restored->get_length()) == data);
@@ -302,7 +302,7 @@ TEST_CASE("[PCKPacker] New hash patches replace and remove legacy pack files") {
 	REQUIRE(patch.flush() == OK);
 	REQUIRE(packed_data->add_pack(patch_path, true, 0) == OK);
 	CHECK_FALSE(packed_data->has_path(removed_path));
-	CHECK(packed_data->get_file_hash(replaced_path) == nullptr);
+	CHECK(packed_data->get_file_hash(replaced_path).is_empty());
 	Ref<FileAccess> restored = packed_data->try_open_path(replaced_path);
 	REQUIRE(restored.is_valid());
 	CHECK(restored->get_buffer(restored->get_length()) == new_data);

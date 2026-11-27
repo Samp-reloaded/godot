@@ -179,6 +179,10 @@ private:
 	static Ref<ResourceFormatLoader> _find_custom_resource_format_loader(const String &p_path);
 
 	struct ThreadLoadTask {
+		uint64_t profiling_operation_id = 0;
+		uint64_t profiling_parent_operation_id = 0;
+		uint64_t profiling_capture_generation = 0;
+		uint64_t profiling_admitted_usec = 0;
 		WorkerThreadPool::TaskID task_id = 0; // Used if run on a worker thread from the pool.
 		Thread::ID thread_id = 0; // Used if running on an user thread (e.g., simple non-threaded load).
 		int thread_index = -1;

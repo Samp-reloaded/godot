@@ -35,6 +35,8 @@
 #include "core/math/geometry_3d.h"
 #include "core/object/callable_mp.h"
 #include "core/object/worker_thread_pool.h"
+#include "core/profiling/execution_detail_profile.h"
+#include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_light_culler.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/rendering_server_default.h"
@@ -657,6 +659,7 @@ void RendererSceneCull::instance_set_base(RID p_instance, RID p_base) {
 			} break;
 			case RSE::INSTANCE_PARTICLES_COLLISION: {
 				InstanceParticlesCollisionData *collision = static_cast<InstanceParticlesCollisionData *>(instance->base_data);
+				heightfield_particle_colliders_update_list.erase(instance);
 				RSG::utilities->free(collision->instance);
 			} break;
 			case RSE::INSTANCE_FOG_VOLUME: {
@@ -859,6 +862,7 @@ void RendererSceneCull::instance_set_scenario(RID p_instance, RID p_scenario) {
 	ERR_FAIL_NULL(instance);
 
 	if (instance->scenario) {
+		GodotProfileExecutionZone("godot_render", "RendererSceneCull::detach_instance");
 		instance->scenario->instances.remove(&instance->scenario_item);
 
 		if (instance->indexer_id.is_valid()) {
@@ -1071,6 +1075,9 @@ void RendererSceneCull::instance_set_surface_override_material(RID p_instance, i
 	ERR_FAIL_INDEX(p_surface, instance->materials.size());
 
 	instance->materials.write[p_surface] = p_material;
+	if (p_material.is_valid()) {
+		RSG::material_storage->material_update_dependency(p_material, &instance->dependency_tracker);
+	}
 
 	_instance_queue_update(instance, false, true);
 }
@@ -1181,6 +1188,9 @@ void RendererSceneCull::instance_set_extra_visibility_margin(RID p_instance, rea
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
 
+	if (instance->extra_margin == p_margin) {
+		return;
+	}
 	instance->extra_margin = p_margin;
 	_instance_queue_update(instance, true, false);
 }
@@ -1201,6 +1211,7 @@ void RendererSceneCull::instance_set_ignore_culling(RID p_instance, bool p_enabl
 }
 
 Vector<ObjectID> RendererSceneCull::instances_cull_aabb(const AABB &p_aabb, RID p_scenario) const {
+	GodotProfileZone("Render/instances_cull_aabb");
 	Vector<ObjectID> instances;
 	Scenario *scenario = scenario_owner.get_or_null(p_scenario);
 	ERR_FAIL_NULL_V(scenario, instances);
@@ -1225,6 +1236,7 @@ Vector<ObjectID> RendererSceneCull::instances_cull_aabb(const AABB &p_aabb, RID 
 }
 
 Vector<ObjectID> RendererSceneCull::instances_cull_ray(const Vector3 &p_from, const Vector3 &p_to, RID p_scenario) const {
+	GodotProfileZone("Render/instances_cull_ray");
 	Vector<ObjectID> instances;
 	Scenario *scenario = scenario_owner.get_or_null(p_scenario);
 	ERR_FAIL_NULL_V(scenario, instances);
@@ -1248,6 +1260,7 @@ Vector<ObjectID> RendererSceneCull::instances_cull_ray(const Vector3 &p_from, co
 }
 
 Vector<ObjectID> RendererSceneCull::instances_cull_convex(const Vector<Plane> &p_convex, RID p_scenario) const {
+	GodotProfileZone("Render/instances_cull_convex");
 	Vector<ObjectID> instances;
 	Scenario *scenario = scenario_owner.get_or_null(p_scenario);
 	ERR_FAIL_NULL_V(scenario, instances);
@@ -1386,6 +1399,9 @@ void RendererSceneCull::instance_geometry_set_material_override(RID p_instance, 
 	ERR_FAIL_NULL(instance);
 
 	instance->material_override = p_material;
+	if (p_material.is_valid()) {
+		RSG::material_storage->material_update_dependency(p_material, &instance->dependency_tracker);
+	}
 	_instance_queue_update(instance, false, true);
 
 	if ((1 << instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK && instance->base_data) {
@@ -1400,6 +1416,9 @@ void RendererSceneCull::instance_geometry_set_material_overlay(RID p_instance, R
 	ERR_FAIL_NULL(instance);
 
 	instance->material_overlay = p_material;
+	if (p_material.is_valid()) {
+		RSG::material_storage->material_update_dependency(p_material, &instance->dependency_tracker);
+	}
 	_instance_queue_update(instance, false, true);
 
 	if ((1 << instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK && instance->base_data) {
@@ -1454,6 +1473,7 @@ void RendererSceneCull::instance_set_visibility_parent(RID p_instance, RID p_par
 			ERR_PRINT("Cycle detected in the visibility dependencies tree. The latest change to visibility_parent will have no effect.");
 			parent->visibility_dependencies.erase(instance);
 			instance->visibility_parent = nullptr;
+			_update_instance_visibility_depth(parent);
 		}
 	}
 
@@ -1467,6 +1487,7 @@ bool RendererSceneCull::_update_instance_visibility_depth(Instance *p_instance) 
 	{
 		Instance *instance = p_instance;
 		while (instance) {
+			const uint32_t previous_depth = instance->visibility_dependencies_depth;
 			if (!instance->visibility_dependencies.is_empty()) {
 				uint32_t depth = 0;
 				for (const Instance *E : instance->visibility_dependencies) {
@@ -1477,8 +1498,11 @@ bool RendererSceneCull::_update_instance_visibility_depth(Instance *p_instance) 
 				instance->visibility_dependencies_depth = 0;
 			}
 
-			if (instance->scenario && instance->visibility_index != -1) {
-				instance->scenario->instance_visibility.move(instance->visibility_index, instance->visibility_dependencies_depth);
+			if (previous_depth != instance->visibility_dependencies_depth) {
+				if (instance->scenario && instance->visibility_index != -1) {
+					instance->scenario->instance_visibility.move(instance->visibility_index, instance->visibility_dependencies_depth);
+				}
+				_update_instance_visibility_dependencies(instance);
 			}
 
 			traversed_nodes.insert(instance);
@@ -1534,10 +1558,9 @@ void RendererSceneCull::_update_instance_visibility_dependencies(Instance *p_ins
 			}
 		}
 
+		idata.flags &= ~(InstanceData::FLAG_VISIBILITY_DEPENDENCY_NEEDS_CHECK | InstanceData::FLAG_VISIBILITY_DEPENDENCY_FADE_CHILDREN);
 		if ((has_visibility_range || p_instance->visibility_parent) && (p_instance->visibility_index == -1 || p_instance->visibility_dependencies_depth == 0)) {
 			idata.flags |= InstanceData::FLAG_VISIBILITY_DEPENDENCY_NEEDS_CHECK;
-		} else {
-			idata.flags &= ~InstanceData::FLAG_VISIBILITY_DEPENDENCY_NEEDS_CHECK;
 		}
 
 		if (p_instance->visibility_parent) {
@@ -1701,7 +1724,7 @@ void RendererSceneCull::_update_instance(Instance *p_instance) const {
 		InstanceParticlesCollisionData *collision = static_cast<InstanceParticlesCollisionData *>(p_instance->base_data);
 
 		//remove materials no longer used and un-own them
-		if (RSG::particles_storage->particles_collision_is_heightfield(p_instance->base)) {
+		if (p_instance->scenario && RSG::particles_storage->particles_collision_is_heightfield(p_instance->base)) {
 			heightfield_particle_colliders_update_list.insert(p_instance);
 		}
 		RSG::particles_storage->particles_collision_instance_set_transform(collision->instance, *instance_xform);
@@ -2917,6 +2940,7 @@ void RendererSceneCull::_scene_cull_threaded(uint32_t p_thread, CullData *cull_d
 }
 
 void RendererSceneCull::_scene_cull(CullData &cull_data, InstanceCullResult &cull_result, uint64_t p_from, uint64_t p_to) {
+	GodotProfileZone("Render/_scene_cull");
 	uint64_t frame_number = RSG::rasterizer->get_frame_number();
 	float lightmap_probe_update_speed = RSG::light_storage->lightmap_get_probe_capture_update_speed() * RSG::rasterizer->get_frame_delta_time();
 
@@ -3323,6 +3347,7 @@ void RendererSceneCull::_scene_particles_set_view_axis(RID p_particles, const Ve
 }
 
 void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_camera_data, const Ref<RenderSceneBuffers> &p_render_buffers, RID p_environment, RID p_force_camera_attributes, RID p_compositor, uint32_t p_visible_layers, RID p_scenario, RID p_viewport, RID p_shadow_atlas, RID p_reflection_probe, int p_reflection_probe_pass, float p_screen_mesh_lod_threshold, float p_window_output_max_value, bool p_using_shadows, RenderingServerTypes::RenderInfo *r_render_info) {
+	GodotProfileZone("Render/_render_scene");
 	Instance *render_reflection_probe = instance_owner.get_or_null(p_reflection_probe); //if null, not rendering to it
 
 	// Prepare the light - camera volume culling system.
@@ -3865,6 +3890,9 @@ bool RendererSceneCull::_render_reflection_probe_step(Instance *p_instance, int 
 			camera_data.set_camera(xform, cm, false, false);
 
 			RENDER_TIMESTAMP("Render ReflectionProbe, Face " + itos(face));
+#ifdef GODOT_USE_PERFETTO
+			RD::ProfileGpuPass gpu_pass("reflection_probe_face", RID(), reflection_probe->instance, face);
+#endif
 			_render_scene(&camera_data, render_buffers, environment, RID(), RID(), RSG::light_storage->reflection_probe_get_cull_mask(p_instance->base), p_instance->scenario->self, RID(), shadow_atlas, reflection_probe->instance, face, mesh_lod_threshold, use_shadows);
 		}
 
@@ -3872,6 +3900,9 @@ bool RendererSceneCull::_render_reflection_probe_step(Instance *p_instance, int 
 	} else {
 		// Do roughness postprocess step until it believes it's done.
 		RENDER_TIMESTAMP("Post-Process ReflectionProbe, Step " + itos(p_step));
+#ifdef GODOT_USE_PERFETTO
+		RD::ProfileGpuPass gpu_pass("reflection_probe_filter", RID(), reflection_probe->instance, p_step);
+#endif
 		return RSG::light_storage->reflection_probe_instance_postprocess_step(reflection_probe->instance);
 	}
 
@@ -4383,11 +4414,13 @@ void RendererSceneCull::_update_dirty_instance(Instance *p_instance) const {
 }
 
 void RendererSceneCull::update_dirty_instances() const {
+	GodotProfileExecutionZone("godot_render", "RendererSceneCull::update_dirty_instances");
 	while (_instance_update_list.first()) {
 		_update_dirty_instance(_instance_update_list.first()->self());
 	}
 
 	// Update dirty resources after dirty instances as instance updates may affect resources.
+	GodotProfileExecutionZone("godot_render", "RendererSceneCull::update_dirty_resources");
 	RSG::utilities->update_dirty_resources();
 }
 
@@ -4438,20 +4471,31 @@ bool RendererSceneCull::free(RID p_rid) {
 		RendererSceneOcclusionCull::get_singleton()->free_occluder(p_rid);
 	} else if (instance_owner.owns(p_rid)) {
 		// delete the instance
-
-		update_dirty_instances();
+		GodotProfileExecutionZone("godot_render", "RendererSceneCull::free_instance");
 
 		Instance *instance = instance_owner.get_or_null(p_rid);
 
 		instance_geometry_set_lightmap(p_rid, RID(), Rect2(), 0);
 		instance_set_scenario(p_rid, RID());
+		for (Instance *dependent : instance->visibility_dependencies) {
+			dependent->visibility_parent = nullptr;
+			_update_instance_visibility_dependencies(dependent);
+		}
+		instance->visibility_dependencies.clear();
+		if (instance->visibility_parent) {
+			Instance *parent = instance->visibility_parent;
+			parent->visibility_dependencies.erase(instance);
+			instance->visibility_parent = nullptr;
+			_update_instance_visibility_depth(parent);
+		}
 		instance_set_base(p_rid, RID());
-		instance_geometry_set_material_override(p_rid, RID());
-		instance_geometry_set_material_overlay(p_rid, RID());
-		instance_attach_skeleton(p_rid, RID());
 
+		// Detaching the base can enqueue one last update for this instance.
+		// Its scene links and renderer objects are already gone. Keep updates
+		// for surviving instances coalesced until the next render or cull.
+		instance->dependency_tracker.clear();
 		instance->instance_uniforms.free(instance->self);
-		update_dirty_instances(); //in case something changed this
+		instance->update_item.remove_from_list();
 
 		instance_owner.free(p_rid);
 	} else {

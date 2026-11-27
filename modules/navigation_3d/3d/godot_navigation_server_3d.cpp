@@ -33,6 +33,7 @@
 #include "nav_mesh_generator_3d.h"
 
 #include "core/os/mutex.h"
+#include "core/profiling/execution_detail_profile.h"
 #include "scene/main/node.h"
 #include "scene/resources/3d/navigation_mesh_source_geometry_data_3d.h"
 
@@ -1340,9 +1341,21 @@ void GodotNavigationServer3D::set_active(bool p_active) {
 }
 
 void GodotNavigationServer3D::flush_queries() {
+	GodotProfileExecutionZone("godot_navigation", "GodotNavigationServer3D::flush_queries");
+#ifdef GODOT_USE_PERFETTO
+	TRACE_EVENT_BEGIN("godot_navigation", "GodotNavigationServer3D::wait_for_commands_lock");
+#endif
 	MutexLock lock(commands_mutex);
+#ifdef GODOT_USE_PERFETTO
+	TRACE_EVENT_END("godot_navigation");
+	TRACE_EVENT_BEGIN("godot_navigation", "GodotNavigationServer3D::wait_for_operations_lock");
+#endif
 	MutexLock lock2(operations_mutex);
 
+#ifdef GODOT_USE_PERFETTO
+	TRACE_EVENT_END("godot_navigation");
+	TRACE_EVENT("godot_navigation", "GodotNavigationServer3D::apply_commands", "commands", commands.size());
+#endif
 	for (SetCommand3D *command : commands) {
 		command->exec(this);
 		memdelete(command);
@@ -1351,6 +1364,9 @@ void GodotNavigationServer3D::flush_queries() {
 }
 
 void GodotNavigationServer3D::map_force_update(RID p_map) {
+#ifdef GODOT_USE_PERFETTO
+	TRACE_EVENT("godot_navigation", "GodotNavigationServer3D::map_force_update", "map_rid", p_map.get_id());
+#endif
 	NavMap3D *map = map_owner.get_or_null(p_map);
 	ERR_FAIL_NULL(map);
 
@@ -1373,6 +1389,7 @@ void GodotNavigationServer3D::sync() {
 }
 
 void GodotNavigationServer3D::process(double p_delta_time) {
+	GodotProfileExecutionZone("godot_navigation", "GodotNavigationServer3D::process");
 	// Called for each main loop iteration AFTER node and user script process() and BEFORE RenderingServer sync.
 	// Will run reliably every rendered frame independent of the physics tick rate.
 	// Use for things that (only) need to update once per main loop iteration and rendered frame or is visible to the user.
@@ -1382,6 +1399,7 @@ void GodotNavigationServer3D::process(double p_delta_time) {
 }
 
 void GodotNavigationServer3D::physics_process(double p_delta_time) {
+	GodotProfileExecutionZone("godot_navigation", "GodotNavigationServer3D::physics_process");
 	// Called for each physics process step AFTER node and user script physics_process() and BEFORE PhysicsServer sync.
 	// Will NOT run reliably every rendered frame. If there is no physics step this function will not run.
 	// Use for physics or step depending calculations and updates where the result affects the next step calculation.

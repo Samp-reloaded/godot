@@ -32,10 +32,13 @@
 
 #include "../nav_utils_3d.h"
 #include "nav_mesh_queries_3d.h"
+#include "nav_polygon_spatial_index_3d.h"
 
 #include "core/math/math_defs.h"
 #include "core/os/rw_lock.h"
 #include "core/os/semaphore.h"
+#include "core/profiling/profiling.gen.h"
+#include "core/templates/a_hash_map.h"
 
 class NavLinkIteration3D;
 class NavRegion3D;
@@ -71,6 +74,11 @@ struct NavMapIterationBuild3D {
 };
 
 struct NavMapIteration3D {
+#ifdef GODOT_USE_PERFETTO
+	// Immutable while the published slot can be held by readers.
+	uint64_t profile_map_rid = 0;
+	uint32_t profile_iteration = 0;
+#endif
 	mutable SafeNumeric<uint32_t> users;
 	RWLock rwlock;
 
@@ -78,6 +86,7 @@ struct NavMapIteration3D {
 
 	LocalVector<Ref<NavRegionIteration3D>> region_iterations;
 	LocalVector<Ref<NavLinkIteration3D>> link_iterations;
+	NavPolygonSpatialIndex3D polygon_index;
 
 	int navmesh_polygon_count = 0;
 
@@ -86,6 +95,7 @@ struct NavMapIteration3D {
 	HashMap<const NavBaseIteration3D *, LocalVector<LocalVector<Nav3D::Connection>>> navbases_polygons_external_connections;
 
 	LocalVector<Nav3D::Polygon> navlink_polygons;
+	AHashMap<const Nav3D::Polygon *, uint32_t> polygon_ids;
 
 	HashMap<NavRegion3D *, Ref<NavRegionIteration3D>> region_ptr_to_region_iteration;
 
@@ -97,6 +107,8 @@ struct NavMapIteration3D {
 		map_up = Vector3();
 		navmesh_polygon_count = 0;
 
+		polygon_index.clear();
+		polygon_ids.clear();
 		region_iterations.clear();
 		link_iterations.clear();
 		external_region_connections.clear();

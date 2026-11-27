@@ -34,9 +34,30 @@
 #include "core/object/worker_thread_pool.h"
 #include "core/os/os.h"
 #include "core/os/time.h"
+#include "core/profiling/execution_detail_profile.h"
 #include "servers/physics_3d/physics_server_3d_manager.h"
 
 #include <Jolt/Physics/PhysicsSettings.h>
+
+#ifdef GODOT_USE_PERFETTO
+#include <optional>
+
+struct GodotJoltJobDetail {
+	CharString name;
+	GodotExecutionContextIds ids;
+	uint64_t generation = 0;
+};
+
+struct GodotJoltJobContextScope {
+	GodotExecutionContextIds previous = godot_execution_context_get();
+	explicit GodotJoltJobContextScope(GodotExecutionContextIds p_ids) {
+		godot_execution_context_set(p_ids);
+	}
+	~GodotJoltJobContextScope() {
+		godot_execution_context_set(previous);
+	}
+};
+#endif
 
 void JoltJobSystem::Job::_execute(void *p_user_data) {
 	Job *job = static_cast<Job *>(p_user_data);
@@ -45,7 +66,20 @@ void JoltJobSystem::Job::_execute(void *p_user_data) {
 	const uint64_t time_start = Time::get_singleton()->get_ticks_usec();
 #endif
 
-	job->Execute();
+	{
+#ifdef GODOT_USE_PERFETTO
+		TRACE_EVENT("godot_jolt_jobs", "JoltJobSystem::Job::Execute", "queue_age_us",
+				job->profiling_enqueued_usec > 0 && job->profiling_generation == godot_perfetto_capture_generation()
+						? Time::get_singleton()->get_ticks_usec() - job->profiling_enqueued_usec : 0);
+		std::optional<GodotJoltJobContextScope> context;
+		const bool detail_active = job->execution_detail && job->execution_detail->generation == godot_perfetto_capture_generation();
+		if (detail_active) {
+			context.emplace(job->execution_detail->ids);
+		}
+		GodotProfileReservedExecutionDetail("Jolt job", job->execution_detail->name, detail_active, job->execution_detail->ids);
+#endif
+		job->Execute();
+	}
 
 #ifdef DEBUG_ENABLED
 	const uint64_t time_end = Time::get_singleton()->get_ticks_usec();
@@ -66,10 +100,20 @@ JoltJobSystem::Job::Job(const char *p_name, JPH::ColorArg p_color, JPH::JobSyste
 		name(p_name)
 #endif
 {
+#ifdef GODOT_USE_PERFETTO
+	// Reserve before copying: queued/cancelled jobs cannot exceed the explicit detail budget.
+	if (godot_execution_detail_acquire(GodotExecutionDetailKind::JOB)) {
+		execution_detail = std::make_unique<GodotJoltJobDetail>();
+		execution_detail->name = (p_name ? String::utf8(p_name) : String("<unnamed>")).left(256).utf8();
+		execution_detail->ids = godot_execution_context_get();
+		execution_detail->generation = godot_perfetto_capture_generation();
+	}
+#endif
 }
 
 JoltJobSystem::Job::~Job() {
 	if (task_id != -1) {
+		GodotProfileExecutionZone("godot_jolt_jobs", "JoltJobSystem::wait_for_job_retirement");
 		WorkerThreadPool::get_singleton()->wait_for_task_completion(task_id);
 	}
 }
@@ -96,14 +140,47 @@ JoltJobSystem::Job *JoltJobSystem::Job::pop_completed() {
 	return prev_head;
 }
 
-void JoltJobSystem::Job::queue() {
+// Reuse one description across all tasks without looking up Jolt's job name.
+static const String &jolt_task_name() {
+	static const String name(PhysicsServer3DManager::JOLT_PHYSICS_NAME);
+	return name;
+}
+
+void JoltJobSystem::Job::_retain_for_queue() {
+#ifdef GODOT_USE_PERFETTO
+	if (TRACE_EVENT_CATEGORY_ENABLED("godot_jolt_jobs")) {
+		profiling_enqueued_usec = Time::get_singleton()->get_ticks_usec();
+		profiling_generation = godot_perfetto_capture_generation();
+	}
+#endif
 	AddRef();
+}
 
-	// Ideally we would use Jolt's actual job name here, but I'd rather not incur the overhead of a memory allocation or
-	// thread-safe lookup every time we create/queue a task. So instead we use the same cached description for all of them.
-	static const String task_name(PhysicsServer3DManager::JOLT_PHYSICS_NAME);
+void JoltJobSystem::Job::queue() {
+	GodotProfileExecutionZone("godot_jolt_jobs", "JoltJobSystem::Job::queue");
+	_retain_for_queue();
+	task_id = WorkerThreadPool::get_singleton()->add_native_task(&_execute, this, true, jolt_task_name());
+}
 
-	task_id = WorkerThreadPool::get_singleton()->add_native_task(&_execute, this, true, task_name);
+void JoltJobSystem::Job::queue_batch(JPH::JobSystem::Job **p_jobs, JPH::uint p_job_count) {
+#ifdef GODOT_USE_PERFETTO
+	TRACE_EVENT("godot_jolt_jobs", "JoltJobSystem::Job::queue_batch",
+			"source file", __FILE__, "line number", __LINE__, "job_count", p_job_count);
+#endif
+	constexpr uint32_t inline_capacity = 32;
+	WorkerThreadPool::NativeTaskSubmission inline_tasks[inline_capacity];
+	LocalVector<WorkerThreadPool::NativeTaskSubmission> extra_tasks;
+	WorkerThreadPool::NativeTaskSubmission *submissions = inline_tasks;
+	if (p_job_count > inline_capacity) {
+		extra_tasks.resize_uninitialized(p_job_count);
+		submissions = extra_tasks.ptr();
+	}
+	for (JPH::uint i = 0; i < p_job_count; i++) {
+		Job *job = static_cast<Job *>(p_jobs[i]);
+		job->_retain_for_queue();
+		submissions[i] = { job, &job->task_id };
+	}
+	WorkerThreadPool::get_singleton()->add_native_tasks(&_execute, { submissions, p_job_count }, true, jolt_task_name());
 }
 
 int JoltJobSystem::GetMaxConcurrency() const {
@@ -143,8 +220,10 @@ void JoltJobSystem::QueueJob(JPH::JobSystem::Job *p_job) {
 }
 
 void JoltJobSystem::QueueJobs(JPH::JobSystem::Job **p_jobs, JPH::uint p_job_count) {
-	for (JPH::uint i = 0; i < p_job_count; ++i) {
-		QueueJob(p_jobs[i]);
+	if (p_job_count == 1) {
+		QueueJob(p_jobs[0]);
+	} else if (p_job_count > 1) {
+		Job::queue_batch(p_jobs, p_job_count);
 	}
 }
 

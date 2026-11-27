@@ -30,10 +30,11 @@
 
 #pragma once
 
+#include "core/os/mutex.h"
+#include "core/profiling/profiling.gen.h"
 #include "core/templates/a_hash_map.h"
 #include "core/templates/hash_map.h"
 #include "core/templates/paged_allocator.h"
-#include "core/templates/rb_map.h"
 #include "core/templates/self_list.h"
 #include "drivers/d3d12/rendering_shader_container_d3d12.h"
 #include "servers/rendering/rendering_device_driver.h"
@@ -137,11 +138,21 @@ class RenderingDeviceDriverD3D12 : public RenderingDeviceDriver {
 	D3D12_HEAP_TYPE dynamic_persistent_upload_heap = D3D12_HEAP_TYPE_UPLOAD;
 
 	struct DescriptorHeap {
+		enum class AllocationUse {
+			UNIFORM_SET,
+			FRAME,
+			DEVICE_ADDRESS,
+			CPU_POOL,
+		};
+
 		struct Allocation {
 			uint64_t virtual_alloc_handle = {}; // This is the handle value in "D3D12MA::VirtualAllocation".
 			uint64_t offset = UINT64_MAX;
 			D3D12_CPU_DESCRIPTOR_HANDLE cpu_handle = {};
 			D3D12_GPU_DESCRIPTOR_HANDLE gpu_handle = {};
+#ifdef GODOT_USE_PERFETTO
+			uint32_t descriptor_count = 0;
+#endif
 		};
 
 		Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
@@ -153,8 +164,28 @@ class RenderingDeviceDriverD3D12 : public RenderingDeviceDriver {
 
 		Error initialize(ID3D12Device *p_device, D3D12_DESCRIPTOR_HEAP_TYPE p_type, uint32_t p_num_descriptors, bool p_shader_visible);
 
-		Error allocate(uint32_t p_descriptor_count, Allocation &r_allocation);
+		Error allocate(uint32_t p_descriptor_count, Allocation &r_allocation, AllocationUse p_use, const char *p_shader_name = nullptr, uint32_t p_shader_set = UINT32_MAX);
 		void free(const Allocation &p_allocation);
+
+#ifdef GODOT_USE_PERFETTO
+		// Only shader-visible heaps collect these counters. Callers already serialize heap mutations.
+		uint64_t profiling_id = 0;
+		const char *profiling_kind = nullptr;
+		uint32_t capacity = 0;
+		uint32_t active = 0;
+		uint32_t active_ranges = 0;
+		uint32_t peak = 0;
+		uint64_t capacity_rejections = 0;
+		uint64_t fragmentation_rejections = 0;
+		uint64_t allocator_rejections = 0;
+		uint64_t sampled_generation = 0;
+		uint64_t rejection_generation = 0;
+		uint32_t sampled_peak = 0;
+
+		void profile_watermark();
+		void profile_rejection(uint32_t p_requested, HRESULT p_result, AllocationUse p_use, const char *p_shader_name, uint32_t p_shader_set);
+		void profile_retirement() const;
+#endif
 	};
 
 	// Some IHVs do not allow creating descriptor heaps beyond a certain limit, so they must be pooled.
@@ -176,10 +207,8 @@ class RenderingDeviceDriverD3D12 : public RenderingDeviceDriver {
 	};
 
 	DescriptorHeap resource_descriptor_heap;
-	BinaryMutex resource_descriptor_heap_mutex;
 
 	DescriptorHeap sampler_descriptor_heap;
-	BinaryMutex sampler_descriptor_heap_mutex;
 
 	CPUDescriptorHeapPool resource_descriptor_heap_pool;
 	CPUDescriptorHeapPool rtv_descriptor_heap_pool;
@@ -359,13 +388,6 @@ public:
 	/*****************/
 private:
 	LocalVector<D3D12_SAMPLER_DESC> samplers;
-
-	struct SamplerDescriptorHeapAllocation : DescriptorHeap::Allocation {
-		uint32_t key = 0;
-		uint32_t use_count = 1;
-	};
-
-	RBMap<uint32_t, SamplerDescriptorHeapAllocation> sampler_descriptor_heap_allocations;
 
 public:
 	virtual SamplerID sampler_create(const SamplerState &p_state) final override;
@@ -628,6 +650,9 @@ private:
 		uint32_t dxil_push_constant_size = 0;
 		uint32_t nir_runtime_data_root_param_idx = UINT32_MAX;
 		PipelineType pipeline_type = PIPELINE_TYPE_RASTERIZATION;
+#ifdef GODOT_USE_PERFETTO
+		CharString profiling_name;
+#endif
 
 		struct UniformBindingInfo {
 			uint32_t stages = 0; // Actual shader stages using the uniform (0 if totally optimized out).
@@ -683,9 +708,66 @@ public:
 	/*********************/
 
 private:
+	enum class DescriptorKind : uint8_t {
+		EMPTY,
+		TEXTURE_SRV,
+		TEXTURE_UAV,
+		BUFFER_CBV,
+		BUFFER_SRV,
+		BUFFER_UAV,
+		SAMPLER,
+	};
+
+	struct DescriptorTableKey {
+		struct Slot {
+			uint64_t id = 0;
+			DescriptorKind kind = DescriptorKind::EMPTY;
+
+			bool operator==(const Slot &p_other) const { return id == p_other.id && kind == p_other.kind; }
+			bool operator!=(const Slot &p_other) const { return !(*this == p_other); }
+		};
+		Vector<Slot> slots;
+		uint32_t digest = 0;
+
+		void finalize();
+		uint32_t hash() const { return digest; }
+		bool operator==(const DescriptorTableKey &p_other) const { return slots == p_other.slots; }
+	};
+
+	struct DescriptorTableAllocation : DescriptorHeap::Allocation {
+		uint32_t uses = 1;
+	};
+
+	using DescriptorTableCache = HashMap<DescriptorTableKey, DescriptorTableAllocation>;
+	DescriptorTableCache resource_descriptor_tables;
+	DescriptorTableCache sampler_descriptor_tables;
+	BinaryMutex descriptor_table_mutex;
+
+	static Error _get_descriptor_table_keys(VectorView<BoundUniform> p_uniforms, const ShaderInfo::UniformSet &p_set, DescriptorTableKey &r_resources, DescriptorTableKey &r_samplers);
+	Error _acquire_descriptor_table(DescriptorHeap &p_heap, DescriptorTableCache &p_cache, DescriptorTableKey &p_key, const ShaderInfo &p_shader, uint32_t p_shader_set, DescriptorTableCache::Iterator &r_table, bool &r_reused);
+	void _release_descriptor_table(DescriptorHeap &p_heap, DescriptorTableCache &p_cache, DescriptorTableCache::Iterator p_table);
+#ifdef GODOT_USE_PERFETTO
+	uint64_t resource_descriptor_table_hits = 0;
+	uint64_t resource_descriptor_slots_saved = 0;
+	uint64_t sampler_descriptor_table_hits = 0;
+	uint64_t descriptor_table_profile_generation = 0;
+	uint32_t descriptor_table_profile_frame = 0;
+	bool descriptor_table_failure_profiled = false;
+	uint64_t resource_descriptor_logical_slots = 0;
+	uint32_t resource_descriptor_logical_tables = 0;
+	uint32_t resource_descriptor_cbv_tables = 0;
+	void _profile_descriptor_tables(bool p_allocation_failed = false);
+#endif
+
 	struct UniformSetInfo {
-		DescriptorHeap::Allocation resource_descriptor_heap_alloc;
-		SamplerDescriptorHeapAllocation *sampler_descriptor_heap_alloc = nullptr;
+		DescriptorTableCache::Iterator resource_descriptor_table;
+		DescriptorTableCache::Iterator sampler_descriptor_table;
+		D3D12_GPU_DESCRIPTOR_HANDLE resource_gpu_handle = {};
+		D3D12_GPU_DESCRIPTOR_HANDLE sampler_gpu_handle = {};
+#ifdef GODOT_USE_PERFETTO
+		uint32_t profiling_resource_slots = 0;
+		bool profiling_has_cbv = false;
+#endif
 
 		struct DynamicBuffer {
 			const BufferDynamicInfo *info = nullptr;

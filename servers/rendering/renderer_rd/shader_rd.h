@@ -105,7 +105,7 @@ private:
 	void _initialize_version(Version *p_version);
 	void _clear_version(Version *p_version);
 	void _compile_version_start(Version *p_version, int p_group);
-	void _compile_version_end(Version *p_version, int p_group);
+	void _compile_version_end(Version *p_version, int p_group, WorkerThreadPool::GroupID p_group_task);
 	void _compile_ensure_finished(Version *p_version);
 	void _allocate_placeholders(Version *p_version, int p_group);
 
@@ -226,9 +226,10 @@ public:
 			}
 		}
 
-		uint32_t group = variant_to_group[p_variant];
-		if (version->group_compilation_tasks[group] != 0) {
-			_compile_version_end(version, group);
+		const uint32_t group = variant_to_group[p_variant];
+		const WorkerThreadPool::GroupID group_task = version->group_compilation_tasks[group];
+		if (group_task != 0) {
+			_compile_version_end(version, group, group_task);
 		}
 
 		if (!version->valid) {

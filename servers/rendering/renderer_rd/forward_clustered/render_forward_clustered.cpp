@@ -1516,6 +1516,9 @@ void RenderForwardClustered::_process_ssr(Ref<RenderSceneBuffersRD> p_render_buf
 	ERR_FAIL_COND(rb_data.is_null());
 
 	RENDER_TIMESTAMP("Process SSR");
+#ifdef GODOT_USE_PERFETTO
+	RD::ProfileGpuPass gpu_pass("screen_space_reflections");
+#endif
 
 	ss_effects->ssr_allocate_buffers(p_render_buffers, rb_data->ss_effects_data.ssr, p_render_buffers->get_base_data_format());
 
@@ -2296,6 +2299,9 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		bool render_motion_pass = !render_list[RENDER_LIST_MOTION].elements.is_empty();
 
 		{
+#ifdef GODOT_USE_PERFETTO
+			RD::ProfileGpuPass gpu_pass("opaque", RID(), p_render_data->reflection_probe);
+#endif
 			Vector<Color> c;
 			if (!load_color) {
 				if (using_separate_specular || rb_data.is_valid()) {
@@ -2509,6 +2515,9 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, transparent_pass_uniform_buffer_index, true);
 
 	{
+#ifdef GODOT_USE_PERFETTO
+		RD::ProfileGpuPass gpu_pass("transparent", RID(), p_render_data->reflection_probe);
+#endif
 		uint32_t transparent_color_pass_flags = (color_pass_flags | uint32_t(COLOR_PASS_FLAG_TRANSPARENT)) & ~uint32_t(COLOR_PASS_FLAG_SEPARATE_SPECULAR);
 		// Motion vectors should not be overwritten by transparent objects.
 		transparent_color_pass_flags &= ~uint32_t(COLOR_PASS_FLAG_MOTION_VECTORS);
@@ -2649,6 +2658,9 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 		RENDER_TIMESTAMP("Tonemap");
 
+#ifdef GODOT_USE_PERFETTO
+		RD::ProfileGpuPass gpu_pass("post_process_tonemap");
+#endif
 		_render_buffers_post_process_and_tonemap(p_render_data);
 	}
 
@@ -2998,6 +3010,9 @@ void RenderForwardClustered::_render_shadow_process() {
 	RD::get_singleton()->draw_command_end_label();
 }
 void RenderForwardClustered::_render_shadow_end() {
+#ifdef GODOT_USE_PERFETTO
+	RD::ProfileGpuPass gpu_pass(scene_state.shadow_passes.is_empty() ? nullptr : "shadows");
+#endif
 	RD::get_singleton()->draw_command_begin_label("Shadow Render");
 
 	for (SceneState::ShadowPass &shadow_pass : scene_state.shadow_passes) {

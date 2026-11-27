@@ -61,6 +61,8 @@
 #include "core/os/mutex.h"
 #include "core/os/os.h"
 #include "core/os/thread.h"
+#include "core/profiling/execution_detail_profile.h"
+#include "core/profiling/scene_process_profile.h"
 #include "servers/text/text_server.h"
 
 #ifdef TOOLS_ENABLED
@@ -73,6 +75,10 @@
 #include "editor/docks/inspector_dock.h"
 #include "editor/docks/signals_dock.h"
 #endif
+#endif
+
+#ifdef WINDOWS_ENABLED
+#include <windows.h>
 #endif
 
 // Types that will be skipped over (in favor of their base types) when setting up instance bindings.
@@ -1484,6 +1490,26 @@ Object *CSharpInstance::get_owner() {
 	return owner;
 }
 
+// Diagnostic only: keep the original null handle and callback failure behavior.
+// Read native identity without invoking script methods or adding owner references.
+static void log_null_csharp_instance_handle(GCHandleIntPtr p_handle, Object *p_owner, const CSharpScript *p_script, const StringName &p_method, const char *p_site, int p_notification = -1) {
+	if (p_handle.value != nullptr) {
+		return;
+	}
+
+	const Resource *resource = Object::cast_to<Resource>(p_owner);
+	const RefCounted *ref_counted = Object::cast_to<RefCounted>(p_owner);
+	uint64_t os_thread_id = 0;
+#ifdef WINDOWS_ENABLED
+	os_thread_id = GetCurrentThreadId();
+#endif
+	print_error(vformat("[SAMP_NATIVE_NULL_GCHANDLE] site=%s owner_id=%s class=%s resource_path=%s script_path=%s method=%s godot_thread_id=%s os_thread_id=%s refcount=%s notification=%s ticks_usec=%s",
+			p_site, p_owner ? uint64_t(p_owner->get_instance_id()) : uint64_t(0),
+			p_owner ? p_owner->get_class() : String("<null>"), resource ? resource->get_path() : String("<not-resource>"),
+			p_script ? p_script->get_path() : String("<null>"), p_method, Thread::get_caller_id(), os_thread_id,
+			ref_counted ? ref_counted->get_reference_count() : -1, p_notification, OS::get_singleton()->get_ticks_usec()));
+}
+
 bool CSharpInstance::set(const StringName &p_name, const Variant &p_value) {
 	ERR_FAIL_COND_V(script.is_null(), false);
 
@@ -1768,6 +1794,10 @@ Variant CSharpInstance::_callp(const StringName &p_method, const Variant **p_arg
 
 	const godotsharp::MethodTrampoline *trampoline = script->method_trampolines.getptr(method_key);
 	if (trampoline != nullptr) {
+		GodotProfileExecutionZone("godot_managed", "CSharpInstance::callp/managed_trampoline");
+		GodotProfileManagedDetail(owner, script.ptr(), p_method, -1);
+		GodotProfileManagedProcess(owner, *script.ptr(), p_method);
+		log_null_csharp_instance_handle(gchandle.get_intptr(), owner, script.ptr(), p_method, "callp_trampoline");
 		Variant ret;
 		GDMonoCache::managed_callbacks.CSharpInstanceBridge_CallViaTrampoline(
 				*trampoline, gchandle.get_intptr(), p_args, p_argcount, &r_error, &ret);
@@ -1783,8 +1813,15 @@ Variant CSharpInstance::_callp(const StringName &p_method, const Variant **p_arg
 	}
 
 	Variant ret;
-	GDMonoCache::managed_callbacks.CSharpInstanceBridge_Call(
-			gchandle.get_intptr(), &p_method, p_args, p_argcount, &r_error, &ret);
+	const GCHandleIntPtr callback_handle = gchandle.get_intptr();
+	log_null_csharp_instance_handle(callback_handle, owner, script.ptr(), p_method, "callp");
+	{
+		GodotProfileExecutionZone("godot_managed", "CSharpInstance::callp/managed_bridge");
+		GodotProfileManagedDetail(owner, script.ptr(), p_method, -1);
+		GodotProfileManagedProcess(owner, *script.ptr(), p_method);
+		GDMonoCache::managed_callbacks.CSharpInstanceBridge_Call(
+				callback_handle, &p_method, p_args, p_argcount, &r_error, &ret);
+	}
 
 	return ret;
 }
@@ -2072,8 +2109,12 @@ void CSharpInstance::notification(int p_notification, bool p_reversed) {
 		// NOTIFICATION_PREDELETE_CLEANUP is not sent to scripts.
 		// After calling Dispose() the C# instance can no longer be used,
 		// so it should be the last thing we do.
-		GDMonoCache::managed_callbacks.CSharpInstanceBridge_CallDispose(
-				gchandle.get_intptr(), /* okIfNull */ false);
+		{
+			GodotProfileExecutionZone("godot_managed", "CSharpInstance::notification/managed_dispose");
+			GodotProfileManagedDetail(owner, script.ptr(), SNAME("Dispose"), p_notification);
+			GDMonoCache::managed_callbacks.CSharpInstanceBridge_CallDispose(
+					gchandle.get_intptr(), /* okIfNull */ false);
+		}
 
 		return;
 	}
@@ -2086,6 +2127,8 @@ void CSharpInstance::_call_notification(int p_notification, bool p_reversed) con
 	const Variant *args[1] = { &arg };
 
 	Callable::CallError call_error;
+	GodotProfileExecutionZone("godot_managed", "CSharpInstance::_call_notification/managed_bridge");
+	GodotProfileManagedDetail(owner, script.ptr(), SNAME("_notification"), p_notification);
 	_callp(SNAME("_notification"), args, 1, call_error);
 }
 

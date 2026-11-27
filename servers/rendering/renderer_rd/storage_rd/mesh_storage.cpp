@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "mesh_storage.h"
+#include "core/profiling/execution_detail_profile.h"
 
 #include "servers/rendering/renderer_viewport.h"
 #include "servers/rendering/rendering_server.h"
@@ -261,6 +262,7 @@ void MeshStorage::mesh_set_blend_shape_count(RID p_mesh, int p_blend_shape_count
 
 /// Returns stride
 void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::SurfaceData &p_surface) {
+	GodotProfileExecutionZone("godot_uploads", "MeshStorage::mesh_add_surface");
 	Mesh *mesh = mesh_owner.get_or_null(p_mesh);
 	ERR_FAIL_NULL(mesh);
 
@@ -2303,9 +2305,20 @@ MeshStorage::MultiMeshInterpolator *MeshStorage::_multimesh_get_interpolator(RID
 }
 
 void MeshStorage::_update_dirty_multimeshes() {
+#ifdef GODOT_USE_PERFETTO
+	const bool profile_batch = TRACE_EVENT_CATEGORY_ENABLED("godot_render");
+	uint32_t updated = 0;
+	uint32_t aabb_refits = 0;
+	uint64_t aabb_instances = 0;
+#endif
 	while (multimesh_dirty_list) {
 		MultiMesh *multimesh = multimesh_dirty_list;
 
+#ifdef GODOT_USE_PERFETTO
+		if (profile_batch) {
+			updated++;
+		}
+#endif
 		if (multimesh->data_cache.size()) { //may have been cleared, so only process if it exists
 
 			uint32_t visible_instances = multimesh->visible_instances >= 0 ? multimesh->visible_instances : multimesh->instances;
@@ -2344,6 +2357,12 @@ void MeshStorage::_update_dirty_multimeshes() {
 				//aabb is dirty..
 				multimesh->aabb_dirty = false;
 				if (multimesh->custom_aabb == AABB()) {
+#ifdef GODOT_USE_PERFETTO
+					if (profile_batch) {
+						aabb_refits++;
+						aabb_instances += visible_instances;
+					}
+#endif
 					_multimesh_re_create_aabb(multimesh, data, visible_instances);
 					multimesh->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_AABB);
 				}
@@ -2357,6 +2376,12 @@ void MeshStorage::_update_dirty_multimeshes() {
 	}
 
 	multimesh_dirty_list = nullptr;
+#ifdef GODOT_USE_PERFETTO
+	if (updated != 0) {
+		TRACE_EVENT_INSTANT("godot_render", "MeshStorage::multimesh_update_batch",
+				"multimeshes", updated, "aabb_refits", aabb_refits, "aabb_instances", aabb_instances);
+	}
+#endif
 }
 
 /* SKELETON API */
@@ -2536,10 +2561,27 @@ void MeshStorage::skeleton_set_base_transform_2d(RID p_skeleton, const Transform
 }
 
 void MeshStorage::_update_dirty_skeletons() {
+#ifdef GODOT_USE_PERFETTO
+	const bool profile_batch = TRACE_EVENT_CATEGORY_ENABLED("godot_render");
+	uint32_t updated = 0;
+	uint32_t uploads = 0;
+	uint64_t requested_bytes = 0;
+#endif
 	while (skeleton_dirty_list) {
 		Skeleton *skeleton = skeleton_dirty_list;
 
+#ifdef GODOT_USE_PERFETTO
+		if (profile_batch) {
+			updated++;
+		}
+#endif
 		if (skeleton->size) {
+#ifdef GODOT_USE_PERFETTO
+			if (profile_batch) {
+				uploads++;
+				requested_bytes += uint64_t(skeleton->data.size()) * sizeof(float);
+			}
+#endif
 			RD::get_singleton()->buffer_update(skeleton->buffer, 0, skeleton->data.size() * sizeof(float), skeleton->data.ptr());
 		}
 
@@ -2554,6 +2596,12 @@ void MeshStorage::_update_dirty_skeletons() {
 	}
 
 	skeleton_dirty_list = nullptr;
+#ifdef GODOT_USE_PERFETTO
+	if (updated != 0) {
+		TRACE_EVENT_INSTANT("godot_render", "MeshStorage::skeleton_update_batch",
+				"skeletons", updated, "uploads", uploads, "requested_bytes", requested_bytes);
+	}
+#endif
 }
 
 void MeshStorage::skeleton_update_dependency(RID p_skeleton, DependencyTracker *p_instance) {

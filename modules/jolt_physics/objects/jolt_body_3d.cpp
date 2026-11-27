@@ -41,6 +41,7 @@
 #include "jolt_group_filter.h"
 #include "jolt_physics_direct_body_state_3d.h"
 #include "jolt_soft_body_3d.h"
+#include "core/profiling/execution_detail_profile.h"
 
 #include "servers/physics_3d/physics_server_3d_constants.h"
 
@@ -1075,6 +1076,7 @@ void JoltBody3D::remove_joint(JoltJoint3D *p_joint) {
 
 void JoltBody3D::call_queries() {
 	if (!custom_integration_callback.is_null()) {
+		GodotProfileExecutionZone("godot_jolt_queries", "JoltBody3D::custom_force_integration");
 		const Variant direct_state_variant = get_direct_state();
 		const Variant *args[2] = { &direct_state_variant, &custom_integration_userdata };
 		const int argc = custom_integration_userdata.get_type() != Variant::NIL ? 2 : 1;
@@ -1095,6 +1097,7 @@ void JoltBody3D::call_queries() {
 	}
 
 	if (!state_sync_callback.is_null()) {
+		GodotProfileExecutionZone("godot_jolt_queries", "JoltBody3D::state_sync_callback");
 		const Variant direct_state_variant = get_direct_state();
 		const Variant *args[1] = { &direct_state_variant };
 

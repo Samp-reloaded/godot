@@ -30,6 +30,7 @@
 
 #pragma once
 
+#include "core/profiling/profiling.gen.h"
 #include "core/templates/rid_owner.h"
 #include "core/templates/self_list.h"
 #include "servers/rendering/renderer_rd/pipeline_cache_rd.h"
@@ -314,6 +315,15 @@ private:
 
 	SelfList<Material>::List material_update_list;
 	Mutex material_update_list_mutex;
+#ifdef GODOT_USE_PERFETTO
+	struct ProfileMaterialParameterWrites {
+		uint32_t changed = 0;
+		uint32_t redundant = 0;
+	};
+	// Both material_set_param and queue flush run on the RenderingServer owner.
+	HashMap<StringName, ProfileMaterialParameterWrites> profile_material_parameter_writes;
+	uint32_t profile_material_parameter_overflow = 0;
+#endif
 
 	static void _material_uniform_set_erased(void *p_material);
 

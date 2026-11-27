@@ -66,7 +66,12 @@ char *wc_to_utf8(const wchar_t *wc) {
 }
 
 int widechar_main(int argc, wchar_t **argv) {
-	godot_init_profiler();
+	// This scope outlives OS_Windows and covers every setup/start return path.
+	// Perfetto shutdown is safe only after engine threads stop producing events.
+	struct ProfilerScope {
+		ProfilerScope() { godot_init_profiler(); }
+		~ProfilerScope() { godot_cleanup_profiler(); }
+	} profiler_scope;
 
 	// Prevent Windows from replacing the window with a "ghost" when the main
 	// thread briefly stalls (e.g. during editor startup or focus transitions).
@@ -113,7 +118,6 @@ int widechar_main(int argc, wchar_t **argv) {
 	}
 	delete[] argv_utf8;
 
-	godot_cleanup_profiler();
 	return os.get_exit_code();
 }
 

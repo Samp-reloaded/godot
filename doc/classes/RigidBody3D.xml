@@ -140,11 +140,24 @@
 				See also [method get_velocity_at_local_position].
 			</description>
 		</method>
+		<method name="is_integrate_forces_callback_enabled" qualifiers="const">
+			<return type="bool" />
+			<description>
+				Returns [code]true[/code] if delivery of the script's [method _integrate_forces] callback is enabled. Enabled by default.
+			</description>
+		</method>
 		<method name="set_axis_velocity">
 			<return type="void" />
 			<param index="0" name="axis_velocity" type="Vector3" />
 			<description>
 				Sets an axis velocity. The velocity in the given vector axis will be set as the given vector length. This is useful for jumping behavior.
+			</description>
+		</method>
+		<method name="set_integrate_forces_callback_enabled">
+			<return type="void" />
+			<param index="0" name="enabled" type="bool" />
+			<description>
+				Controls delivery of the script's [method _integrate_forces] callback. The body continues to synchronize its physics state and report contacts according to its monitoring settings. Use [member custom_integrator] to configure standard force integration.
 			</description>
 		</method>
 	</methods>

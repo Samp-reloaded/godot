@@ -281,7 +281,7 @@ class EditorFileSystem : public Node {
 	Error _reimport_file(const String &p_file, const HashMap<StringName, Variant> &p_custom_options = HashMap<StringName, Variant>(), const String &p_custom_importer = String(), Variant *generator_parameters = nullptr, bool p_update_file_system = true);
 	Error _reimport_group(const String &p_group_file, const Vector<String> &p_files);
 
-	bool _test_for_reimport(const String &p_path, const ImportHashManifest::Digest &p_expected_import_hash);
+	bool _test_for_reimport(const String &p_path, const ImportHashManifest::Digest &p_expected_import_hash, Vector<String> &r_import_dest_paths);
 	ImportHashManifest::Digest _get_import_hash(const String &p_path);
 	bool _is_test_for_reimport_needed(const String &p_path, uint64_t p_last_modification_time, uint64_t p_modification_time, uint64_t p_last_import_modification_time, uint64_t p_import_modification_time, const Vector<String> &p_import_dest_paths);
 	bool _can_import_file(const String &p_path);
@@ -360,7 +360,9 @@ class EditorFileSystem : public Node {
 	struct ImportThreadData {
 		const ImportFile *reimport_files;
 		int reimport_from;
-		Semaphore *imported_sem = nullptr;
+		uint32_t item_count;
+		SafeNumeric<uint32_t> completed_count;
+		Semaphore completed;
 	};
 
 	void _reimport_thread(uint32_t p_index, ImportThreadData *p_import_data);

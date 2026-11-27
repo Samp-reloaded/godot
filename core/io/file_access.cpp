@@ -932,34 +932,44 @@ String FileAccess::get_file_as_string(const String &p_path, Error *r_error) {
 	return ret;
 }
 
+template <typename HashContext>
+static Error update_file_hash(const FileAccess &p_file, HashContext &r_context) {
+	uint8_t buffer[65536];
+	while (true) {
+		const uint64_t read = p_file.get_buffer(buffer, sizeof(buffer));
+		if (read > sizeof(buffer)) {
+			return ERR_FILE_CANT_READ;
+		}
+		if (read != 0) {
+			const Error err = r_context.update(buffer, read);
+			ERR_FAIL_COND_V(err != OK, err);
+		}
+		if (read == sizeof(buffer)) {
+			continue;
+		}
+		const Error status = p_file.get_error();
+		if (status != OK || read == 0) {
+			return status == ERR_FILE_EOF ? OK : status;
+		}
+	}
+}
+
 String FileAccess::get_md5(const String &p_file) {
 	return get_hash(p_file, HashingContext::HASH_MD5);
 }
 
 String FileAccess::get_multiple_md5(const Vector<String> &p_file) {
 	CryptoCore::MD5Context ctx;
-	ctx.start();
+	ERR_FAIL_COND_V(ctx.start() != OK, String());
 
 	for (int i = 0; i < p_file.size(); i++) {
 		Ref<FileAccess> f = FileAccess::open(p_file[i], READ);
 		ERR_CONTINUE(f.is_null());
-
-		unsigned char step[32768];
-
-		while (true) {
-			uint64_t br = f->get_buffer(step, 32768);
-			if (br > 0) {
-				ctx.update(step, br);
-			}
-			if (br < 4096) {
-				break;
-			}
-		}
+		ERR_FAIL_COND_V(update_file_hash(*f.ptr(), ctx) != OK, String());
 	}
 
-	unsigned char hash[16];
-	ctx.finish(hash);
-
+	uint8_t hash[16];
+	ERR_FAIL_COND_V(ctx.finish(hash) != OK, String());
 	return String::md5(hash);
 }
 

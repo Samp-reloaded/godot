@@ -33,11 +33,16 @@
 #include "core/config/project_settings.h"
 #include "core/io/dir_access.h"
 #include "core/io/file_access_compressed.h"
+#include "core/io/file_access_memory.h"
 #include "core/io/missing_resource.h"
 #include "core/object/class_db.h"
 #include "core/object/script_language.h"
+#include "core/os/os.h"
+#include "core/profiling/execution_detail_profile.h"
 #include "core/version.h"
 #include "scene/property_utils.h"
+#include "scene/resources/material.h"
+#include "scene/resources/mesh.h"
 #include "scene/resources/packed_scene.h"
 
 enum {
@@ -615,11 +620,13 @@ Ref<Resource> ResourceLoaderBinary::get_resource() {
 }
 
 Error ResourceLoaderBinary::load() {
+	GodotProfileExecutionZone("godot_resources", "BinaryResource::decode_and_restore");
 	if (error != OK) {
 		return error;
 	}
 
 	for (int i = 0; i < external_resources.size(); i++) {
+		GodotProfileExecutionZone("godot_resources", "BinaryResource::dependency_request");
 		String path = external_resources[i].path;
 
 		if (remaps.has(path)) {
@@ -644,6 +651,7 @@ Error ResourceLoaderBinary::load() {
 	}
 
 	for (int i = 0; i < internal_resources.size(); i++) {
+		GodotProfileExecutionZone("godot_resources", "BinaryResource::restore_subresource");
 		bool main = i == (internal_resources.size() - 1);
 
 		//maybe it is loaded already
@@ -920,6 +928,7 @@ void ResourceLoaderBinary::get_dependencies(Ref<FileAccess> p_file, List<String>
 }
 
 void ResourceLoaderBinary::open(Ref<FileAccess> p_file, bool p_no_resources, bool p_keep_uuid_paths) {
+	GodotProfileExecutionZone("godot_resources", "BinaryResource::decode_header_and_tables");
 	error = OK;
 
 	f = p_file;
@@ -1132,6 +1141,7 @@ String ResourceLoaderBinary::recognize_script_class(Ref<FileAccess> p_file) {
 }
 
 Ref<Resource> ResourceFormatLoaderBinary::load(const String &p_path, const String &p_original_path, Error *r_error, bool p_use_sub_threads, float *r_progress, CacheMode p_cache_mode) {
+	GodotProfileExecutionZone("godot_resources", "BinaryResource::load");
 	if (r_error) {
 		*r_error = ERR_FILE_CANT_OPEN;
 	}
@@ -1175,6 +1185,32 @@ Ref<Resource> ResourceFormatLoaderBinary::load(const String &p_path, const Strin
 		return Ref<Resource>();
 	}
 	return loader.resource;
+}
+
+Ref<Resource> ResourceFormatLoaderBinary::load_detached_scene_from_buffer(const Vector<uint8_t> &p_bytes, const String &p_virtual_path) {
+	GodotProfileExecutionZone("godot_resources", "BinaryResource::decode_detached_scene_buffer");
+	// This is a readback of newly serialized, bounded bytes from the native canonical topology saver.
+	if (p_bytes.size() < 4 || p_bytes.size() > 2 * 1024 * 1024) {
+		return Ref<Resource>();
+	}
+
+	Ref<FileAccessMemory> input;
+	input.instantiate();
+	if (input->open_custom(p_bytes.ptr(), p_bytes.size()) != OK) {
+		return Ref<Resource>();
+	}
+
+	ResourceLoaderBinary loader;
+	loader.cache_mode = CACHE_MODE_IGNORE;
+	loader.cache_mode_for_external = CACHE_MODE_IGNORE_DEEP;
+	loader.local_path = ProjectSettings::get_singleton()->localize_path(p_virtual_path);
+	loader.res_path = loader.local_path;
+	loader.open(input, false, true);
+	if (loader.error != OK || loader.f.is_null() || loader.type != "PackedScene"
+			|| !loader.external_resources.is_empty() || loader.internal_resources.size() != 1) {
+		return Ref<Resource>();
+	}
+	return loader.load() == OK ? loader.get_resource() : Ref<Resource>();
 }
 
 void ResourceFormatLoaderBinary::get_recognized_extensions_for_type(const String &p_type, List<String> *p_extensions) const {
@@ -1966,6 +2002,48 @@ void ResourceFormatSaverBinaryInstance::write_variant(Ref<FileAccess> r_file, co
 	}
 }
 
+static bool is_native_mesh_surface_property(const Resource *p_resource, const PropertyInfo &p_property, const StringName &p_name) {
+	constexpr uint32_t surface_usage = PROPERTY_USAGE_STORAGE | PROPERTY_USAGE_INTERNAL;
+	return p_name == SNAME("_surfaces") && p_property.type == Variant::ARRAY &&
+			(p_property.usage & surface_usage) == surface_usage &&
+			&p_resource->get_gdtype() == &ArrayMesh::get_gdtype_static() && p_resource->get_script_instance() == nullptr;
+}
+
+#ifdef GODOT_USE_PERFETTO
+struct ResourceFormatSaverBinaryInstance::SaveProfile {
+	struct Sample {
+		uint64_t calls = 0;
+		uint64_t elapsed_usec = 0;
+	};
+	Sample samples[int(SaveProfileCall::COUNT)];
+	uint64_t interned_shader_property_names = 0;
+
+	struct Scope {
+		Sample *sample;
+		uint64_t started_usec;
+
+		explicit Scope(Sample *p_sample) :
+				sample(p_sample),
+				started_usec(sample ? OS::get_singleton()->get_ticks_usec() : 0) {}
+
+		~Scope() {
+			if (sample) {
+				sample->calls++;
+				sample->elapsed_usec += OS::get_singleton()->get_ticks_usec() - started_usec;
+			}
+		}
+	};
+};
+#endif
+
+template <typename Callable>
+_FORCE_INLINE_ decltype(auto) ResourceFormatSaverBinaryInstance::_profile_save_call([[maybe_unused]] SaveProfileCall p_call, Callable &&p_action) {
+#ifdef GODOT_USE_PERFETTO
+	SaveProfile::Scope scope(save_profile ? &save_profile->samples[int(p_call)] : nullptr);
+#endif
+	return p_action();
+}
+
 void ResourceFormatSaverBinaryInstance::_find_resources(const Variant &p_variant, bool p_main) {
 	switch (p_variant.get_type()) {
 		case Variant::OBJECT: {
@@ -1990,18 +2068,45 @@ void ResourceFormatSaverBinaryInstance::_find_resources(const Variant &p_variant
 			}
 
 			resource_set.insert(res);
+			if (!detached_scripts.is_empty()) {
+				const DetachedScript *script = detached_scripts.getptr(res);
+				if (script) {
+					_find_resources(script->dependency);
+				}
+			}
 
 			List<PropertyInfo> property_list;
-
-			res->get_property_list(&property_list);
+			LocalVector<StringName> shader_storage_names;
+			const bool native_shader = &res->get_gdtype() == &ShaderMaterial::get_gdtype_static() && res->get_script_instance() == nullptr;
+			if (native_shader) {
+				GodotProfileExecutionZone("godot_resources", "BinaryResource::snapshot_shader_properties");
+				_profile_save_call(SaveProfileCall::DISCOVER_LIST, [&]() { res->get_property_list(&property_list); });
+			} else {
+				_profile_save_call(SaveProfileCall::DISCOVER_LIST, [&]() { res->get_property_list(&property_list); });
+			}
 
 			for (const PropertyInfo &E : property_list) {
 				if (E.usage & PROPERTY_USAGE_STORAGE) {
-					Variant value = res->get(E.name);
+					const StringName property_name = E.name;
+					if (native_shader) {
+						shader_storage_names.push_back(property_name);
+					}
+					Variant value;
+					if (!(E.usage & PROPERTY_USAGE_RESOURCE_NOT_PERSISTENT) && is_native_mesh_surface_property(res.ptr(), E, property_name)) {
+						GodotProfileExecutionZone("godot_resources", "BinaryResource::snapshot_mesh_surfaces");
+						// The native getter can read surface buffers back from the GPU. Reuse its array
+						// for dependency discovery and property encoding.
+						value = _profile_save_call(SaveProfileCall::DISCOVER_GET, [&]() { return res->get(property_name); });
+						if (value.get_type() == Variant::ARRAY) {
+							mesh_surface_snapshots.insert(res.ptr(), value);
+						}
+					} else {
+						value = _profile_save_call(SaveProfileCall::DISCOVER_GET, [&]() { return res->get(property_name); });
+					}
 					if (E.usage & PROPERTY_USAGE_RESOURCE_NOT_PERSISTENT) {
 						NonPersistentKey npk;
 						npk.base = res;
-						npk.property = E.name;
+						npk.property = property_name;
 						non_persistent_map[npk] = value;
 
 						Ref<Resource> sres = value;
@@ -2017,6 +2122,13 @@ void ResourceFormatSaverBinaryInstance::_find_resources(const Variant &p_variant
 				}
 			}
 
+			if (native_shader) {
+				// These uniforms were used to discover the external dependency table.
+				// Use the same interned storage names and flags when encoding this native material.
+				ShaderPropertySnapshot &snapshot = shader_property_snapshots[res.ptr()];
+				snapshot.properties = std::move(property_list);
+				snapshot.storage_names = std::move(shader_storage_names);
+			}
 			saved_resources.push_back(res);
 
 		} break;
@@ -2065,28 +2177,160 @@ void ResourceFormatSaverBinaryInstance::save_unicode_string(Ref<FileAccess> r_fi
 	r_file->store_buffer((const uint8_t *)utf8.get_data(), utf8.length() + 1);
 }
 
-int ResourceFormatSaverBinaryInstance::get_string_index(const String &p_string) {
-	StringName s = p_string;
-	if (string_map.has(s)) {
-		return string_map[s];
+int ResourceFormatSaverBinaryInstance::get_string_index(const StringName &p_name) {
+	if (const int *existing = string_map.getptr(p_name)) {
+		return *existing;
 	}
 
-	string_map[s] = strings.size();
-	strings.push_back(s);
-	return strings.size() - 1;
+	const int index = strings.size();
+	string_map.insert(p_name, index);
+	strings.push_back(p_name);
+	return index;
 }
 
-static String _resource_get_class(Ref<Resource> p_resource) {
-	Ref<MissingResource> missing_resource = p_resource;
-	if (missing_resource.is_valid()) {
+static String _resource_get_class(const Ref<Resource> &p_resource) {
+	if (const MissingResource *missing_resource = Object::cast_to<MissingResource>(p_resource.ptr())) {
 		return missing_resource->get_original_class();
 	} else {
 		return p_resource->get_class();
 	}
 }
 
+namespace {
+
+// Binary resources patch their offset table after writing. Keep that seekable
+// output local to one save; callers provide the budget for outstanding buffers.
+class BinaryResourceOutput : public FileAccessMemory {
+	Vector<uint8_t> bytes;
+	uint8_t *write_ptr = nullptr;
+	const uint64_t limit;
+	uint64_t capacity = 0;
+	uint64_t position = 0;
+	uint64_t length = 0;
+	Error error = OK;
+
+	bool _grow(uint64_t p_end) {
+		const uint64_t next = capacity ? capacity + ((capacity + 1) >> 1) : 256;
+		const uint64_t target = MIN(limit, MAX(p_end, next));
+		GodotProfileExecutionBytes("godot_resources", "BinaryResource::grow_output_buffer", target);
+		error = bytes.reserve_exact(target);
+		if (error == OK) {
+			error = bytes.resize_uninitialized(target);
+		}
+		if (error != OK) {
+			return false;
+		}
+		// No other owner sees the vector before finalization. Its pointer only changes on growth.
+		write_ptr = bytes.ptrw();
+		capacity = target;
+		return true;
+	}
+
+	_FORCE_INLINE_ uint8_t *_write_span(uint64_t p_size) {
+		if (error != OK) {
+			return nullptr;
+		}
+		if (p_size > limit - position) {
+			error = ERR_PARAMETER_RANGE_ERROR;
+			return nullptr;
+		}
+		const uint64_t end = position + p_size;
+		if (end > capacity && !_grow(end)) {
+			return nullptr;
+		}
+		uint8_t *const target = write_ptr + position;
+		position = end;
+		length = MAX(length, end);
+		return target;
+	}
+
+	template <typename T>
+	_FORCE_INLINE_ bool _store_scalar(T p_value) {
+		uint8_t *const target = _write_span(sizeof(T));
+		if (target == nullptr) {
+			return false;
+		}
+		memcpy(target, &p_value, sizeof(T));
+		return true;
+	}
+
+public:
+	explicit BinaryResourceOutput(uint64_t p_limit) :
+			limit(p_limit) {}
+	uint64_t get_position() const override { return position; }
+	uint64_t get_length() const override { return length; }
+	Error get_error() const override { return error; }
+	bool is_open() const override { return true; }
+	void seek(uint64_t p_position) override {
+		if (p_position > get_length()) {
+			error = ERR_INVALID_PARAMETER;
+			return;
+		}
+		position = p_position;
+	}
+	void seek_end(int64_t p_position = 0) override {
+		seek(get_length() + p_position);
+	}
+	bool store_8(uint8_t p_value) override { return _store_scalar(p_value); }
+	bool store_16(uint16_t p_value) override { return _store_scalar(is_big_endian() ? BSWAP16(p_value) : p_value); }
+	bool store_32(uint32_t p_value) override { return _store_scalar(is_big_endian() ? BSWAP32(p_value) : p_value); }
+	bool store_64(uint64_t p_value) override { return _store_scalar(is_big_endian() ? BSWAP64(p_value) : p_value); }
+	bool store_buffer(const uint8_t *p_source, uint64_t p_size) override {
+		if (p_size == 0) {
+			return error == OK;
+		}
+		uint8_t *const target = _write_span(p_size);
+		if (target == nullptr) {
+			return false;
+		}
+		memcpy(target, p_source, p_size);
+		return true;
+	}
+	Error finish() {
+		GodotProfileExecutionBytes("godot_resources", "BinaryResource::finish_output_buffer", length);
+		write_ptr = nullptr;
+		return bytes.resize_uninitialized(length);
+	}
+	const Vector<uint8_t> &get_bytes() const { return bytes; }
+};
+
+} // namespace
+
+void ResourceFormatSaverBinaryInstance::set_detached_script(const Ref<Resource> &p_resource,
+		const Ref<Resource> &p_dependency, const String &p_global_name) {
+	// Cache graph encoders use path-only script descriptors. No ScriptInstance
+	// or script loader is touched while the private resource view is saved.
+	ERR_FAIL_COND(p_resource.is_null() || p_dependency.is_null() || p_dependency->is_built_in());
+	detached_scripts.insert(p_resource, { p_dependency, p_global_name });
+}
+
+Dictionary ResourceFormatSaverBinaryInstance::save_to_buffer(const String &p_path, const Ref<Resource> &p_resource, int64_t p_maximum_bytes) {
+	GodotProfileExecutionZone("godot_resources", "BinaryResource::save_to_buffer");
+	Dictionary result;
+	if (p_maximum_bytes <= 0) {
+		result["error"] = ERR_INVALID_PARAMETER;
+		return result;
+	}
+	Ref<BinaryResourceOutput> output = memnew(BinaryResourceOutput(p_maximum_bytes));
+	const Error saved = _save(p_path, p_resource, ResourceSaver::FLAG_NONE, output);
+	Error error = output->get_error() == OK ? saved : output->get_error();
+	if (error == OK) {
+		error = output->finish();
+	}
+	result["error"] = error;
+	if (error == OK) {
+		PackedStringArray dependencies;
+		dependencies.resize(external_resources.size());
+		for (const KeyValue<Ref<Resource>, int> &entry : external_resources) {
+			dependencies.set(entry.value, entry.key->get_path());
+		}
+		result["bytes"] = output->get_bytes();
+		result["dependencies"] = dependencies;
+	}
+	return result;
+}
+
 Error ResourceFormatSaverBinaryInstance::save(const String &p_path, const Ref<Resource> &p_resource, uint32_t p_flags) {
-	Resource::seed_scene_unique_id(p_path.hash());
 
 	Error err;
 	Ref<FileAccess> f;
@@ -2101,6 +2345,22 @@ Error ResourceFormatSaverBinaryInstance::save(const String &p_path, const Ref<Re
 	}
 
 	ERR_FAIL_COND_V_MSG(err != OK, err, vformat("Cannot create file '%s'.", p_path));
+	return _save(p_path, p_resource, p_flags, f);
+}
+
+Error ResourceFormatSaverBinaryInstance::_save(const String &p_path, const Ref<Resource> &p_resource, uint32_t p_flags, const Ref<FileAccess> &f) {
+	GodotProfileExecutionZone("godot_resources", "BinaryResource::encode_and_save");
+#ifdef GODOT_USE_PERFETTO
+	SaveProfile profile;
+	const bool profile_getters = TRACE_EVENT_CATEGORY_ENABLED("godot_resources") && godot_execution_detail_acquire(GodotExecutionDetailKind::IO);
+	const uint64_t profile_generation = profile_getters ? godot_perfetto_capture_generation() : 0;
+	save_profile = profile_getters ? &profile : nullptr;
+	struct ResetSaveProfile {
+		SaveProfile *&slot;
+		~ResetSaveProfile() { slot = nullptr; }
+	} reset_profile{ save_profile };
+#endif
+	Resource::seed_scene_unique_id(p_path.hash());
 
 	relative_paths = p_flags & ResourceSaver::FLAG_RELATIVE_PATHS;
 	skip_editor = p_flags & ResourceSaver::FLAG_OMIT_EDITOR_PROPERTIES;
@@ -2115,7 +2375,10 @@ Error ResourceFormatSaverBinaryInstance::save(const String &p_path, const Ref<Re
 	local_path = p_path.get_base_dir();
 	path = ProjectSettings::get_singleton()->localize_path(p_path);
 
-	_find_resources(p_resource, true);
+	{
+		GodotProfileExecutionZone("godot_resources", "BinaryResource::discover_save_dependencies");
+		_find_resources(p_resource, true);
+	}
 
 	if (!(p_flags & ResourceSaver::FLAG_COMPRESS)) {
 		//save header compressed
@@ -2148,14 +2411,17 @@ Error ResourceFormatSaverBinaryInstance::save(const String &p_path, const Ref<Re
 #ifdef REAL_T_IS_DOUBLE
 		format_flags |= FORMAT_FLAG_REAL_T_IS_DOUBLE;
 #endif
-		if (!p_resource->is_class("PackedScene")) {
+		const DetachedScript *detached = detached_scripts.is_empty() ? nullptr : detached_scripts.getptr(p_resource);
+		if (detached) {
+			script_class = detached->global_name;
+		} else if (!p_resource->is_class("PackedScene")) {
 			Ref<Script> s = p_resource->get_script();
 			if (s.is_valid()) {
 				script_class = s->get_global_name();
-				if (!script_class.is_empty()) {
-					format_flags |= ResourceFormatSaverBinaryInstance::FORMAT_FLAG_HAS_SCRIPT_CLASS;
-				}
 			}
+		}
+		if (!script_class.is_empty()) {
+			format_flags |= ResourceFormatSaverBinaryInstance::FORMAT_FLAG_HAS_SCRIPT_CLASS;
 		}
 
 		f->store_32(format_flags);
@@ -2173,36 +2439,58 @@ Error ResourceFormatSaverBinaryInstance::save(const String &p_path, const Ref<Re
 	List<ResourceData> resources;
 
 	{
+		GodotProfileExecutionZone("godot_resources", "BinaryResource::collect_save_properties");
 		for (const Ref<Resource> &E : saved_resources) {
 			Dictionary missing_resource_properties = E->get_meta(META_MISSING_RESOURCES, Dictionary());
 
 			ResourceData &rd = resources.push_back(ResourceData())->get();
 			rd.type = _resource_get_class(E);
+			const DetachedScript *detached = detached_scripts.is_empty() ? nullptr : detached_scripts.getptr(E);
+			if (detached) {
+				// ResourceLoader attaches a script before binding its exported fields.
+				rd.properties.push_back({ get_string_index(CoreStringName(script)), detached->dependency });
+			}
 
 			List<PropertyInfo> property_list;
-			E->get_property_list(&property_list);
+			const ShaderPropertySnapshot *shader_snapshot = shader_property_snapshots.getptr(E.ptr());
+			if (!shader_snapshot) {
+				_profile_save_call(SaveProfileCall::COLLECT_LIST, [&]() { E->get_property_list(&property_list); });
+			}
 
-			for (const PropertyInfo &F : property_list) {
-				if (skip_editor && F.name.begins_with("__editor")) {
+#ifdef GODOT_USE_PERFETTO
+			if (save_profile && shader_snapshot) {
+				save_profile->interned_shader_property_names += shader_snapshot->storage_names.size();
+			}
+#endif
+			const List<PropertyInfo> &properties = shader_snapshot ? shader_snapshot->properties : property_list;
+			uint32_t shader_storage_index = 0;
+			for (const PropertyInfo &F : properties) {
+				const bool is_storage = F.usage & PROPERTY_USAGE_STORAGE;
+				const StringName *interned_name = shader_snapshot && is_storage
+						? &shader_snapshot->storage_names[shader_storage_index++]
+						: nullptr;
+				if ((detached && F.name == "script") || (skip_editor && F.name.begins_with("__editor"))) {
 					continue;
 				}
 				if (F.name == META_PROPERTY_MISSING_RESOURCES) {
 					continue;
 				}
 
-				if ((F.usage & PROPERTY_USAGE_STORAGE) || missing_resource_properties.has(F.name)) {
+				if (is_storage || missing_resource_properties.has(F.name)) {
+					const StringName property_name = interned_name ? *interned_name : StringName(F.name);
 					Property p;
-					p.name_idx = get_string_index(F.name);
+					p.name_idx = get_string_index(property_name);
 
 					if (F.usage & PROPERTY_USAGE_RESOURCE_NOT_PERSISTENT) {
 						NonPersistentKey npk;
 						npk.base = E;
-						npk.property = F.name;
+						npk.property = property_name;
 						if (non_persistent_map.has(npk)) {
 							p.value = non_persistent_map[npk];
 						}
 					} else {
-						p.value = E->get(F.name);
+						const Variant *snapshot = is_native_mesh_surface_property(E.ptr(), F, property_name) ? mesh_surface_snapshots.getptr(E.ptr()) : nullptr;
+						p.value = snapshot ? *snapshot : _profile_save_call(SaveProfileCall::COLLECT_GET, [&]() { return E->get(property_name); });
 					}
 
 					if (F.type == Variant::OBJECT && missing_resource_properties.has(F.name)) {
@@ -2213,115 +2501,152 @@ Error ResourceFormatSaverBinaryInstance::save(const String &p_path, const Ref<Re
 						}
 					}
 
-					bool is_script = F.name == CoreStringName(script);
-					Variant default_value = is_script ? Variant() : PropertyUtils::get_property_default_value(E.ptr(), F.name);
+					bool is_script = property_name == CoreStringName(script);
+					Variant default_value = is_script ? Variant() : _profile_save_call(SaveProfileCall::COLLECT_DEFAULT, [&]() {
+						return PropertyUtils::get_property_default_value(E.ptr(), property_name);
+					});
 
 					if (default_value.get_type() != Variant::NIL && bool(Variant::evaluate(Variant::OP_EQUAL, p.value, default_value))) {
 						continue;
 					}
 
-					p.pi = F;
-
-					rd.properties.push_back(p);
+					rd.properties.push_back(std::move(p));
 				}
 			}
 		}
 	}
 
-	f->store_32(uint32_t(strings.size())); //string table size
-	for (int i = 0; i < strings.size(); i++) {
-		save_unicode_string(f, strings[i]);
-	}
+	mesh_surface_snapshots.clear();
+	shader_property_snapshots.clear();
 
-	// save external resource table
-	f->store_32(external_resources.size()); //amount of external resources
-	Vector<Ref<Resource>> save_order;
-	save_order.resize(external_resources.size());
-
-	for (const KeyValue<Ref<Resource>, int> &E : external_resources) {
-		save_order.write[E.value] = E.key;
+#ifdef GODOT_USE_PERFETTO
+	if (profile_getters && profile_generation == godot_perfetto_capture_generation()) {
+		const CharString native_class = _resource_get_class(p_resource).utf8();
+		const CharString script_type = script_class.utf8();
+		const uint64_t operation_id = godot_execution_context_get().operation_id;
+		const auto &discover_lists = profile.samples[int(SaveProfileCall::DISCOVER_LIST)];
+		const auto &discover_gets = profile.samples[int(SaveProfileCall::DISCOVER_GET)];
+		const auto &collect_lists = profile.samples[int(SaveProfileCall::COLLECT_LIST)];
+		const auto &collect_gets = profile.samples[int(SaveProfileCall::COLLECT_GET)];
+		const auto &collect_defaults = profile.samples[int(SaveProfileCall::COLLECT_DEFAULT)];
+		uint64_t stored_properties = 0;
+		for (const ResourceData &rd : resources) {
+			stored_properties += rd.properties.size();
+		}
+		TRACE_EVENT_INSTANT("godot_resources", "BinaryResource::discover_getter_summary",
+				"operation_id", operation_id, "native_class", native_class.get_data(), "script_class", script_type.get_data(),
+				"internal_resources", saved_resources.size(), "external_resources", external_resources.size(),
+				"lists", discover_lists.calls, "list_us", discover_lists.elapsed_usec,
+				"getters", discover_gets.calls, "getter_us", discover_gets.elapsed_usec);
+		TRACE_EVENT_INSTANT("godot_resources", "BinaryResource::collect_getter_summary",
+				"operation_id", operation_id, "native_class", native_class.get_data(), "script_class", script_type.get_data(),
+				"stored_properties", stored_properties, "lists", collect_lists.calls, "list_us", collect_lists.elapsed_usec,
+				"getters", collect_gets.calls, "getter_us", collect_gets.elapsed_usec,
+				"defaults", collect_defaults.calls, "default_us", collect_defaults.elapsed_usec,
+				"interned_shader_property_names", profile.interned_shader_property_names);
 	}
+#endif
 
-	for (int i = 0; i < save_order.size(); i++) {
-		save_unicode_string(f, save_order[i]->get_save_class());
-		String res_path = save_order[i]->get_path();
-		res_path = relative_paths ? local_path.path_to_file(res_path) : res_path;
-		save_unicode_string(f, res_path);
-		ResourceUID::ID ruid = ResourceSaver::get_resource_id_for_path(save_order[i]->get_path(), false);
-		f->store_64(uint64_t(ruid));
-	}
-	// save internal resource table
-	f->store_32(uint32_t(saved_resources.size())); //amount of internal resources
 	Vector<uint64_t> ofs_pos;
-	HashSet<String> used_unique_ids;
-
-	for (Ref<Resource> &r : saved_resources) {
-		if (r->is_built_in()) {
-			if (!r->get_scene_unique_id().is_empty()) {
-				if (used_unique_ids.has(r->get_scene_unique_id())) {
-					r->set_scene_unique_id("");
-				} else {
-					used_unique_ids.insert(r->get_scene_unique_id());
-				}
-			}
-		}
-	}
-
 	HashMap<Ref<Resource>, int> resource_map;
-	int res_index = 0;
-	for (Ref<Resource> &r : saved_resources) {
-		if (r->is_built_in()) {
-			if (r->get_scene_unique_id().is_empty()) {
-				String new_id;
+	{
+		GodotProfileExecutionZone("godot_resources", "BinaryResource::write_save_tables");
+		f->store_32(uint32_t(strings.size())); //string table size
+		for (int i = 0; i < strings.size(); i++) {
+			save_unicode_string(f, strings[i]);
+		}
 
-				while (true) {
-					new_id = _resource_get_class(r) + "_" + Resource::generate_scene_unique_id();
-					if (!used_unique_ids.has(new_id)) {
-						break;
+		// save external resource table
+		f->store_32(external_resources.size()); //amount of external resources
+		Vector<Ref<Resource>> save_order;
+		save_order.resize(external_resources.size());
+
+		for (const KeyValue<Ref<Resource>, int> &E : external_resources) {
+			save_order.write[E.value] = E.key;
+		}
+
+		for (int i = 0; i < save_order.size(); i++) {
+			save_unicode_string(f, save_order[i]->get_save_class());
+			String res_path = save_order[i]->get_path();
+			res_path = relative_paths ? local_path.path_to_file(res_path) : res_path;
+			save_unicode_string(f, res_path);
+			ResourceUID::ID ruid = ResourceSaver::get_resource_id_for_path(save_order[i]->get_path(), false);
+			f->store_64(uint64_t(ruid));
+		}
+		// save internal resource table
+		f->store_32(uint32_t(saved_resources.size())); //amount of internal resources
+		HashSet<String> used_unique_ids;
+
+		for (Ref<Resource> &r : saved_resources) {
+			if (r->is_built_in()) {
+				if (!r->get_scene_unique_id().is_empty()) {
+					if (used_unique_ids.has(r->get_scene_unique_id())) {
+						r->set_scene_unique_id("");
+					} else {
+						used_unique_ids.insert(r->get_scene_unique_id());
 					}
 				}
-
-				r->set_scene_unique_id(new_id);
-				used_unique_ids.insert(new_id);
 			}
-
-			save_unicode_string(f, "local://" + r->get_scene_unique_id());
-			if (takeover_paths) {
-				r->set_path(p_path + "::" + r->get_scene_unique_id(), true);
-			}
-#ifdef TOOLS_ENABLED
-			r->set_edited(false);
-#endif
-		} else {
-			save_unicode_string(f, r->get_path()); //actual external
 		}
-		ofs_pos.push_back(f->get_position());
-		f->store_64(0); //offset in 64 bits
-		resource_map[r] = res_index++;
+
+		int res_index = 0;
+		for (Ref<Resource> &r : saved_resources) {
+			if (r->is_built_in()) {
+				if (r->get_scene_unique_id().is_empty()) {
+					String new_id;
+
+					while (true) {
+						new_id = _resource_get_class(r) + "_" + Resource::generate_scene_unique_id();
+						if (!used_unique_ids.has(new_id)) {
+							break;
+						}
+					}
+
+					r->set_scene_unique_id(new_id);
+					used_unique_ids.insert(new_id);
+				}
+
+				save_unicode_string(f, "local://" + r->get_scene_unique_id());
+				if (takeover_paths) {
+					r->set_path(p_path + "::" + r->get_scene_unique_id(), true);
+				}
+#ifdef TOOLS_ENABLED
+				r->set_edited(false);
+#endif
+			} else {
+				save_unicode_string(f, r->get_path()); //actual external
+			}
+			ofs_pos.push_back(f->get_position());
+			f->store_64(0); //offset in 64 bits
+			resource_map[r] = res_index++;
+		}
 	}
 
 	Vector<uint64_t> ofs_table;
 
-	//now actually save the resources
-	for (const ResourceData &rd : resources) {
-		ofs_table.push_back(f->get_position());
-		save_unicode_string(f, rd.type);
-		f->store_32(uint32_t(rd.properties.size()));
+	{
+		GodotProfileExecutionZone("godot_resources", "BinaryResource::write_save_properties");
+		for (const ResourceData &rd : resources) {
+			ofs_table.push_back(f->get_position());
+			save_unicode_string(f, rd.type);
+			f->store_32(uint32_t(rd.properties.size()));
 
-		for (const Property &p : rd.properties) {
-			f->store_32(uint32_t(p.name_idx));
-			write_variant(f, p.value, resource_map, external_resources, string_map, p.pi);
+			for (const Property &p : rd.properties) {
+				f->store_32(uint32_t(p.name_idx));
+				write_variant(f, p.value, resource_map, external_resources, string_map);
+			}
 		}
 	}
 
-	for (int i = 0; i < ofs_table.size(); i++) {
-		f->seek(ofs_pos[i]);
-		f->store_64(ofs_table[i]);
+	{
+		GodotProfileExecutionZone("godot_resources", "BinaryResource::backpatch_save_offsets");
+		for (int i = 0; i < ofs_table.size(); i++) {
+			f->seek(ofs_pos[i]);
+			f->store_64(ofs_table[i]);
+		}
+		f->seek_end();
+		f->store_buffer((const uint8_t *)"RSRC", 4); //magic at end
 	}
-
-	f->seek_end();
-
-	f->store_buffer((const uint8_t *)"RSRC", 4); //magic at end
 
 	if (f->get_error() != OK && f->get_error() != ERR_FILE_EOF) {
 		return ERR_CANT_CREATE;

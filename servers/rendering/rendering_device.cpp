@@ -37,6 +37,7 @@
 #include "core/io/file_access.h"
 #include "core/object/class_db.h"
 #include "core/os/os.h"
+#include "core/profiling/execution_detail_profile.h"
 #include "core/profiling/profiling.h"
 #include "core/templates/fixed_vector.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
@@ -920,6 +921,7 @@ RenderingDevice::Buffer *RenderingDevice::_get_buffer_from_owner(RID p_buffer) {
 }
 
 Error RenderingDevice::_buffer_initialize(Buffer *p_buffer, Span<uint8_t> p_data, uint32_t p_required_align) {
+	GodotProfileExecutionBytes("godot_uploads", "RenderingDevice::initialize_buffer/CPU_upload_submission", p_data.size());
 	if (p_buffer->alloc_type == RDD::MEMORY_ALLOCATION_TYPE_GPU_MAPPABLE) {
 		// Copy directly to the buffer if available.
 		uint8_t *data_ptr = driver->buffer_map(p_buffer->driver_id);
@@ -1156,6 +1158,7 @@ Error RenderingDevice::buffer_copy(RID p_src_buffer, RID p_dst_buffer, uint32_t 
 }
 
 Error RenderingDevice::_buffer_update(Buffer *p_buffer, RID p_buffer_id, uint32_t p_offset, uint32_t p_size, const void *p_data) {
+	GodotProfileExecutionBytes("godot_uploads", "RenderingDevice::update_buffer/CPU_upload_submission", p_size);
 	copy_bytes_count += p_size;
 
 	if (p_buffer->usage.has_flag(RDD::BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT)) {
@@ -1609,6 +1612,7 @@ RID RenderingDevice::texture_buffer_create(uint32_t p_size_elements, DataFormat 
 /*****************/
 
 RID RenderingDevice::texture_create(const TextureFormat &p_format, const TextureView &p_view, const Vector<Vector<uint8_t>> &p_data) {
+	GodotProfileExecutionZone("godot_uploads", "RenderingDevice::create_texture/CPU_upload_submission");
 	// Some adjustments will happen.
 	TextureFormat format = p_format;
 
@@ -2312,6 +2316,7 @@ Error RenderingDevice::_texture_initialize(RID p_texture, uint32_t p_layer, cons
 }
 
 Error RenderingDevice::texture_update(RID p_texture, uint32_t p_layer, const Vector<uint8_t> &p_data) {
+	GodotProfileExecutionBytes("godot_uploads", "RenderingDevice::update_texture/CPU_upload_submission", p_data.size());
 	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
 
 	ERR_FAIL_COND_V_MSG(draw_list.active, ERR_INVALID_PARAMETER, "Updating textures is forbidden during creation of a draw list.");
@@ -8349,6 +8354,59 @@ void RenderingDevice::_begin_frame(bool p_presented) {
 		driver->command_timestamp_query_pool_reset(frames[frame].command_buffer, frames[frame].timestamp_pool, frames[frame].timestamp_count);
 		SWAP(frames[frame].timestamp_names, frames[frame].timestamp_result_names);
 		SWAP(frames[frame].timestamp_cpu_values, frames[frame].timestamp_cpu_result_values);
+#ifdef GODOT_USE_PERFETTO
+		const Frame &resolved = frames[frame];
+		if (resolved.profiling_submission_id != 0 && resolved.profiling_capture_generation == godot_perfetto_capture_generation()
+				&& TRACE_EVENT_CATEGORY_ENABLED("godot_gpu")) {
+			int begin = -1;
+			for (uint32_t index = 0; index < resolved.timestamp_count; index++) {
+				if (resolved.timestamp_result_names[index] == "Samp Render Begin") {
+					begin = int(index);
+				} else if (begin >= 0 && resolved.timestamp_result_names[index] == "Samp Render End") {
+					const uint64_t begin_ns = driver->timestamp_query_result_to_time(resolved.timestamp_result_values[begin]);
+					const uint64_t end_ns = driver->timestamp_query_result_to_time(resolved.timestamp_result_values[index]);
+					if (end_ns >= begin_ns && begin_ns > 0) {
+						TRACE_EVENT_INSTANT("godot_gpu", "Resolved GPU frame", "render_submission_id", resolved.profiling_submission_id,
+								"capture_generation", resolved.profiling_capture_generation,
+								"gpu_duration_ns", end_ns - begin_ns, "gpu_begin_ns", begin_ns, "gpu_end_ns", end_ns);
+					}
+					break;
+				}
+			}
+			if (TRACE_EVENT_CATEGORY_ENABLED("godot_gpu_passes")) {
+				uint32_t invalid = 0;
+				for (uint32_t ordinal = 0; ordinal < resolved.profile_passes.size(); ordinal++) {
+					const Frame::ProfilePass &pass = resolved.profile_passes[ordinal];
+					if (pass.end <= pass.begin || pass.end >= resolved.timestamp_count) {
+						invalid++;
+						continue;
+					}
+					const uint64_t begin_ns = driver->timestamp_query_result_to_time(resolved.timestamp_result_values[pass.begin]);
+					const uint64_t end_ns = driver->timestamp_query_result_to_time(resolved.timestamp_result_values[pass.end]);
+					if (begin_ns == 0 || end_ns < begin_ns) {
+						invalid++;
+						continue;
+					}
+					TRACE_EVENT_INSTANT("godot_gpu_passes", "Resolved GPU pass",
+							"capture_generation", resolved.profiling_capture_generation,
+							"render_submission_id", resolved.profiling_submission_id, "pass", pass.name,
+							"ordinal", ordinal, "viewport_rid", pass.viewport_id, "probe_rid", pass.probe_id,
+							"probe_step", pass.probe_step, "gpu_duration_ns", end_ns - begin_ns);
+				}
+				TRACE_EVENT_INSTANT("godot_gpu_passes", "GPU pass coverage",
+						"capture_generation", resolved.profiling_capture_generation,
+						"render_submission_id", resolved.profiling_submission_id,
+						"recorded", resolved.profile_passes.size(), "invalid", invalid,
+						"dropped", resolved.profile_passes_dropped);
+			}
+		}
+		frames[frame].profile_passes.clear();
+		frames[frame].profile_passes_dropped = 0;
+		frames[frame].profile_passes_open = 0;
+		frames[frame].profile_viewport_id = 0;
+		frames[frame].profiling_submission_id = 0;
+		frames[frame].profiling_capture_generation = 0;
+#endif
 	}
 
 	frames[frame].timestamp_result_count = frames[frame].timestamp_count;
@@ -8968,6 +9026,66 @@ void RenderingDevice::_free_rids(T &p_owner, const char *p_type) {
 	}
 }
 
+#ifdef GODOT_USE_PERFETTO
+RenderingDevice::ProfileGpuPass::ProfileGpuPass(const char *p_name, RID p_viewport, RID p_probe, int p_probe_step) {
+	if (!p_name || !TRACE_EVENT_CATEGORY_ENABLED("godot_gpu_passes")) {
+		return;
+	}
+	device = RenderingDevice::get_singleton();
+	if (!device) {
+		return;
+	}
+	frame_index = device->frame;
+	Frame &current = device->frames[frame_index];
+	if (current.profiling_submission_id == 0 || current.profiling_submission_id != godot_profile_render_submission()
+			|| current.profiling_capture_generation != godot_perfetto_capture_generation()) {
+		device = nullptr;
+		return;
+	}
+
+	previous_viewport_id = current.profile_viewport_id;
+	if (p_viewport.is_valid()) {
+		current.profile_viewport_id = p_viewport.get_id();
+	}
+	// Leave room for all open scopes, the matching end, and the render end marker.
+	constexpr uint32_t max_passes_per_submission = 48;
+	if (current.profile_passes.size() >= max_passes_per_submission
+			|| current.timestamp_count + current.profile_passes_open + 3 > device->max_timestamp_query_elements) {
+		current.profile_passes_dropped++;
+		return;
+	}
+	const uint32_t begin = current.timestamp_count;
+	device->capture_timestamp("Samp Pass Begin");
+	if (current.timestamp_count == begin) {
+		current.profile_passes_dropped++;
+		return;
+	}
+	entry_index = current.profile_passes.size();
+	current.profile_passes.push_back({ p_name, current.profile_viewport_id, p_probe.get_id(), p_probe_step, begin, 0 });
+	current.profile_passes_open++;
+}
+
+RenderingDevice::ProfileGpuPass::~ProfileGpuPass() {
+	if (!device || device->frame != frame_index) {
+		return;
+	}
+	Frame &current = device->frames[frame_index];
+	current.profile_viewport_id = previous_viewport_id;
+	if (entry_index == UINT32_MAX || entry_index >= current.profile_passes.size()) {
+		return;
+	}
+	current.profile_passes_open--;
+	if (current.timestamp_count + current.profile_passes_open + 2 > device->max_timestamp_query_elements) {
+		return;
+	}
+	const uint32_t end = current.timestamp_count;
+	device->capture_timestamp("Samp Pass End");
+	if (current.timestamp_count != end) {
+		current.profile_passes[entry_index].end = end;
+	}
+}
+#endif
+
 void RenderingDevice::capture_timestamp(const String &p_name) {
 	ERR_RENDER_THREAD_GUARD();
 
@@ -8980,6 +9098,12 @@ void RenderingDevice::capture_timestamp(const String &p_name) {
 
 	frames[frame].timestamp_names[frames[frame].timestamp_count] = p_name;
 	frames[frame].timestamp_cpu_values[frames[frame].timestamp_count] = OS::get_singleton()->get_ticks_usec();
+#ifdef GODOT_USE_PERFETTO
+	if (p_name == "Samp Render Begin") {
+		frames[frame].profiling_submission_id = godot_profile_render_submission();
+		frames[frame].profiling_capture_generation = godot_perfetto_capture_generation();
+	}
+#endif
 	frames[frame].timestamp_count++;
 }
 

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Collections;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
+using System.Threading;
 using Godot.NativeInterop;
 using System.Diagnostics;
 
@@ -24,6 +25,7 @@ namespace Godot.Collections
     {
         internal godot_dictionary.movable NativeValue;
 
+        private int _disposed;
         private WeakReference<IDisposable>? _weakReferenceToSelf;
 
         /// <summary>
@@ -63,8 +65,13 @@ namespace Godot.Collections
 
         public void Dispose(bool disposing)
         {
-            // Always dispose `NativeValue` even if disposing is true
-            NativeValue.DangerousSelfRef.Dispose();
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                return;
+
+            // Keep the owned value on the stack during the native destructor call.
+            godot_dictionary native = (godot_dictionary)NativeValue;
+            NativeValue = default;
+            native.Dispose();
 
             if (_weakReferenceToSelf != null)
             {
@@ -199,8 +206,11 @@ namespace Godot.Collections
             {
                 var self = (godot_dictionary)NativeValue;
 
-                if (NativeFuncs.godotsharp_dictionary_try_get_value(ref self,
-                        (godot_variant)key.NativeVar, out godot_variant value).ToBool())
+                bool found = NativeFuncs.godotsharp_dictionary_try_get_value(ref self,
+                    (godot_variant)key.NativeVar, out godot_variant value).ToBool();
+                key.KeepAlive();
+                GC.KeepAlive(this);
+                if (found)
                 {
                     return Variant.CreateTakingOwnershipOfDisposableValue(value);
                 }
@@ -216,6 +226,9 @@ namespace Godot.Collections
                 var self = (godot_dictionary)NativeValue;
                 NativeFuncs.godotsharp_dictionary_set_value(ref self,
                     (godot_variant)key.NativeVar, (godot_variant)value.NativeVar);
+                key.KeepAlive();
+                value.KeepAlive();
+                GC.KeepAlive(this);
             }
         }
 
@@ -243,6 +256,9 @@ namespace Godot.Collections
 
             godot_variant variantValue = (godot_variant)value.NativeVar;
             NativeFuncs.godotsharp_dictionary_add(ref self, variantKey, variantValue);
+            key.KeepAlive();
+            value.KeepAlive();
+            GC.KeepAlive(this);
         }
 
         void ICollection<KeyValuePair<Variant, Variant>>.Add(KeyValuePair<Variant, Variant> item)
@@ -270,7 +286,10 @@ namespace Godot.Collections
         public bool ContainsKey(Variant key)
         {
             var self = (godot_dictionary)NativeValue;
-            return NativeFuncs.godotsharp_dictionary_contains_key(ref self, (godot_variant)key.NativeVar).ToBool();
+            bool found = NativeFuncs.godotsharp_dictionary_contains_key(ref self, (godot_variant)key.NativeVar).ToBool();
+            key.KeepAlive();
+            GC.KeepAlive(this);
+            return found;
         }
 
         bool ICollection<KeyValuePair<Variant, Variant>>.Contains(KeyValuePair<Variant, Variant> item)
@@ -279,6 +298,8 @@ namespace Godot.Collections
             var self = (godot_dictionary)NativeValue;
             bool found = NativeFuncs.godotsharp_dictionary_try_get_value(ref self,
                 variantKey, out godot_variant retValue).ToBool();
+            item.Key.KeepAlive();
+            GC.KeepAlive(this);
 
             using (retValue)
             {
@@ -286,7 +307,9 @@ namespace Godot.Collections
                     return false;
 
                 godot_variant variantValue = (godot_variant)item.Value.NativeVar;
-                return NativeFuncs.godotsharp_variant_equals(variantValue, retValue).ToBool();
+                bool matches = NativeFuncs.godotsharp_variant_equals(variantValue, retValue).ToBool();
+                item.Value.KeepAlive();
+                return matches;
             }
         }
 
@@ -302,7 +325,10 @@ namespace Godot.Collections
             ThrowIfReadOnly();
 
             var self = (godot_dictionary)NativeValue;
-            return NativeFuncs.godotsharp_dictionary_remove_key(ref self, (godot_variant)key.NativeVar).ToBool();
+            bool removed = NativeFuncs.godotsharp_dictionary_remove_key(ref self, (godot_variant)key.NativeVar).ToBool();
+            key.KeepAlive();
+            GC.KeepAlive(this);
+            return removed;
         }
 
         bool ICollection<KeyValuePair<Variant, Variant>>.Remove(KeyValuePair<Variant, Variant> item)
@@ -313,6 +339,8 @@ namespace Godot.Collections
             var self = (godot_dictionary)NativeValue;
             bool found = NativeFuncs.godotsharp_dictionary_try_get_value(ref self,
                 variantKey, out godot_variant retValue).ToBool();
+            item.Key.KeepAlive();
+            GC.KeepAlive(this);
 
             using (retValue)
             {
@@ -320,13 +348,12 @@ namespace Godot.Collections
                     return false;
 
                 godot_variant variantValue = (godot_variant)item.Value.NativeVar;
-                if (NativeFuncs.godotsharp_variant_equals(variantValue, retValue).ToBool())
-                {
-                    return NativeFuncs.godotsharp_dictionary_remove_key(
-                        ref self, variantKey).ToBool();
-                }
-
-                return false;
+                bool matches = NativeFuncs.godotsharp_variant_equals(variantValue, retValue).ToBool();
+                bool removed = matches && NativeFuncs.godotsharp_dictionary_remove_key(ref self, variantKey).ToBool();
+                item.Key.KeepAlive();
+                item.Value.KeepAlive();
+                GC.KeepAlive(this);
+                return removed;
             }
         }
 
@@ -380,6 +407,8 @@ namespace Godot.Collections
             var self = (godot_dictionary)NativeValue;
             bool found = NativeFuncs.godotsharp_dictionary_try_get_value(ref self,
                 (godot_variant)key.NativeVar, out godot_variant retValue).ToBool();
+            key.KeepAlive();
+            GC.KeepAlive(this);
 
             value = found ? Variant.CreateTakingOwnershipOfDisposableValue(retValue) : default;
 

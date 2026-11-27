@@ -344,20 +344,51 @@ WorkerThreadPool::TaskID WorkerThreadPool::add_native_task(void (*p_func)(void *
 	return _add_task(Callable(), p_func, p_userdata, nullptr, p_high_priority, p_description);
 }
 
+void WorkerThreadPool::add_native_tasks(void (*p_func)(void *), Span<NativeTaskSubmission> p_submissions, bool p_high_priority, const String &p_description) {
+	if (p_submissions.is_empty()) {
+		return;
+	}
+	ERR_FAIL_COND(p_submissions.size() > UINT32_MAX);
+	const uint32_t count = p_submissions.size();
+	constexpr uint32_t inline_capacity = 32;
+	Task *inline_tasks[inline_capacity];
+	LocalVector<Task *> extra_tasks;
+	Task **pending = inline_tasks;
+	if (count > inline_capacity) {
+		extra_tasks.resize_uninitialized(count);
+		pending = extra_tasks.ptr();
+	}
+
+	MutexLock<BinaryMutex> lock(task_mutex);
+	for (uint32_t i = 0; i < count; i++) {
+		const NativeTaskSubmission &submission = p_submissions.ptr()[i];
+		Task *task = _allocate_task_locked(p_description);
+		task->native_func = p_func;
+		task->native_func_userdata = submission.userdata;
+		*submission.task_id = task->self;
+		pending[i] = task;
+	}
+	_post_tasks(pending, count, p_high_priority, lock, false);
+}
+
+WorkerThreadPool::Task *WorkerThreadPool::_allocate_task_locked(const String &p_description) {
+	Task *task = task_allocator.alloc();
+	task->self = last_task++;
+	task->description = p_description;
+	tasks.insert(task->self, task);
+	return task;
+}
+
 WorkerThreadPool::TaskID WorkerThreadPool::_add_task(const Callable &p_callable, void (*p_func)(void *), void *p_userdata, BaseTemplateUserdata *p_template_userdata, bool p_high_priority, const String &p_description, bool p_pump_task) {
 	MutexLock<BinaryMutex> lock(task_mutex);
 
-	// Get a free task
-	Task *task = task_allocator.alloc();
-	TaskID id = last_task++;
-	task->self = id;
+	Task *task = _allocate_task_locked(p_description);
+	const TaskID id = task->self;
 	task->callable = p_callable;
 	task->native_func = p_func;
 	task->native_func_userdata = p_userdata;
-	task->description = p_description;
 	task->template_userdata = p_template_userdata;
 	task->is_pump_task = p_pump_task;
-	tasks.insert(id, task);
 
 #ifdef THREADS_ENABLED
 	if (p_pump_task) {

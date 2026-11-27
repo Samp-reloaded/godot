@@ -43,6 +43,7 @@
 #include "core/os/condition_variable.h"
 #include "core/os/os.h"
 #include "core/os/safe_binary_mutex.h"
+#include "core/profiling/execution_detail_profile.h"
 #include "core/string/print_string.h"
 #include "core/string/translation_server.h"
 #include "core/templates/rb_set.h"
@@ -273,6 +274,7 @@ ResourceLoader::LoadToken::~LoadToken() {
 }
 
 Ref<Resource> ResourceLoader::_load(const String &p_path, const String &p_original_path, const String &p_type_hint, CacheMode p_cache_mode, Error *r_error, bool p_use_sub_threads, float *r_progress) {
+	GodotProfileExecutionZone("godot_resources", "ResourceLoader::format_resolve_and_load");
 	const String &original_path = p_original_path.is_empty() ? p_path : p_original_path;
 	load_nesting++;
 
@@ -336,6 +338,13 @@ Ref<Resource> ResourceLoader::_load(const String &p_path, const String &p_origin
 // The load task token must be manually re-referenced before this is called, which includes threaded runs.
 void ResourceLoader::_run_load_task(void *p_userdata) {
 	ThreadLoadTask &load_task = *(ThreadLoadTask *)p_userdata;
+#ifdef GODOT_USE_PERFETTO
+	const bool capture_operation = load_task.profiling_operation_id != 0
+			&& load_task.profiling_capture_generation == godot_perfetto_capture_generation();
+	const uint64_t operation_id = capture_operation ? load_task.profiling_operation_id : 0;
+	const uint64_t parent_id = capture_operation ? load_task.profiling_parent_operation_id : 0;
+	TRACE_EVENT("godot_resources", "ResourceLoader::run_load_task", "operation_id", operation_id, "parent_operation_id", parent_id);
+#endif
 	int thread_index = WorkerThreadPool::get_singleton()->get_thread_index();
 	String thread_waiting_on_backup;
 
@@ -366,6 +375,7 @@ void ResourceLoader::_run_load_task(void *p_userdata) {
 	curr_load_task = &load_task;
 
 	if (wait) {
+		GodotProfileExecutionZone("godot_resources", "ResourceLoader::dependency_wait_or_steal");
 		// There are a couple of reasons why we got here:
 		// 1) We re-started the task in _load_complete_inner but we also
 		//    got started via the original task in the WorkerThreadPool
@@ -474,7 +484,10 @@ void ResourceLoader::_run_load_task(void *p_userdata) {
 				// If we yield we give the WTP a free thread to solve the problem.
 				int load_nesting_backup = load_nesting;
 				load_nesting = 0;
-				WorkerThreadPool::get_singleton()->yield();
+				{
+					GodotProfileExecutionZone("godot_resources", "ResourceLoader::yield_for_dependency");
+					WorkerThreadPool::get_singleton()->yield();
+				}
 				DEV_ASSERT(load_nesting == 0);
 				load_nesting = load_nesting_backup;
 
@@ -483,6 +496,7 @@ void ResourceLoader::_run_load_task(void *p_userdata) {
 				status = load_task.status;
 				thread_load_mutex.unlock();
 			} else if (wait) {
+				GodotProfileExecutionZone("godot_resources", "ResourceLoader::poll_dependency_progress");
 				// Forward progress is being made, just wait for task completion.
 				// If we are not currently blocked more dependencies might block later,
 				// so we cannot yield or wait on a task.
@@ -521,6 +535,11 @@ void ResourceLoader::_run_load_task(void *p_userdata) {
 	}
 
 	// Thread-safe either if it's the current thread or a brand new one.
+#ifdef GODOT_USE_PERFETTO
+	TRACE_EVENT("godot_resources", "ResourceLoader::execute_load", "operation_id", operation_id,
+			"parent_operation_id", parent_id, "queue_age_us",
+			capture_operation ? OS::get_singleton()->get_ticks_usec() - load_task.profiling_admitted_usec : 0);
+#endif
 	CallQueue *own_mq_override = nullptr;
 	if (load_nesting == 0) {
 		if (!Thread::is_main_thread()) {
@@ -559,6 +578,7 @@ void ResourceLoader::_run_load_task(void *p_userdata) {
 	bool ignoring = load_task.cache_mode == CACHE_MODE_IGNORE || load_task.cache_mode == CACHE_MODE_IGNORE_DEEP;
 	bool replacing = load_task.cache_mode == CACHE_MODE_REPLACE || load_task.cache_mode == CACHE_MODE_REPLACE_DEEP;
 	if (load_task.resource.is_valid()) {
+		GodotProfileExecutionZone("godot_resources", "ResourceLoader::cache_admit_and_finalize");
 		// From now on, no critical section needed as no one will write to the task anymore.
 		// Moreover, the mutex being unlocked is a requirement if some of the calls below
 		// that set the resource up invoke code that in turn requests resource loading.
@@ -566,10 +586,15 @@ void ResourceLoader::_run_load_task(void *p_userdata) {
 		thread_load_mutex_held = false;
 
 		if (!ignoring) {
-			ResourceCache::lock.lock(); // Check and operations must happen atomically.
+			GodotProfileExecutionZone("godot_resources", "ResourceLoader::cache_admit");
+			{
+				GodotProfileExecutionZone("godot_resources", "ResourceLoader::acquire_cache_lock");
+				ResourceCache::lock.lock(); // Check and operations must happen atomically.
+			}
 			bool pending_unlock = true;
 			Ref<Resource> old_res = ResourceCache::get_ref(load_task.local_path);
 			if (was_finished) {
+				GodotProfileExecutionZone("godot_resources", "ResourceLoader::wait_for_cache_registration");
 				// If another thread already finished the entire load wait for it to complete
 				// cache registration, then use their instance.
 				while (!old_res.is_valid()) {
@@ -588,6 +613,7 @@ void ResourceLoader::_run_load_task(void *p_userdata) {
 					ResourceCache::lock.unlock();
 					pending_unlock = false;
 					if (replacing) {
+						GodotProfileExecutionZone("godot_resources", "ResourceLoader::cache_replace_copy");
 						old_res->copy_from(load_task.resource);
 					}
 					load_task.resource = old_res;
@@ -652,6 +678,10 @@ void ResourceLoader::_run_load_task(void *p_userdata) {
 	} else {
 		load_task.status = THREAD_LOAD_LOADED;
 	}
+#ifdef GODOT_USE_PERFETTO
+	TRACE_EVENT_INSTANT("godot_resources", "ResourceLoader::terminal", "operation_id", operation_id,
+			"parent_operation_id", parent_id, "error", int(load_task.error));
+#endif
 
 	if (load_task.cond_var && load_task.need_wait) {
 		load_task.cond_var->notify_all();
@@ -687,6 +717,7 @@ void ResourceLoader::_run_load_task(void *p_userdata) {
 }
 
 String ResourceLoader::_validate_local_path(const String &p_path) {
+	GodotProfileExecutionZone("godot_resources", "ResourceLoader::resolve_local_path");
 	ResourceUID::ID uid = ResourceUID::get_singleton()->text_to_id(p_path);
 	if (uid != ResourceUID::INVALID_ID) {
 		return ResourceUID::get_singleton()->get_id_path(uid);
@@ -698,6 +729,7 @@ String ResourceLoader::_validate_local_path(const String &p_path) {
 }
 
 Error ResourceLoader::load_threaded_request(const String &p_path, const String &p_type_hint, bool p_use_sub_threads, CacheMode p_cache_mode) {
+	GodotProfileExecutionZone("godot_resources", "ResourceLoader::threaded_request");
 	Ref<ResourceLoader::LoadToken> token = _load_start(p_path, p_type_hint, p_use_sub_threads ? LOAD_THREAD_DISTRIBUTE : LOAD_THREAD_SPAWN_SINGLE, p_cache_mode, true);
 	return token.is_valid() ? OK : FAILED;
 }
@@ -723,6 +755,7 @@ void ResourceLoader::_load_threaded_request_setup_user_token(LoadToken *p_token,
 }
 
 Ref<Resource> ResourceLoader::load(const String &p_path, const String &p_type_hint, CacheMode p_cache_mode, Error *r_error) {
+	GodotProfileExecutionZone("godot_resources", "ResourceLoader::load");
 	if (r_error) {
 		*r_error = OK;
 	}
@@ -748,6 +781,8 @@ Ref<Resource> ResourceLoader::load(const String &p_path, const String &p_type_hi
 }
 
 Ref<ResourceLoader::LoadToken> ResourceLoader::_load_start(const String &p_path, const String &p_type_hint, LoadThreadMode p_thread_mode, CacheMode p_cache_mode, bool p_for_user) {
+	GodotProfileExecutionZone("godot_resources", "ResourceLoader::request_start");
+	GodotProfileExecutionDetail(GodotExecutionDetailKind::IO, "Resource request path", p_path.left(2048).utf8());
 	String local_path = _validate_local_path(p_path);
 	ERR_FAIL_COND_V(local_path.is_empty(), Ref<ResourceLoader::LoadToken>());
 
@@ -762,13 +797,23 @@ Ref<ResourceLoader::LoadToken> ResourceLoader::_load_start(const String &p_path,
 		if (p_for_user) {
 			LoadToken *existing_token = _load_threaded_request_reuse_user_token(p_path);
 			if (existing_token) {
+#ifdef GODOT_USE_PERFETTO
+				TRACE_EVENT_INSTANT("godot_resources", "ResourceLoader::reuse_user_token");
+#endif
 				return Ref<LoadToken>(existing_token);
 			}
 		}
 
 		if (!ignoring_cache && thread_load_tasks.has(local_path)) {
+			GodotProfileExecutionZone("godot_resources", "ResourceLoader::inflight_cache_reuse");
 			load_token = Ref<LoadToken>(thread_load_tasks[local_path].load_token);
 			if (load_token.is_valid()) {
+#ifdef GODOT_USE_PERFETTO
+				const ThreadLoadTask &source = thread_load_tasks[local_path];
+				TRACE_EVENT_INSTANT("godot_resources", "ResourceLoader::coalesced_request", "operation_id",
+						source.profiling_capture_generation == godot_perfetto_capture_generation() ? source.profiling_operation_id : 0,
+						"parent_operation_id", curr_load_task && curr_load_task->profiling_capture_generation == godot_perfetto_capture_generation() ? curr_load_task->profiling_operation_id : 0);
+#endif
 				if (p_for_user) {
 					// Load task exists, with no user tokens at the moment.
 					// Let's "attach" to it.
@@ -798,8 +843,12 @@ Ref<ResourceLoader::LoadToken> ResourceLoader::_load_start(const String &p_path,
 			load_task.cache_mode = p_cache_mode;
 			load_task.use_sub_threads = p_thread_mode == LOAD_THREAD_DISTRIBUTE;
 			if (p_cache_mode == CACHE_MODE_REUSE) {
+				GodotProfileExecutionZone("godot_resources", "ResourceLoader::cache_lookup");
 				Ref<Resource> existing = ResourceCache::get_ref(local_path);
 				if (existing.is_valid()) {
+#ifdef GODOT_USE_PERFETTO
+					TRACE_EVENT_INSTANT("godot_resources", "ResourceLoader::memory_cache_hit");
+#endif
 					//referencing is fine
 					load_task.resource = existing;
 					load_task.status = THREAD_LOAD_LOADED;
@@ -815,6 +864,18 @@ Ref<ResourceLoader::LoadToken> ResourceLoader::_load_start(const String &p_path,
 				load_task.parent_task = curr_load_task;
 				curr_load_task->sub_tasks.insert(load_task.local_path);
 			}
+#ifdef GODOT_USE_PERFETTO
+			if (TRACE_EVENT_CATEGORY_ENABLED("godot_resources")) {
+				load_task.profiling_capture_generation = godot_perfetto_capture_generation();
+				load_task.profiling_operation_id = godot_profile_next_operation_id();
+				const GodotExecutionContextIds context_ids = godot_execution_context_get();
+				load_task.profiling_parent_operation_id = curr_load_task && curr_load_task->profiling_capture_generation == load_task.profiling_capture_generation
+						? curr_load_task->profiling_operation_id : context_ids.operation_id;
+				load_task.profiling_admitted_usec = OS::get_singleton()->get_ticks_usec();
+				TRACE_EVENT_INSTANT("godot_resources", "ResourceLoader::admit", "operation_id", load_task.profiling_operation_id,
+						"parent_operation_id", load_task.profiling_parent_operation_id, "cache_mode", int(p_cache_mode), "thread_mode", int(p_thread_mode));
+			}
+#endif
 
 			// If we want to ignore cache, but there's another task loading it, we can't add this one to the map.
 			must_not_register = ignoring_cache && thread_load_tasks.has(local_path);
@@ -854,8 +915,8 @@ Ref<ResourceLoader::LoadToken> ResourceLoader::_load_start(const String &p_path,
 }
 
 float ResourceLoader::_dependency_get_progress(const String &p_path) {
-	if (thread_load_tasks.has(p_path)) {
-		ThreadLoadTask &load_task = thread_load_tasks[p_path];
+	if (ThreadLoadTask *task = thread_load_tasks.getptr(p_path)) {
+		ThreadLoadTask &load_task = *task;
 		if (load_task.in_progress_check) {
 			// Given the fact that any resource loaded when an outer stack frame is
 			// loading another one is considered a dependency of it, for progress
@@ -885,25 +946,25 @@ float ResourceLoader::_dependency_get_progress(const String &p_path) {
 }
 
 ResourceLoader::ThreadLoadStatus ResourceLoader::load_threaded_get_status(const String &p_path, float *r_progress) {
+	GodotProfileExecutionZone("godot_resources", "ResourceLoader::threaded_status");
 	bool ensure_progress = false;
 	ThreadLoadStatus status = THREAD_LOAD_IN_PROGRESS;
 	{
 		MutexLock thread_load_lock(thread_load_mutex);
 
-		if (!user_load_tokens.has(p_path)) {
+		LoadToken **entry = user_load_tokens.getptr(p_path);
+		if (!entry) {
 			print_verbose("load_threaded_get_status(): No threaded load for resource path '" + p_path + "' has been initiated or its result has already been collected.");
 			return THREAD_LOAD_INVALID_RESOURCE;
 		}
 
-		String local_path = _validate_local_path(p_path);
-		LoadToken *load_token = user_load_tokens[p_path];
-		ThreadLoadTask *load_task_ptr;
-
-		if (load_token->task_if_unregistered) {
-			load_task_ptr = load_token->task_if_unregistered;
-		} else {
-			ERR_FAIL_COND_V_MSG(!thread_load_tasks.has(local_path), THREAD_LOAD_INVALID_RESOURCE, "Bug in ResourceLoader logic, please report.");
-			load_task_ptr = &thread_load_tasks[local_path];
+		LoadToken *load_token = *entry;
+		// Keep the task identity that was resolved when the request was admitted.
+		const String &local_path = load_token->local_path;
+		ThreadLoadTask *load_task_ptr = load_token->task_if_unregistered;
+		if (!load_task_ptr) {
+			load_task_ptr = thread_load_tasks.getptr(local_path);
+			ERR_FAIL_NULL_V_MSG(load_task_ptr, THREAD_LOAD_INVALID_RESOURCE, "Bug in ResourceLoader logic, please report.");
 		}
 
 		status = load_task_ptr->status;
@@ -930,6 +991,7 @@ ResourceLoader::ThreadLoadStatus ResourceLoader::load_threaded_get_status(const 
 }
 
 Ref<Resource> ResourceLoader::load_threaded_get(const String &p_path, Error *r_error) {
+	GodotProfileExecutionZone("godot_resources", "ResourceLoader::threaded_get");
 	if (r_error) {
 		*r_error = OK;
 	}
@@ -968,10 +1030,15 @@ Ref<Resource> ResourceLoader::load_threaded_get(const String &p_path, Error *r_e
 			}
 
 			while (load_task_ptr->status == THREAD_LOAD_IN_PROGRESS) {
+				GodotProfileExecutionZone("godot_resources", "ResourceLoader::main_thread_load_progress");
 				thread_load_lock.temp_unlock();
 				bool exit = !_ensure_load_progress();
-				OS::get_singleton()->delay_usec(1000);
+				{
+					GodotProfileExecutionZone("godot_resources", "ResourceLoader::main_thread_poll_delay");
+					OS::get_singleton()->delay_usec(1000);
+				}
 				if (MessageQueue::get_singleton()) {
+					GodotProfileExecutionZone("godot_resources", "ResourceLoader::flush_main_load_callbacks");
 					MessageQueue::get_singleton()->flush();
 				}
 
@@ -1026,6 +1093,7 @@ void ResourceLoader::notify_dependency_error(const String &p_path, const String 
 }
 
 Ref<Resource> ResourceLoader::_load_complete_inner(LoadToken &p_load_token, Error *r_error, MutexLock<SafeBinaryMutex<BINARY_MUTEX_TAG>> &p_thread_load_lock) {
+	GodotProfileExecutionZone("godot_resources", "ResourceLoader::await_and_complete");
 	if (r_error) {
 		*r_error = OK;
 	}
@@ -1058,6 +1126,7 @@ Ref<Resource> ResourceLoader::_load_complete_inner(LoadToken &p_load_token, Erro
 
 			bool loader_is_wtp = load_task.task_id != 0;
 			if (loader_is_wtp) {
+				GodotProfileExecutionZone("godot_resources", "ResourceLoader::complete_worker_dependency");
 				// Loading thread is in the worker pool.
 				p_thread_load_lock.temp_unlock();
 
@@ -1083,7 +1152,10 @@ Ref<Resource> ResourceLoader::_load_complete_inner(LoadToken &p_load_token, Erro
 				}
 				load_task.awaiters_count++;
 				do {
-					load_task.cond_var->wait(p_thread_load_lock);
+					{
+						GodotProfileExecutionZone("godot_resources", "ResourceLoader::wait_on_load_condition");
+						load_task.cond_var->wait(p_thread_load_lock);
+					}
 					DEV_ASSERT(thread_load_tasks.has(p_load_token.local_path) && p_load_token.get_reference_count());
 				} while (load_task.need_wait);
 				load_task.awaiters_count--;
@@ -1124,6 +1196,7 @@ Ref<Resource> ResourceLoader::_load_complete_inner(LoadToken &p_load_token, Erro
 
 			// A leaf task being awaited => Propagate the resource changed connections.
 			if (Thread::is_main_thread()) {
+				GodotProfileExecutionZone("godot_resources", "ResourceLoader::connect_loaded_resource_signals");
 				// On the main thread it's safe to migrate the connections to the standard signal mechanism.
 				for (const ThreadLoadTask::ResourceChangedConnection &rcc : load_task_ptr->resource_changed_connections) {
 					if (rcc.callable.is_valid()) {
@@ -1141,7 +1214,10 @@ Ref<Resource> ResourceLoader::_load_complete_inner(LoadToken &p_load_token, Erro
 					if (!import_thread) { // Main thread is blocked by initial resource reimport, do not wait.
 						CoreBind::Semaphore done;
 						MessageQueue::get_main_singleton()->push_callable(callable_mp(&done, &CoreBind::Semaphore::post).bind(1));
-						done.wait();
+						{
+							GodotProfileExecutionZone("godot_resources", "ResourceLoader::wait_for_main_signal_connections");
+							done.wait();
+						}
 					}
 				}
 			}
@@ -1160,7 +1236,10 @@ bool ResourceLoader::_ensure_load_progress() {
 	if (OS::get_singleton()->is_separate_thread_rendering_enabled()) {
 		return false; // Not needed.
 	}
-	RenderingServer::get_singleton()->sync();
+	{
+		GodotProfileExecutionZone("godot_resources", "ResourceLoader::sync_render_load_progress");
+		RenderingServer::get_singleton()->sync();
+	}
 	return true;
 }
 
@@ -1440,6 +1519,7 @@ bool ResourceLoader::should_create_uid_file(const String &p_path) {
 }
 
 String ResourceLoader::_path_remap(const String &p_path, bool *r_translation_remapped) {
+	GodotProfileExecutionZone("godot_resources", "ResourceLoader::path_remap");
 	String new_path = p_path;
 
 	if (translation_remaps.has(p_path)) {

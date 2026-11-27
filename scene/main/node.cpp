@@ -45,6 +45,7 @@ STATIC_ASSERT_INCOMPLETE_TYPE(class, Engine);
 #include "core/object/class_db.h"
 #include "core/object/message_queue.h"
 #include "core/object/script_language.h"
+#include "core/profiling/execution_detail_profile.h"
 #include "core/string/print_string.h"
 #include "scene/animation/tween.h"
 #include "scene/main/instance_placeholder.h"
@@ -64,6 +65,45 @@ SafeNumeric<uint64_t> Node::total_node_count{ 0 };
 #endif
 
 thread_local Node *Node::current_process_thread_group = nullptr;
+
+#ifdef GODOT_USE_PERFETTO
+namespace {
+class NodeRetirementTrace {
+	static thread_local NodeRetirementTrace *active;
+	uint64_t generation = 0;
+	uint64_t nodes_predeleted = 1;
+
+public:
+	NodeRetirementTrace(const Node &p_root, int p_direct_children) {
+		if (active) {
+			++active->nodes_predeleted;
+			return;
+		}
+		if (!TRACE_EVENT_CATEGORY_ENABLED("godot_lifecycle")) {
+			return;
+		}
+		active = this;
+		generation = godot_perfetto_capture_generation();
+		TRACE_EVENT_BEGIN("godot_lifecycle", "Node subtree predelete",
+				"root_id", uint64_t(p_root.get_instance_id()), "direct_children", p_direct_children,
+				"inside_tree", p_root.is_inside_tree(), "source file", __FILE__, "line number", __LINE__);
+	}
+
+	bool is_root() const { return active == this; }
+
+	~NodeRetirementTrace() {
+		if (!is_root()) {
+			return;
+		}
+		active = nullptr;
+		if (generation == godot_perfetto_capture_generation()) {
+			TRACE_EVENT_END("godot_lifecycle", "nodes_predeleted", nodes_predeleted);
+		}
+	}
+};
+thread_local NodeRetirementTrace *NodeRetirementTrace::active = nullptr;
+} // namespace
+#endif
 
 void Node::_notification(int p_notification) {
 	switch (p_notification) {
@@ -292,6 +332,12 @@ void Node::_notification(int p_notification) {
 				return;
 			}
 #endif
+#ifdef GODOT_USE_PERFETTO
+			NodeRetirementTrace retirement(*this, data.children.size());
+			GodotProfileReservedExecutionDetail("Node predelete",
+					godot_execution_detail_snapshot(this, nullptr, SNAME("_notification"), NOTIFICATION_PREDELETE),
+					retirement.is_root() && godot_execution_detail_acquire(GodotExecutionDetailKind::NODE), godot_execution_context_get());
+#endif
 			if (data.owner) {
 				_clean_up_owner();
 			}
@@ -321,6 +367,8 @@ void Node::_notification(int p_notification) {
 }
 
 void Node::_propagate_ready() {
+	GodotProfileExecutionZone("godot_lifecycle", "Node::_propagate_ready");
+	GodotProfileExecutionDetail(GodotExecutionDetailKind::NODE, "Node readiness", godot_execution_detail_snapshot(this, nullptr, SNAME("_ready"), NOTIFICATION_READY));
 	data.ready_notified = true;
 	data.blocked++;
 	for (KeyValue<StringName, Node *> &K : data.children) {
@@ -339,6 +387,8 @@ void Node::_propagate_ready() {
 }
 
 void Node::_propagate_enter_tree() {
+	GodotProfileExecutionZone("godot_lifecycle", "Node::_propagate_enter_tree");
+	GodotProfileExecutionDetail(GodotExecutionDetailKind::NODE, "Node enter tree", godot_execution_detail_snapshot(this, nullptr, SNAME("_enter_tree"), NOTIFICATION_ENTER_TREE));
 	// this needs to happen to all children before any enter_tree
 
 	if (data.parent) {
@@ -408,6 +458,8 @@ void Node::_propagate_after_exit_tree() {
 }
 
 void Node::_propagate_exit_tree() {
+	GodotProfileExecutionZone("godot_lifecycle", "Node::_propagate_exit_tree");
+	GodotProfileExecutionDetail(GodotExecutionDetailKind::NODE, "Node exit tree", godot_execution_detail_snapshot(this, nullptr, SNAME("_exit_tree"), NOTIFICATION_EXIT_TREE));
 	//block while removing children
 
 #ifdef DEBUG_ENABLED
@@ -1709,6 +1761,7 @@ void Node::_add_child_nocheck(Node *p_child, const StringName &p_name, InternalM
 }
 
 void Node::add_child(RequiredParam<Node> p_child, bool p_force_readable_name, InternalMode p_internal) {
+	GodotProfileExecutionZone("godot_lifecycle", "Node::add_child");
 	ERR_FAIL_COND_MSG(data.tree && !Thread::is_main_thread(), "Adding children to a node inside the SceneTree is only allowed from the main thread. Use call_deferred(\"add_child\",node).");
 
 	ERR_THREAD_GUARD
@@ -1745,6 +1798,7 @@ void Node::add_sibling(RequiredParam<Node> p_sibling, bool p_force_readable_name
 }
 
 void Node::remove_child(RequiredParam<Node> p_child) {
+	GodotProfileExecutionZone("godot_lifecycle", "Node::remove_child");
 	ERR_FAIL_COND_MSG(data.tree && !Thread::is_main_thread(), "Removing children from a node inside the SceneTree is only allowed from the main thread. Use call_deferred(\"remove_child\",node).");
 	EXTRACT_PARAM_OR_FAIL(child, p_child);
 	ERR_FAIL_COND_MSG(data.blocked > 0, "Parent node is busy adding/removing children, `remove_child()` can't be called at this time. Consider using `remove_child.call_deferred(child)` instead.");
@@ -4174,6 +4228,7 @@ Node::Node() {
 }
 
 Node::~Node() {
+	GodotProfileExecutionZone("godot_lifecycle", "Node::~Node");
 	data.grouped.clear();
 	data.owned.clear();
 	data.children.clear();

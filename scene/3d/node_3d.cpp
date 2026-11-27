@@ -34,6 +34,7 @@
 #include "core/math/transform_interpolator.h"
 #include "core/object/callable_mp.h"
 #include "core/object/class_db.h"
+#include "core/profiling/execution_detail_profile.h"
 #include "scene/3d/visual_instance_3d.h"
 #include "scene/main/scene_tree.h"
 #include "scene/main/viewport.h"
@@ -179,7 +180,10 @@ void Node3D::_notification(int p_what) {
 			_set_dirty_bits(DIRTY_GLOBAL_TRANSFORM | DIRTY_GLOBAL_INTERPOLATED_TRANSFORM); // Global is always dirty upon entering a scene.
 			_notify_dirty();
 
-			notification(NOTIFICATION_ENTER_WORLD);
+			{
+				GodotProfileExecutionZone("godot_lifecycle", "Node3D::enter_world");
+				notification(NOTIFICATION_ENTER_WORLD);
+			}
 			_update_visibility_parent(true);
 
 			if (is_inside_tree() && get_tree()->is_physics_interpolation_enabled()) {
@@ -243,12 +247,8 @@ void Node3D::_notification(int p_what) {
 			ERR_MAIN_THREAD_GUARD;
 
 			data.inside_world = true;
-			data.viewport = nullptr;
-			Node *parent = get_parent();
-			while (parent && !data.viewport) {
-				data.viewport = Object::cast_to<Viewport>(parent);
-				parent = parent->get_parent();
-			}
+			// Node propagates the nearest ancestor viewport before notifying descendants.
+			data.viewport = get_viewport();
 
 			ERR_FAIL_NULL(data.viewport);
 

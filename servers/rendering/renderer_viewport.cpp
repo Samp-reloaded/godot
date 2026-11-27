@@ -339,6 +339,9 @@ void RendererViewport::_draw_3d(Viewport *p_viewport) {
 }
 
 void RendererViewport::_draw_viewport(Viewport *p_viewport) {
+#ifdef GODOT_USE_PERFETTO
+	RD::ProfileGpuPass gpu_pass("viewport", p_viewport->self);
+#endif
 	if (p_viewport->measure_render_time) {
 		String rt_id = "vp_begin_" + itos(p_viewport->self.get_id());
 		RSG::utilities->capture_timestamp(rt_id);
