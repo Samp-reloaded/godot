@@ -32,8 +32,9 @@
 #include "editor_export_platform.compat.inc"
 
 #include "core/config/project_settings.h"
-#include "core/crypto/crypto_core.h"
 #include "core/extension/gdextension.h"
+#include "core/io/content_hash.h"
+#include "core/io/content_hash_policy.h"
 #include "core/io/delta_encoding.h"
 #include "core/io/dir_access.h"
 #include "core/io/file_access_encrypted.h"
@@ -63,6 +64,10 @@
 #include "scene/main/node.h"
 #include "scene/resources/packed_scene.h"
 #include "scene/resources/texture.h"
+
+#ifdef RD_ENABLED
+#include "editor/export/shader_baker/shader_baker_export_plugin.h"
+#endif
 
 class EditorExportSaveProxy {
 	HashSet<String> saved_paths;
@@ -462,15 +467,10 @@ Error EditorExportPlatform::_save_pack_file(const Ref<EditorExportPreset> &p_pre
 		}
 	}
 
-	// Store MD5 of original file.
-	{
-		unsigned char hash[16];
-		CryptoCore::md5(p_data.ptr(), p_data.size(), hash);
-		sd.md5.resize(16);
-		for (int i = 0; i < 16; i++) {
-			sd.md5.write[i] = hash[i];
-		}
-	}
+	// Hash the stored payload before encryption.
+	ContentHash::Result hash;
+	RETURN_IF_ERROR(ContentHash::hash_buffer(p_data.ptr(), p_data.size(), pd->hash_algorithm, hash));
+	sd.digest = hash.digest;
 
 	pd->file_ofs.push_back(sd);
 
@@ -623,6 +623,8 @@ Ref<EditorExportPreset> EditorExportPlatform::create_preset() {
 	preset->platform = Ref<EditorExportPlatform>(this);
 
 	List<ExportOption> options;
+	options.push_back(ExportOption(PropertyInfo(Variant::INT, "pack/content_hash_mode", PROPERTY_HINT_ENUM, "Project Default,Legacy PCK v4"), 0));
+	options.push_back(ExportOption(PropertyInfo(Variant::INT, "shader_baker/cache_hash_algorithm", PROPERTY_HINT_ENUM, "Project Default,SHA256,XXH128"), 0));
 	get_export_options(&options);
 
 	Vector<Ref<EditorExportPlugin>> export_plugins = EditorExport::get_singleton()->get_export_plugins();
@@ -1014,50 +1016,33 @@ bool EditorExportPlatform::_export_customize_scene_resources(Node *p_root, Node 
 	return changed;
 }
 
-String EditorExportPlatform::_export_customize(const String &p_path, LocalVector<Ref<EditorExportPlugin>> &customize_resources_plugins, LocalVector<Ref<EditorExportPlugin>> &customize_scenes_plugins, HashMap<String, FileExportCache> &export_cache, const String &export_base_path, bool p_force_save) {
+String EditorExportPlatform::_export_customize(const String &p_path, LocalVector<Ref<EditorExportPlugin>> &customize_resources_plugins, LocalVector<Ref<EditorExportPlugin>> &customize_scenes_plugins, HashMap<String, FileExportCache> &export_cache, const String &export_base_path, bool p_force_save, const ContentHashPolicy &p_hash_policy, Error &r_error) {
+	r_error = OK;
 	if (!p_force_save && customize_resources_plugins.is_empty() && customize_scenes_plugins.is_empty()) {
 		return p_path; // do none
 	}
 
-	// Check if a cache exists
+	const ContentHashPolicy &policy = p_hash_policy;
+	const bool legacy_md5 = policy.generate_legacy_md5 || policy.content_algorithm == HashingContext::HASH_MD5;
+
+	// Reuse entries matching the current policy; other entries follow normal customization.
 	if (export_cache.has(p_path)) {
 		FileExportCache &fec = export_cache[p_path];
 
 		if (fec.saved_path.is_empty() || FileAccess::exists(fec.saved_path)) {
-			// Destination file exists (was not erased) or not needed
-
-			uint64_t mod_time = FileAccess::get_modified_time(p_path);
-			if (fec.source_modified_time == mod_time) {
-				// Cached (modified time matches).
-				fec.used = true;
-				return fec.saved_path.is_empty() ? p_path : fec.saved_path;
-			}
-
-			String md5 = FileAccess::get_md5(p_path);
-			if (FileAccess::exists(p_path + ".import")) {
-				// Also consider the import file in the string
-				md5 += FileAccess::get_md5(p_path + ".import");
-			}
-			if (fec.source_md5 == md5) {
-				// Cached (md5 matches).
-				fec.source_modified_time = mod_time;
-				fec.used = true;
+			bool matches = false;
+			r_error = ExportContentHashCache::check(p_path, policy.content_algorithm, legacy_md5, fec, matches);
+			ERR_FAIL_COND_V_MSG(r_error != OK, p_path, "Unable to hash export source: " + p_path);
+			if (matches) {
 				return fec.saved_path.is_empty() ? p_path : fec.saved_path;
 			}
 		}
 	}
 
 	FileExportCache fec;
+	r_error = ExportContentHashCache::capture(p_path, policy.content_algorithm, legacy_md5, fec);
+	ERR_FAIL_COND_V_MSG(r_error != OK, p_path, "Unable to hash export source: " + p_path);
 	fec.used = true;
-	fec.source_modified_time = FileAccess::get_modified_time(p_path);
-
-	String md5 = FileAccess::get_md5(p_path);
-	if (FileAccess::exists(p_path + ".import")) {
-		// Also consider the import file in the string
-		md5 += FileAccess::get_md5(p_path + ".import");
-	}
-
-	fec.source_md5 = md5;
 
 	// Check if it should convert
 
@@ -1303,6 +1288,7 @@ Error EditorExportPlatform::_export_project_files(const Ref<EditorExportPreset> 
 }
 
 Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &p_preset, bool p_debug, SaveFileFunction p_save_func, RemoveFileFunction p_remove_func, void *p_udata, SaveSharedObjectFunction p_so_func) {
+	const ContentHashPolicy hash_policy = ContentHashPolicy::from_project_settings();
 	//figure out paths of files that will be exported
 	HashSet<String> paths;
 	Vector<String> path_remaps;
@@ -1443,28 +1429,12 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 	bool convert_text_to_binary = get_project_setting(p_preset, "editor/export/convert_text_resources_to_binary");
 
 	if (convert_text_to_binary || !customize_resources_plugins.is_empty() || !customize_scenes_plugins.is_empty()) {
-		// See if we have something to open
-		Ref<FileAccess> f = FileAccess::open(export_base_path.path_join("file_cache"), FileAccess::READ);
-		if (f.is_valid()) {
-			String l = f->get_line();
-			while (l != String()) {
-				Vector<String> fields = l.split("::");
-				if (fields.size() == 4) {
-					FileExportCache fec;
-					const String &path = fields[0];
-					fec.source_md5 = fields[1].strip_edges();
-					fec.source_modified_time = fields[2].strip_edges().to_int();
-					fec.saved_path = fields[3];
-					fec.used = false; // Assume unused until used.
-					export_cache[path] = fec;
-				}
-				l = f->get_line();
-			}
-		} else {
-			// create the path
-			Ref<DirAccess> d = DirAccess::create(DirAccess::ACCESS_RESOURCES);
-			d->change_dir(ProjectSettings::get_singleton()->get_project_data_path());
-			d->make_dir_recursive("exported/" + itos(custom_resources_hash));
+		RETURN_IF_ERROR(DirAccess::make_dir_recursive_absolute(export_base_path));
+		const Error cache_error = ExportContentHashCache::load(export_base_path, export_cache);
+		if (cache_error != OK) {
+			// Invalid cache data is regenerated by the normal export customization path.
+			export_cache.clear();
+			add_message(EXPORT_MESSAGE_WARNING, TTR("Export"), TTR("The export content cache is invalid and will be regenerated."));
 		}
 	}
 
@@ -1560,7 +1530,8 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 			}
 
 			// Before doing this, try to see if it can be customized.
-			String export_path = _export_customize(path, customize_resources_plugins, customize_scenes_plugins, export_cache, export_base_path, false);
+			String export_path = _export_customize(path, customize_resources_plugins, customize_scenes_plugins, export_cache, export_base_path, false, hash_policy, err);
+			RETURN_IF_ERROR(err);
 
 			if (export_path != path) {
 				// It was actually customized.
@@ -1675,7 +1646,8 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 			} else {
 				// Customization only happens if plugins did not take care of it before.
 				bool force_binary = convert_text_to_binary && (path.has_extension("tres") || path.has_extension("tscn"));
-				export_path = _export_customize(path, customize_resources_plugins, customize_scenes_plugins, export_cache, export_base_path, force_binary);
+				export_path = _export_customize(path, customize_resources_plugins, customize_scenes_plugins, export_cache, export_base_path, force_binary, hash_policy, err);
+				RETURN_IF_ERROR(err);
 
 				if (export_path != path) {
 					// Add a remap entry.
@@ -1695,19 +1667,7 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 	if (convert_text_to_binary || !customize_resources_plugins.is_empty() || !customize_scenes_plugins.is_empty()) {
 		// End scene customization
 
-		String fcache = export_base_path.path_join("file_cache");
-		Ref<FileAccess> f = FileAccess::open(fcache, FileAccess::WRITE);
-
-		if (f.is_valid()) {
-			for (const KeyValue<String, FileExportCache> &E : export_cache) {
-				if (E.value.used) { // May be old, unused
-					String l = E.key + "::" + E.value.source_md5 + "::" + itos(E.value.source_modified_time) + "::" + E.value.saved_path;
-					f->store_line(l);
-				}
-			}
-		} else {
-			ERR_PRINT("Error opening export file cache: " + fcache);
-		}
+		const Error cache_error = ExportContentHashCache::save(export_base_path, export_cache, hash_policy.generate_legacy_md5 || hash_policy.content_algorithm == HashingContext::HASH_MD5);
 
 		for (Ref<EditorExportPlugin> &plugin : customize_resources_plugins) {
 			plugin->_end_customize_resources();
@@ -1715,6 +1675,9 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 
 		for (Ref<EditorExportPlugin> &plugin : customize_scenes_plugins) {
 			plugin->_end_customize_scenes();
+		}
+		if (cache_error != OK) {
+			ERR_PRINT("Error writing export file cache: " + export_base_path);
 		}
 	}
 
@@ -1809,8 +1772,8 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 
 	String config_file = "project.binary";
 	String engine_cfb = EditorPaths::get_singleton()->get_temp_dir().path_join("tmp" + config_file);
-	ProjectSettings::CustomMap custom_map = get_custom_project_settings(p_preset);
-	ProjectSettings::get_singleton()->save_custom(engine_cfb, custom_map, custom_list);
+	ProjectSettings::CustomMap custom_map = get_project_settings_for_export(p_preset);
+	RETURN_IF_ERROR(ProjectSettings::get_singleton()->save_custom(engine_cfb, custom_map, custom_list));
 	Vector<uint8_t> data = FileAccess::get_file_as_bytes(engine_cfb);
 	DirAccess::remove_file_or_error(engine_cfb);
 
@@ -1922,7 +1885,7 @@ Error EditorExportPlatform::_remove_pack_file(const Ref<EditorExportPreset> &p_p
 		pd->f->store_8(0);
 	}
 
-	sd.md5.resize_initialized(16);
+	sd.digest.resize_initialized(ContentHash::get_digest_size(pd->hash_algorithm));
 
 	pd->file_ofs.push_back(sd);
 
@@ -2145,9 +2108,25 @@ Dictionary EditorExportPlatform::_save_zip_patch(const Ref<EditorExportPreset> &
 	return ret;
 }
 
-bool EditorExportPlatform::_store_header(Ref<FileAccess> p_fd, bool p_enc, bool p_sparse, uint64_t &r_file_base_ofs, uint64_t &r_dir_base_ofs, const String &p_salt) {
+HashingContext::HashType EditorExportPlatform::get_pack_hash_algorithm(const Ref<EditorExportPreset> &p_preset) {
+	if (int(p_preset->get("pack/content_hash_mode")) == 1) {
+		return HashingContext::HASH_MD5;
+	}
+	const HashingContext::HashType algorithm = static_cast<HashingContext::HashType>(int(p_preset->get_project_setting("filesystem/content_hashing/algorithm")));
+	ERR_FAIL_COND_V(!ContentHash::is_content_algorithm(algorithm), HashingContext::HASH_MD5);
+	return algorithm;
+}
+
+void EditorExportPlatform::configure_pack_data(const Ref<EditorExportPreset> &p_preset, PackData &r_pack_data) {
+	r_pack_data.hash_algorithm = get_pack_hash_algorithm(p_preset);
+	r_pack_data.pack_format = r_pack_data.hash_algorithm == HashingContext::HASH_MD5 ? PACK_FORMAT_VERSION_V4 : PACK_FORMAT_VERSION_V5;
+}
+
+bool EditorExportPlatform::_store_header(Ref<FileAccess> p_fd, bool p_enc, bool p_sparse, uint64_t &r_file_base_ofs, uint64_t &r_dir_base_ofs, const String &p_salt, HashingContext::HashType p_hash_algorithm) {
+	ERR_FAIL_COND_V(!ContentHash::is_content_algorithm(p_hash_algorithm), false);
 	p_fd->store_32(PACK_HEADER_MAGIC);
-	p_fd->store_32(PACK_FORMAT_VERSION);
+	const uint32_t pack_format = p_hash_algorithm == HashingContext::HASH_MD5 ? PACK_FORMAT_VERSION_V4 : PACK_FORMAT_VERSION_V5;
+	p_fd->store_32(pack_format);
 	p_fd->store_32(GODOT_VERSION_MAJOR);
 	p_fd->store_32(GODOT_VERSION_MINOR);
 	p_fd->store_32(GODOT_VERSION_PATCH);
@@ -2177,7 +2156,8 @@ bool EditorExportPlatform::_store_header(Ref<FileAccess> p_fd, bool p_enc, bool 
 		}
 	}
 
-	for (int i = 0; i < 8; i++) {
+	p_fd->store_32(pack_format == PACK_FORMAT_VERSION_V5 ? ContentHash::to_format_id(p_hash_algorithm) : 0);
+	for (int i = 0; i < 7; i++) {
 		// Reserved.
 		p_fd->store_32(0);
 	}
@@ -2203,8 +2183,8 @@ bool EditorExportPlatform::_encrypt_and_store_directory(Ref<FileAccess> p_fd, Pa
 				for (int64_t j = 0; j < p_pack_data.file_ofs[i].path_utf8.length(); j++) {
 					seed = ((seed << 5) + seed) ^ p_pack_data.file_ofs[i].path_utf8.get_data()[j];
 				}
-				for (int64_t j = 0; j < p_pack_data.file_ofs[i].md5.size(); j++) {
-					seed = ((seed << 5) + seed) ^ p_pack_data.file_ofs[i].md5[j];
+				for (int64_t j = 0; j < p_pack_data.file_ofs[i].digest.size(); j++) {
+					seed = ((seed << 5) + seed) ^ p_pack_data.file_ofs[i].digest[j];
 				}
 				seed = ((seed << 5) + seed) ^ (p_pack_data.file_ofs[i].ofs - p_file_base);
 				seed = ((seed << 5) + seed) ^ p_pack_data.file_ofs[i].size;
@@ -2236,7 +2216,8 @@ bool EditorExportPlatform::_encrypt_and_store_directory(Ref<FileAccess> p_fd, Pa
 
 		fhead->store_64(p_pack_data.file_ofs[i].ofs - p_file_base);
 		fhead->store_64(p_pack_data.file_ofs[i].size); // pay attention here, this is where file is
-		fhead->store_buffer(p_pack_data.file_ofs[i].md5.ptr(), 16); //also save md5 for file
+		ERR_FAIL_COND_V(p_pack_data.file_ofs[i].digest.size() != ContentHash::get_digest_size(p_pack_data.hash_algorithm), false);
+		fhead->store_buffer(p_pack_data.file_ofs[i].digest.ptr(), p_pack_data.file_ofs[i].digest.size());
 		uint32_t flags = 0;
 		if (p_pack_data.file_ofs[i].encrypted) {
 			flags |= PACK_FILE_ENCRYPTED;
@@ -2303,7 +2284,11 @@ Error EditorExportPlatform::save_pack(const Ref<EditorExportPreset> &p_preset, b
 	uint64_t file_base_ofs = 0;
 	uint64_t dir_base_ofs = 0;
 
-	_store_header(f, p_preset->get_enc_pck() && p_preset->get_enc_directory(), false, file_base_ofs, dir_base_ofs, String());
+	PackData pd;
+	configure_pack_data(p_preset, pd);
+	if (!_store_header(f, p_preset->get_enc_pck() && p_preset->get_enc_directory(), false, file_base_ofs, dir_base_ofs, String(), pd.hash_algorithm)) {
+		return ERR_CANT_CREATE;
+	}
 
 	// Align for first file.
 	int file_padding = _get_pad(PCK_PADDING, f->get_position());
@@ -2317,7 +2302,6 @@ Error EditorExportPlatform::save_pack(const Ref<EditorExportPreset> &p_preset, b
 	f->seek(file_base);
 
 	// Write files.
-	PackData pd;
 	pd.ep = &ep;
 	pd.f = f;
 	pd.so_files = p_so_files;
@@ -2713,6 +2697,34 @@ Variant EditorExportPlatform::get_project_setting(const Ref<EditorExportPreset> 
 		return p_preset->get_project_setting(p_name);
 	} else {
 		return GLOBAL_GET(p_name);
+	}
+}
+
+HashMap<String, Variant> EditorExportPlatform::get_project_settings_for_export(const Ref<EditorExportPreset> &p_preset) const {
+	HashMap<String, Variant> settings = get_custom_project_settings(p_preset);
+#ifdef RD_ENABLED
+	apply_shader_cache_hash_override(settings, ShaderBakerExportPlugin::resolve_hash_algorithm(p_preset));
+#endif
+	return settings;
+}
+
+void EditorExportPlatform::apply_shader_cache_hash_override(HashMap<String, Variant> &r_settings, HashingContext::HashType p_algorithm) {
+	ERR_FAIL_COND(p_algorithm != HashingContext::HASH_SHA256 && p_algorithm != HashingContext::HASH_XXH128);
+	const String shader_hash_setting = "rendering/shader_compiler/shader_cache/hash_algorithm";
+	r_settings[shader_hash_setting] = int(p_algorithm);
+	// Freeze feature overrides too, so runtime cannot select a different algorithm
+	// from the one used to bake the exported shader cache.
+	List<PropertyInfo> properties;
+	ProjectSettings::get_singleton()->get_property_list(&properties);
+	for (const PropertyInfo &property : properties) {
+		if (property.name.begins_with(shader_hash_setting + ".")) {
+			r_settings[property.name] = int(p_algorithm);
+		}
+	}
+	for (KeyValue<String, Variant> &setting : r_settings) {
+		if (setting.key.begins_with(shader_hash_setting + ".")) {
+			setting.value = int(p_algorithm);
+		}
 	}
 }
 

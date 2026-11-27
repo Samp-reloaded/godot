@@ -32,6 +32,7 @@
 
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
+#include "core/io/content_hash.h"
 #include "core/io/dir_access.h"
 #include "core/string/string_builder.h"
 #include "core/version.h"
@@ -53,6 +54,45 @@ String ShaderBakerExportPlugin::get_name() const {
 	return "ShaderBaker";
 }
 
+HashingContext::HashType ShaderBakerExportPlugin::resolve_hash_algorithm(int p_option, HashingContext::HashType p_project_algorithm) {
+	switch (p_option) {
+		case 0:
+			return p_project_algorithm == HashingContext::HASH_XXH128 ? HashingContext::HASH_XXH128 : HashingContext::HASH_SHA256;
+		case 1:
+			return HashingContext::HASH_SHA256;
+		case 2:
+			return HashingContext::HASH_XXH128;
+		default:
+			ERR_FAIL_V_MSG(HashingContext::HASH_SHA256, "Invalid shader baker cache hash algorithm.");
+	}
+}
+
+HashingContext::HashType ShaderBakerExportPlugin::resolve_hash_algorithm(const Ref<EditorExportPreset> &p_preset) {
+	ERR_FAIL_COND_V(p_preset.is_null(), HashingContext::HASH_SHA256);
+	const int option = p_preset->get("shader_baker/cache_hash_algorithm");
+	const int project_algorithm = p_preset->get_project_setting("rendering/shader_compiler/shader_cache/hash_algorithm");
+	return resolve_hash_algorithm(option, static_cast<HashingContext::HashType>(project_algorithm));
+}
+
+uint64_t ShaderBakerExportPlugin::get_cache_configuration_hash(const String &p_renderer, const String &p_driver, HashingContext::HashType p_algorithm, uint32_t p_container_version, const String &p_platform) {
+	StringBuilder to_hash;
+	to_hash.append("[GodotVersionNumber]");
+	to_hash.append(GODOT_VERSION_NUMBER);
+	to_hash.append("[GodotVersionHash]");
+	to_hash.append(GODOT_VERSION_HASH);
+	to_hash.append("[Renderer]");
+	to_hash.append(p_renderer);
+	to_hash.append("[Driver]");
+	to_hash.append(p_driver);
+	to_hash.append("[Platform]");
+	to_hash.append(p_platform);
+	to_hash.append("[ContentHashAlgorithm]");
+	to_hash.append(ContentHash::get_algorithm_name(p_algorithm));
+	to_hash.append("[NativeContainerVersion]");
+	to_hash.append(itos(p_container_version));
+	return to_hash.as_string().hash64();
+}
+
 bool ShaderBakerExportPlugin::_is_active(const Vector<String> &p_features) const {
 	// Shader baker should only work when a RendererRD driver is active, as the embedded shaders won't be found otherwise.
 	return RendererSceneRenderRD::get_singleton() != nullptr && RendererRD::MaterialStorage::get_singleton() != nullptr && p_features.has("shader_baker");
@@ -64,8 +104,14 @@ bool ShaderBakerExportPlugin::_initialize_container_format(const Ref<EditorExpor
 
 	for (Ref<ShaderBakerExportPluginPlatform> platform : platforms) {
 		if (platform->matches_driver(shader_container_driver)) {
-			shader_container_format = platform->create_shader_container_format(p_platform, p_preset);
+			shader_container_format = platform->create_shader_container_format(p_platform, p_preset, shader_hash_algorithm);
 			ERR_FAIL_NULL_V_MSG(shader_container_format, false, "Unable to create shader container format for the export platform.");
+			Ref<RenderingShaderContainer> container = shader_container_format->create_container();
+			if (container.is_null()) {
+				_cleanup_container_format();
+				ERR_FAIL_V_MSG(false, "Unable to create a shader container for the export platform.");
+			}
+			shader_container_format_version = container->get_container_format_version_for_write();
 			return true;
 		}
 	}
@@ -81,7 +127,7 @@ void ShaderBakerExportPlugin::_cleanup_container_format() {
 }
 
 bool ShaderBakerExportPlugin::_initialize_cache_directory() {
-	shader_cache_export_path = get_export_base_path().path_join("shader_baker").path_join(shader_cache_platform_name).path_join(shader_container_driver);
+	shader_cache_export_path = get_export_base_path().path_join("shader_baker").path_join(shader_cache_platform_name).path_join(shader_container_driver).path_join(ContentHash::get_algorithm_name(shader_hash_algorithm)).path_join("container_" + itos(shader_container_format_version));
 
 	if (!DirAccess::dir_exists_absolute(shader_cache_export_path)) {
 		Error err = DirAccess::make_dir_recursive_absolute(shader_cache_export_path);
@@ -96,12 +142,14 @@ bool ShaderBakerExportPlugin::_begin_customize_resources(const Ref<EditorExportP
 		return false;
 	}
 
+	shader_hash_algorithm = resolve_hash_algorithm(get_export_preset());
 	if (!_initialize_container_format(p_platform, get_export_preset())) {
 		return false;
 	}
 
 	if (Engine::get_singleton()->is_generate_spirv_debug_info_enabled()) {
 		WARN_PRINT("Shader baker can't generate a compatible shader when run with --generate-spirv-debug-info. Restart the editor without this argument if you want to bake shaders.");
+		_cleanup_container_format();
 		return false;
 	}
 
@@ -111,14 +159,7 @@ bool ShaderBakerExportPlugin::_begin_customize_resources(const Ref<EditorExportP
 	tasks_total = 0;
 	tasks_cancelled = false;
 
-	StringBuilder to_hash;
-	to_hash.append("[GodotVersionNumber]");
-	to_hash.append(GODOT_VERSION_NUMBER);
-	to_hash.append("[GodotVersionHash]");
-	to_hash.append(GODOT_VERSION_HASH);
-	to_hash.append("[Renderer]");
-	to_hash.append(shader_cache_renderer_name);
-	customization_configuration_hash = to_hash.as_string().hash64();
+	customization_configuration_hash = get_cache_configuration_hash(shader_cache_renderer_name, shader_container_driver, shader_hash_algorithm, shader_container_format_version, shader_cache_platform_name);
 
 	BitField<RenderingShaderLibrary::FeatureBits> renderer_features = {};
 #ifndef XR_DISABLED
@@ -382,7 +423,7 @@ void ShaderBakerExportPlugin::_customize_shader_version(ShaderRD *p_shader, RID 
 			continue;
 		}
 
-		String cache_path = p_shader->version_get_cache_file_relative_path(p_version, i, shader_container_driver);
+		String cache_path = p_shader->version_get_cache_file_relative_path(p_version, i, shader_container_driver, shader_hash_algorithm);
 		if (shader_paths_processed.has(cache_path)) {
 			continue;
 		}

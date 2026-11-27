@@ -1,0 +1,194 @@
+/**************************************************************************/
+/*  export_content_hash_cache.cpp                                         */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
+#include "export_content_hash_cache.h"
+
+#include "core/io/config_file.h"
+#include "core/io/content_hash.h"
+#include "core/io/dir_access.h"
+#include "core/io/file_access.h"
+
+namespace {
+
+bool is_digest(const String &p_digest, HashingContext::HashType p_algorithm) {
+	if (p_digest.length() != ContentHash::get_digest_size(p_algorithm) * 2) {
+		return false;
+	}
+	for (int i = 0; i < p_digest.length(); i++) {
+		if (!((p_digest[i] >= '0' && p_digest[i] <= '9') || (p_digest[i] >= 'a' && p_digest[i] <= 'f'))) {
+			return false;
+		}
+	}
+	return true;
+}
+
+} // namespace
+
+Error ExportContentHashCache::capture(const String &p_path, HashingContext::HashType p_algorithm, bool p_legacy_md5, Entry &r_entry) {
+	Entry entry;
+	entry.algorithm = p_algorithm;
+	entry.source_modified_time = FileAccess::get_modified_time(p_path);
+	ContentHash::Result source;
+	RETURN_IF_ERROR(ContentHash::hash_file(p_path, p_algorithm, source, p_legacy_md5));
+	entry.source_hash = ContentHash::hex(source.digest);
+	if (p_algorithm == HashingContext::HASH_MD5) {
+		entry.legacy_md5 = entry.source_hash;
+	} else if (p_legacy_md5) {
+		entry.legacy_md5 = ContentHash::hex(source.legacy_md5);
+	}
+	const String import_path = p_path + ".import";
+	if (FileAccess::exists(import_path)) {
+		entry.import_modified_time = FileAccess::get_modified_time(import_path);
+		ContentHash::Result import;
+		RETURN_IF_ERROR(ContentHash::hash_file(import_path, p_algorithm, import, p_legacy_md5));
+		entry.import_hash = ContentHash::hex(import.digest);
+		if (p_algorithm == HashingContext::HASH_MD5) {
+			entry.legacy_md5 += entry.import_hash;
+		} else if (p_legacy_md5) {
+			entry.legacy_md5 += ContentHash::hex(import.legacy_md5);
+		}
+	}
+	r_entry = entry;
+	return OK;
+}
+
+Error ExportContentHashCache::check(const String &p_path, HashingContext::HashType p_algorithm, bool p_legacy_md5, Entry &r_entry, bool &r_matches) {
+	r_matches = false;
+	const bool legacy_state_matches = p_algorithm == HashingContext::HASH_MD5 || p_legacy_md5 == !r_entry.legacy_md5.is_empty();
+	if (r_entry.algorithm != p_algorithm || !legacy_state_matches || !FileAccess::exists(p_path)) {
+		// A policy change is an ordinary cache miss. Existing export customization
+		// regenerates the output and records the selected algorithm.
+		return OK;
+	}
+
+	const String import_path = p_path + ".import";
+	const bool import_exists = FileAccess::exists(import_path);
+	const uint64_t import_time = import_exists ? FileAccess::get_modified_time(import_path) : 0;
+	if (r_entry.source_modified_time == FileAccess::get_modified_time(p_path) &&
+			r_entry.import_modified_time == import_time &&
+			import_exists == !r_entry.import_hash.is_empty()) {
+		r_entry.used = true;
+		r_matches = true;
+		return OK;
+	}
+
+	Entry current;
+	RETURN_IF_ERROR(capture(p_path, p_algorithm, p_legacy_md5, current));
+	r_matches = current.source_hash == r_entry.source_hash && current.import_hash == r_entry.import_hash;
+	if (r_matches) {
+		current.saved_path = r_entry.saved_path;
+		current.used = true;
+		r_entry = current;
+	}
+	return OK;
+}
+
+Error ExportContentHashCache::load(const String &p_base_path, HashMap<String, Entry> &r_entries) {
+	r_entries.clear();
+	const String path = p_base_path.path_join("file_cache_v2");
+	if (!FileAccess::exists(path)) {
+		return OK;
+	}
+	Ref<ConfigFile> config;
+	config.instantiate();
+	RETURN_IF_ERROR(config->load(path));
+	ERR_FAIL_COND_V(int(config->get_value("_cache", "version", 0)) != 2, ERR_FILE_UNRECOGNIZED);
+	HashMap<String, Entry> entries;
+	for (const String &section : config->get_sections()) {
+		if (section == "_cache") {
+			continue;
+		}
+		const String source_path = config->get_value(section, "path", "");
+		ERR_FAIL_COND_V(source_path.is_empty() || entries.has(source_path), ERR_FILE_CORRUPT);
+		Entry entry;
+		RETURN_IF_ERROR(ContentHash::parse_algorithm(config->get_value(section, "algorithm", ""), entry.algorithm));
+		ERR_FAIL_COND_V(!ContentHash::is_content_algorithm(entry.algorithm), ERR_FILE_CORRUPT);
+		entry.source_hash = config->get_value(section, "source_hash", "");
+		entry.import_hash = config->get_value(section, "import_hash", "");
+		entry.legacy_md5 = config->get_value(section, "legacy_md5", "");
+		entry.source_modified_time = config->get_value(section, "source_modified_time", 0);
+		entry.import_modified_time = config->get_value(section, "import_modified_time", 0);
+		entry.saved_path = config->get_value(section, "saved_path", "");
+		ERR_FAIL_COND_V(!is_digest(entry.source_hash, entry.algorithm) ||
+						(!entry.import_hash.is_empty() && !is_digest(entry.import_hash, entry.algorithm)),
+				ERR_FILE_CORRUPT);
+		const int legacy_size = entry.import_hash.is_empty() ? 32 : 64;
+		ERR_FAIL_COND_V(!entry.legacy_md5.is_empty() &&
+						(entry.legacy_md5.length() != legacy_size ||
+								!is_digest(entry.legacy_md5.left(32), HashingContext::HASH_MD5) ||
+								(legacy_size == 64 && !is_digest(entry.legacy_md5.substr(32), HashingContext::HASH_MD5))),
+				ERR_FILE_CORRUPT);
+		entries[source_path] = entry;
+	}
+	r_entries = entries;
+	return OK;
+}
+
+Error ExportContentHashCache::save(const String &p_base_path, const HashMap<String, Entry> &p_entries, bool p_legacy_md5) {
+	Ref<ConfigFile> config;
+	config.instantiate();
+	config->set_value("_cache", "version", 2);
+	String legacy_text;
+	int entry_index = 0;
+	for (const KeyValue<String, Entry> &item : p_entries) {
+		const Entry &entry = item.value;
+		if (!entry.used) {
+			continue;
+		}
+		const String section = "entry_" + itos(entry_index++);
+		config->set_value(section, "path", item.key);
+		config->set_value(section, "algorithm", ContentHash::get_algorithm_name(entry.algorithm));
+		config->set_value(section, "source_hash", entry.source_hash);
+		config->set_value(section, "import_hash", entry.import_hash);
+		config->set_value(section, "source_modified_time", entry.source_modified_time);
+		config->set_value(section, "import_modified_time", entry.import_modified_time);
+		config->set_value(section, "saved_path", entry.saved_path);
+		if (p_legacy_md5) {
+			const String md5 = entry.algorithm == HashingContext::HASH_MD5 ? entry.source_hash + entry.import_hash : entry.legacy_md5;
+			ERR_FAIL_COND_V(md5.is_empty(), ERR_UNCONFIGURED);
+			config->set_value(section, "legacy_md5", md5);
+			legacy_text += item.key + "::" + md5 + "::" + itos(entry.source_modified_time) + "::" + entry.saved_path + "\n";
+		}
+	}
+	RETURN_IF_ERROR(config->save(p_base_path.path_join("file_cache_v2")));
+	const String legacy_path = p_base_path.path_join("file_cache");
+	if (p_legacy_md5) {
+		Error error = OK;
+		Ref<FileAccess> file = FileAccess::open(legacy_path, FileAccess::WRITE, &error);
+		ERR_FAIL_COND_V(file.is_null(), error);
+		file->store_string(legacy_text);
+		file->flush();
+		return file->get_error();
+	}
+	if (FileAccess::exists(legacy_path)) {
+		return DirAccess::remove_absolute(legacy_path);
+	}
+	return OK;
+}

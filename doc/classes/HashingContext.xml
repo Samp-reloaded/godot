@@ -1,11 +1,12 @@
 <?xml version="1.0" encoding="UTF-8" ?>
 <class name="HashingContext" inherits="RefCounted" api_type="core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="../class.xsd">
 	<brief_description>
-		Provides functionality for computing cryptographic hashes chunk by chunk.
+		Provides functionality for computing hashes chunk by chunk.
 	</brief_description>
 	<description>
-		The HashingContext class provides an interface for computing cryptographic hashes over multiple iterations. Useful for computing hashes of big files (so you don't have to load them all in memory), network streams, and data streams in general (so you don't have to hold buffers).
+		The HashingContext class provides an interface for computing hashes over multiple iterations. Useful for computing hashes of big files (so you don't have to load them all in memory), network streams, and data streams in general (so you don't have to hold buffers). For data already held in memory, use [method hash_buffer].
 		The [enum HashType] enum shows the supported hashing algorithms.
+		[b]Note:[/b] [constant HASH_XXH128] is a non-cryptographic hash for identifying content and detecting changes. It must not be used for signatures, HMAC, passwords, or verifying authenticity. [HMACContext] and the signing and verification methods of [Crypto] do not accept it.
 		[codeblocks]
 		[gdscript]
 		const CHUNK_SIZE = 1024
@@ -66,6 +67,15 @@
 				Closes the current context, and return the computed hash.
 			</description>
 		</method>
+		<method name="hash_buffer" qualifiers="static">
+			<return type="PackedByteArray" />
+			<param index="0" name="data" type="PackedByteArray" />
+			<param index="1" name="type" type="int" enum="HashingContext.HashType" />
+			<description>
+				Returns the hash of [param data] using the given [param type]. An empty [param data] is valid and returns the hash of an empty input. Returns an empty [PackedByteArray] on failure.
+				For [constant HASH_XXH128], the result contains 16 bytes in canonical big-endian order. Use [method PackedByteArray.hex_encode] to obtain the corresponding 32-character lowercase hexadecimal string.
+			</description>
+		</method>
 		<method name="start">
 			<return type="int" enum="Error" />
 			<param index="0" name="type" type="int" enum="HashingContext.HashType" />
@@ -90,6 +100,9 @@
 		</constant>
 		<constant name="HASH_SHA256" value="2" enum="HashType">
 			Hashing algorithm: SHA-256.
+		</constant>
+		<constant name="HASH_XXH128" value="3" enum="HashType">
+			Non-cryptographic hashing algorithm: XXH3-128 ([code]XXH3_128bits()[/code], without a custom seed). Produces a 16-byte digest in canonical big-endian order. This algorithm is suitable for content fingerprints, but not for signatures, HMAC, or verifying authenticity.
 		</constant>
 	</constants>
 </class>

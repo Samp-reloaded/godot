@@ -30,6 +30,7 @@
 
 #pragma once
 
+#include "core/crypto/hashing_context.h"
 #include "core/object/ref_counted.h"
 
 class FileAccess;
@@ -42,6 +43,7 @@ class PCKPacker : public RefCounted {
 
 	Vector<uint8_t> key;
 	bool enc_dir = false;
+	HashingContext::HashType hash_algorithm = HashingContext::HASH_MD5;
 
 	uint64_t file_base = 0;
 	uint64_t file_base_ofs = 0;
@@ -56,13 +58,15 @@ class PCKPacker : public RefCounted {
 		uint64_t size = 0;
 		bool encrypted = false;
 		bool removal = false;
-		Vector<uint8_t> md5;
+		Vector<uint8_t> digest;
 	};
 	Vector<File> files;
 
 	Error _add_file(const String &p_target_path, const String &p_source_path, const Vector<uint8_t> &p_data, bool p_encrypt = false);
 
 public:
+	void set_hash_algorithm(HashingContext::HashType p_algorithm);
+	HashingContext::HashType get_hash_algorithm() const;
 	Error pck_start(const String &p_pck_path, int p_alignment = 32, const String &p_key = "0000000000000000000000000000000000000000000000000000000000000000", bool p_encrypt_directory = false);
 	Error add_file(const String &p_target_path, const String &p_source_path, bool p_encrypt = false);
 	Error add_file_from_buffer(const String &p_target_path, const Vector<uint8_t> &p_data, bool p_encrypt = false);

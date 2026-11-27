@@ -32,6 +32,7 @@
 
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
+#include "core/crypto/hashing_context.h"
 #include "core/extension/gdextension_manager.h"
 #include "core/input/input.h"
 #include "core/io/config_file.h"
@@ -1093,9 +1094,13 @@ void EditorNode::_notification(int p_what) {
 			if (!cmdline_mode) {
 				const String project_settings_path = ProjectSettings::get_singleton()->get_resource_path().path_join("project.godot");
 				// Check the file's size in bytes as an optimization. If it's under 10 bytes, the file is assumed to be empty.
-				if (FileAccess::get_size(project_settings_path) < 10) {
+				if (new_project_defaults_pending || FileAccess::get_size(project_settings_path) < 10) {
 					const HashMap<String, Variant> initial_settings = get_initial_settings();
 					for (const KeyValue<String, Variant> &initial_setting : initial_settings) {
+						if (new_project_defaults_pending && (initial_setting.key.begins_with("filesystem/content_hashing/") || initial_setting.key == "rendering/shader_compiler/shader_cache/hash_algorithm")) {
+							// Hash defaults were resolved before renderer startup.
+							continue;
+						}
 						ProjectSettings::get_singleton()->set_setting(initial_setting.key, initial_setting.value);
 					}
 				}
@@ -8571,11 +8576,14 @@ HashMap<String, Variant> EditorNode::get_initial_settings() {
 	HashMap<String, Variant> settings;
 	settings["display/window/stretch/aspect"] = "expand";
 	settings["display/window/stretch/mode"] = "canvas_items";
+	settings["filesystem/content_hashing/algorithm"] = HashingContext::HASH_XXH128;
+	settings["filesystem/content_hashing/generate_legacy_md5"] = false;
 	settings["gui/common/auto_focus_strategy"] = Control::AutoFocusStrategy::STRATEGY_BALLOON;
 	settings["input_devices/joypads/ignore_joypad_on_unfocused_application"] = true;
 	settings["physics/3d/physics_engine"] = PhysicsServer3DManager::JOLT_PHYSICS_NAME;
 	settings["rendering/rendering_device/driver.windows"] = "d3d12";
 	settings["rendering/lights_and_shadows/multi_bounce_occlusion/enabled"] = true;
+	settings["rendering/shader_compiler/shader_cache/hash_algorithm"] = HashingContext::HASH_XXH128;
 	return settings;
 }
 

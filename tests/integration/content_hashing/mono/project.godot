@@ -1,0 +1,12 @@
+config_version=5
+
+[application]
+config/name="ContentHashSmoke"
+run/main_scene="res://Smoke.tscn"
+config/features=PackedStringArray("4.8", "C#", "GL Compatibility")
+
+[dotnet]
+project/assembly_name="ContentHashSmoke"
+
+[rendering]
+renderer/rendering_method="gl_compatibility"

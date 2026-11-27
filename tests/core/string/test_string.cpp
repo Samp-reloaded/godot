@@ -33,6 +33,7 @@
 TEST_FORCE_LINK(test_string)
 
 #include "core/string/ustring.h"
+#include "core/variant/variant.h"
 
 namespace TestString {
 
@@ -2054,6 +2055,46 @@ TEST_CASE("[String] SHA1/SHA256/MD5") {
 	buf = s.md5_buffer();
 	CHECK(memcmp(md5_buf, buf.ptr(), 16) == 0);
 	CHECK(s.md5_text() == md5);
+}
+
+TEST_CASE("[String] XXH128 UTF-8 hashes") {
+	struct HashCase {
+		const char32_t *text;
+		const char *hash;
+	};
+	const HashCase test_cases[] = {
+		{ U"", "99aa06d3014798d86001c324468d497f" },
+		{ U"abc", "06b05ab6733a618578af5f94892f3950" },
+		{ U"Godot", "59ae947a83d7c76ff2f3bcf991a8a91c" },
+		{ U"Привет, Godot! 🌍", "a223326bd889b77efa4a85905bc209d0" },
+		{ U"é", "90326970ab18793af7940a006cf10cb3" },
+		{ U"e\u0301", "b23c1d2f7ba408b8dc0ba6f9447885a8" },
+	};
+
+	for (const HashCase &test_case : test_cases) {
+		const String value = test_case.text;
+		CHECK(value.xxh128_text() == test_case.hash);
+		const PackedByteArray buffer = value.xxh128_buffer();
+		REQUIRE(buffer.size() == 16);
+		CHECK(String::hex_encode_buffer(buffer.ptr(), buffer.size()) == test_case.hash);
+	}
+}
+
+TEST_CASE("[String] XXH128 built-in methods") {
+	Variant value = String("abc");
+	Variant result;
+	Callable::CallError error;
+	value.callp("xxh128_text", nullptr, 0, result, error);
+	REQUIRE(error.error == Callable::CallError::CALL_OK);
+	REQUIRE(result.get_type() == Variant::STRING);
+	const String text = result;
+	CHECK(text == "06b05ab6733a618578af5f94892f3950");
+
+	value.callp("xxh128_buffer", nullptr, 0, result, error);
+	REQUIRE(error.error == Callable::CallError::CALL_OK);
+	REQUIRE(result.get_type() == Variant::PACKED_BYTE_ARRAY);
+	const PackedByteArray buffer = result;
+	CHECK(buffer == text.hex_decode());
 }
 
 TEST_CASE("[String] Join") {

@@ -52,6 +52,7 @@
 
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
+#include "core/io/content_hash_policy.h"
 #include "core/io/marshalls.h"
 #include "core/os/os.h"
 #include "core/string/ustring.h"
@@ -1123,7 +1124,7 @@ void RenderingDeviceDriverMetal::shader_cache_free_entry(ShaderCacheEntry *p_ent
 	memdelete(p_entry);
 }
 
-std::optional<std::shared_ptr<MDLibrary>> RenderingDeviceDriverMetal::shader_cache_get_library(const SHA256Digest &key) {
+std::optional<std::shared_ptr<MDLibrary>> RenderingDeviceDriverMetal::shader_cache_get_library(const ShaderContentDigest &key) {
 	MutexLock lock(_shader_cache_lock);
 
 	if (ShaderCacheEntry **p = _shader_cache.getptr(key); p != nullptr) {
@@ -1137,7 +1138,7 @@ std::optional<std::shared_ptr<MDLibrary>> RenderingDeviceDriverMetal::shader_cac
 	return std::nullopt;
 }
 
-void RenderingDeviceDriverMetal::shader_cache_set_entry(const SHA256Digest &key, ShaderCacheEntry *p_entry) {
+void RenderingDeviceDriverMetal::shader_cache_set_entry(const ShaderContentDigest &key, ShaderCacheEntry *p_entry) {
 	MutexLock lock(_shader_cache_lock);
 	_shader_cache[key] = p_entry;
 }
@@ -2888,7 +2889,7 @@ RenderingDeviceDriverMetal::RenderingDeviceDriverMetal(RenderingContextDriverMet
 }
 
 RenderingDeviceDriverMetal::~RenderingDeviceDriverMetal() {
-	for (KeyValue<SHA256Digest, ShaderCacheEntry *> &kv : _shader_cache) {
+	for (KeyValue<ShaderContentDigest, ShaderCacheEntry *> &kv : _shader_cache) {
 		memdelete(kv.value);
 	}
 
@@ -3034,7 +3035,7 @@ Error RenderingDeviceDriverMetal::_initialize(uint32_t p_device_index, uint32_t 
 	pixel_formats = memnew(PixelFormats(device, device_properties->features));
 	device_profile = device_profile_from_properties(device_properties);
 	resource_cache = std::make_unique<MDResourceCache>(device, *pixel_formats, device_properties->limits.maxPerStageBufferCount);
-	shader_container_format = memnew(RenderingShaderContainerFormatMetal(&device_profile));
+	shader_container_format = memnew(RenderingShaderContainerFormatMetal(&device_profile, false, ContentHashPolicy::get_shader_algorithm()));
 
 	_check_capabilities();
 

@@ -33,10 +33,12 @@
 #ifdef GLES3_ENABLED
 
 #include "core/io/compression.h"
+#include "core/io/content_hash_policy.h"
 #include "core/io/dir_access.h"
 #include "core/string/string_builder.h"
 #include "drivers/gles3/rasterizer_util_gles3.h"
 #include "drivers/gles3/storage/config.h"
+#include "servers/rendering/shader_cache_key.h"
 
 #ifndef WEB_ENABLED
 #include "core/io/file_access.h"
@@ -154,7 +156,7 @@ void ShaderGLES3::_setup(const char *p_vertex_code, const char *p_fragment_code,
 	const String &version = String::utf8((const char *)glGetString(GL_VERSION));
 	tohash.append(version.is_empty() ? "unknown" : version);
 
-	base_sha256 = tohash.as_string().sha256_text();
+	cache_base_hash = ShaderCacheKey::hash_text(tohash.as_string(), cache_hash_algorithm);
 }
 
 RID ShaderGLES3::version_create() {
@@ -318,6 +320,7 @@ void ShaderGLES3::_get_uniform_locations(Version::Specialization &spec, Version 
 }
 
 void ShaderGLES3::_compile_specialization(Version::Specialization &spec, uint32_t p_variant, Version *p_version, uint64_t p_specialization) {
+	print_verbose(vformat("Shader source compilation: %s (variant %d, specialization %s).", name, p_variant, uitos(p_specialization)));
 	spec.id = glCreateProgram();
 	spec.ok = false;
 	GLint status;
@@ -557,6 +560,10 @@ static const char *shader_file_header = "GLSC";
 static const uint32_t cache_file_version = 3;
 #endif
 
+String ShaderGLES3::_get_cache_file_path(Version *p_version) {
+	return shader_cache_dir.path_join(ShaderCacheKey::relative_path(name, cache_hash, _version_get_sha1(p_version), ".cache", cache_hash_algorithm));
+}
+
 bool ShaderGLES3::_load_from_cache(Version *p_version) {
 #ifdef WEB_ENABLED // not supported in webgl
 	return false;
@@ -566,8 +573,7 @@ bool ShaderGLES3::_load_from_cache(Version *p_version) {
 		return false;
 	}
 #endif
-	String sha1 = _version_get_sha1(p_version);
-	String path = shader_cache_dir.path_join(name).path_join(base_sha256).path_join(sha1) + ".cache";
+	const String path = _get_cache_file_path(p_version);
 
 	Ref<FileAccess> f = FileAccess::open(path, FileAccess::READ);
 	if (f.is_null()) {
@@ -638,6 +644,7 @@ bool ShaderGLES3::_load_from_cache(Version *p_version) {
 		variants.push_back(std::move(variant));
 	}
 	p_version->variants = variants;
+	print_verbose(vformat("Shader cache primary hit: %s.", name));
 
 	return true;
 #endif // WEB_ENABLED
@@ -653,8 +660,7 @@ void ShaderGLES3::_save_to_cache(Version *p_version) {
 		return;
 	}
 #endif
-	String sha1 = _version_get_sha1(p_version);
-	String path = shader_cache_dir.path_join(name).path_join(base_sha256).path_join(sha1) + ".cache";
+	const String path = _get_cache_file_path(p_version);
 
 	Error error;
 	Ref<FileAccess> f = FileAccess::open(path, FileAccess::WRITE, &error);
@@ -715,7 +721,7 @@ void ShaderGLES3::_clear_version(Version *p_version) {
 
 void ShaderGLES3::_initialize_version(Version *p_version) {
 	ERR_FAIL_COND(p_version->variants.size() > 0);
-	bool use_cache = shader_cache_dir_valid && !(feedback_count > 0 && GLES3::Config::get_singleton()->disable_transform_feedback_shader_cache);
+	bool use_cache = !shader_cache_dir.is_empty() && !(feedback_count > 0 && GLES3::Config::get_singleton()->disable_transform_feedback_shader_cache);
 	if (use_cache && _load_from_cache(p_version)) {
 		return;
 	}
@@ -726,7 +732,7 @@ void ShaderGLES3::_initialize_version(Version *p_version) {
 		_compile_specialization(spec, i, p_version, specialization_default_mask);
 		p_version->variants[i].insert(specialization_default_mask, spec);
 	}
-	if (use_cache) {
+	if (use_cache && shader_cache_dir_valid) {
 		_save_to_cache(p_version);
 	}
 }
@@ -776,6 +782,7 @@ bool ShaderGLES3::version_free(RID p_version) {
 bool ShaderGLES3::shader_cache_cleanup_on_start = false;
 
 ShaderGLES3::ShaderGLES3() {
+	cache_hash_algorithm = ContentHashPolicy::get_shader_algorithm();
 }
 
 void ShaderGLES3::initialize(const String &p_general_defines, int p_base_texture_index) {
@@ -785,38 +792,15 @@ void ShaderGLES3::initialize(const String &p_general_defines, int p_base_texture
 	_init();
 
 	if (shader_cache_dir != String()) {
-		StringBuilder hash_build;
-
-		hash_build.append("[base_hash]");
-		hash_build.append(base_sha256);
-		hash_build.append("[general_defines]");
-		hash_build.append(general_defines.get_data());
+		Vector<CharString> cache_variants;
 		for (int i = 0; i < variant_count; i++) {
-			hash_build.append("[variant_defines:" + itos(i) + "]");
-			hash_build.append(variant_defines[i]);
+			cache_variants.push_back(CharString(variant_defines[i]));
 		}
-
-		base_sha256 = hash_build.as_string().sha256_text();
-
-		Ref<DirAccess> d = DirAccess::open(shader_cache_dir);
-		ERR_FAIL_COND(d.is_null());
-		if (d->change_dir(name) != OK) {
-			Error err = d->make_dir(name);
-			ERR_FAIL_COND(err != OK);
-			d->change_dir(name);
-		}
-
-		//erase other versions?
-		if (shader_cache_cleanup_on_start) {
-		}
-		//
-		if (d->change_dir(base_sha256) != OK) {
-			Error err = d->make_dir(base_sha256);
-			ERR_FAIL_COND(err != OK);
-		}
-		shader_cache_dir_valid = true;
-
-		print_verbose("Shader '" + name + "' SHA256: " + base_sha256);
+		cache_hash = ShaderCacheKey::hash_text(ShaderCacheKey::gles_group_input(cache_base_hash, general_defines, cache_variants), cache_hash_algorithm);
+		const String relative_directory = ShaderCacheKey::relative_path(name, cache_hash, String(), String(), cache_hash_algorithm);
+		const Error err = DirAccess::make_dir_recursive_absolute(shader_cache_dir.path_join(relative_directory));
+		shader_cache_dir_valid = err == OK || err == ERR_ALREADY_EXISTS;
+		print_verbose("Shader '" + name + "' " + (cache_hash_algorithm == HashingContext::HASH_XXH128 ? "XXH128: " : "SHA256: ") + cache_hash);
 	}
 
 	GLES3::Config *config = GLES3::Config::get_singleton();
