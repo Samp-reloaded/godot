@@ -916,6 +916,14 @@ static Error pack_model_mesh(RenderingServer &p_server, const Variant &p_mesh, b
 	return OK;
 }
 
+static uint64_t model_save_buffer_capacity(int64_t p_limit, int64_t p_remaining) {
+	const int64_t packed_bytes = p_limit - p_remaining;
+	// The packed streams dominate the output. Leave space for binary resource properties,
+	// materials and dependencies before the saver has to grow this buffer.
+	const int64_t overhead = MAX(int64_t(4096), packed_bytes / 8);
+	return MIN(p_limit, packed_bytes + overhead);
+}
+
 Dictionary SampProfiler::serialize_binary_static_mesh(const Array &p_surfaces, const String &p_path, int64_t p_maximum_bytes) const {
 	GodotProfileExecutionZone("godot_resources", "BinaryResource::serialize_static_mesh");
 	RenderingServer *server = RenderingServer::get_singleton();
@@ -936,7 +944,7 @@ Dictionary SampProfiler::serialize_binary_static_mesh(const Array &p_surfaces, c
 		return Dictionary{ { "error", packed } };
 	}
 	ResourceFormatSaverBinaryInstance saver;
-	return saver.save_to_buffer(p_path, view, limit);
+	return saver.save_to_buffer(p_path, view, limit, false, model_save_buffer_capacity(limit, remaining));
 }
 
 Dictionary SampProfiler::serialize_binary_static_model(const Array &p_meshes, const Dictionary &p_manifest,
@@ -1035,7 +1043,7 @@ Dictionary SampProfiler::_serialize_binary_model(const Array &p_meshes, const Di
 			"res://src/Samp.Godot/Caching/CachedModelGeometryResource.cs", "CSharpScript"), "CachedModelGeometryResource");
 	saver.set_detached_script(metadata, static_mesh_external_resource(scripts,
 			"res://src/Samp.Godot/Caching/CachedModelMetadataResource.cs", "CSharpScript"), "CachedModelMetadataResource");
-	return saver.save_to_buffer(p_path, root, limit);
+	return saver.save_to_buffer(p_path, root, limit, false, model_save_buffer_capacity(limit, remaining));
 }
 
 Dictionary SampProfiler::get_capabilities() const {

@@ -188,9 +188,9 @@ class ResourceFormatSaverBinaryInstance {
 	template <typename Callable>
 	decltype(auto) _profile_save_call(SaveProfileCall p_call, Callable &&p_action);
 
-	static void _pad_buffer(Ref<FileAccess> r_file, int p_bytes);
+	static void _pad_buffer(const Ref<FileAccess> &r_file, int p_bytes);
 	void _find_resources(const Variant &p_variant, bool p_main = false);
-	static void save_unicode_string(Ref<FileAccess> r_file, const String &p_string, bool p_bit_on_len = false);
+	static void save_unicode_string(const Ref<FileAccess> &r_file, const String &p_string, bool p_bit_on_len = false);
 	int get_string_index(const StringName &p_name);
 	Error _save(const String &p_path, const Ref<Resource> &p_resource, uint32_t p_flags, const Ref<FileAccess> &p_file,
 			const BorrowedByteArray *p_borrowed = nullptr);
@@ -207,11 +207,12 @@ public:
 	};
 	Error save(const String &p_path, const Ref<Resource> &p_resource, uint32_t p_flags = 0);
 	void set_detached_script(const Ref<Resource> &p_resource, const Ref<Resource> &p_dependency, const String &p_global_name);
-	Dictionary save_to_buffer(const String &p_path, const Ref<Resource> &p_resource, int64_t p_maximum_bytes, bool p_snapshot_detached_scene = false);
+	Dictionary save_to_buffer(const String &p_path, const Ref<Resource> &p_resource, int64_t p_maximum_bytes,
+			bool p_snapshot_detached_scene = false, uint64_t p_initial_capacity = 0);
 	Error save_detached_with_borrowed_bytes(const String &p_path, const Ref<Resource> &p_resource, int64_t p_maximum_bytes,
 			const PackedByteArray &p_marker, Span<uint8_t> p_bytes, PackedByteArray &r_metadata, uint64_t &r_prefix_size);
 	Error set_uid(const String &p_path, ResourceUID::ID p_uid);
-	static void write_variant(Ref<FileAccess> r_file, const Variant &p_property, HashMap<Ref<Resource>, int> &r_resource_map, HashMap<Ref<Resource>, int> &r_external_resources, HashMap<StringName, int> &r_string_map, const PropertyInfo &p_hint = PropertyInfo(), const BorrowedByteArray *p_borrowed = nullptr);
+	static void write_variant(const Ref<FileAccess> &r_file, const Variant &p_property, HashMap<Ref<Resource>, int> &r_resource_map, HashMap<Ref<Resource>, int> &r_external_resources, HashMap<StringName, int> &r_string_map, const PropertyInfo &p_hint = PropertyInfo(), const BorrowedByteArray *p_borrowed = nullptr);
 };
 
 class ResourceFormatSaverBinary : public ResourceFormatSaver {

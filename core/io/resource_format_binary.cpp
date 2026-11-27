@@ -1570,7 +1570,7 @@ bool ResourceFormatLoaderBinary::has_custom_uid_support() const {
 ///////////////////////////////////////////////////////////
 ///////////////////////////////////////////////////////////
 
-void ResourceFormatSaverBinaryInstance::_pad_buffer(Ref<FileAccess> r_file, int p_bytes) {
+void ResourceFormatSaverBinaryInstance::_pad_buffer(const Ref<FileAccess> &r_file, int p_bytes) {
 	int extra = 4 - (p_bytes % 4);
 	if (extra < 4) {
 		for (int i = 0; i < extra; i++) {
@@ -1579,7 +1579,7 @@ void ResourceFormatSaverBinaryInstance::_pad_buffer(Ref<FileAccess> r_file, int 
 	}
 }
 
-void ResourceFormatSaverBinaryInstance::write_variant(Ref<FileAccess> r_file, const Variant &p_property, HashMap<Ref<Resource>, int> &r_resource_map, HashMap<Ref<Resource>, int> &r_external_resources, HashMap<StringName, int> &r_string_map, const PropertyInfo &p_hint, const BorrowedByteArray *p_borrowed) {
+void ResourceFormatSaverBinaryInstance::write_variant(const Ref<FileAccess> &r_file, const Variant &p_property, HashMap<Ref<Resource>, int> &r_resource_map, HashMap<Ref<Resource>, int> &r_external_resources, HashMap<StringName, int> &r_string_map, const PropertyInfo &p_hint, const BorrowedByteArray *p_borrowed) {
 	switch (p_property.get_type()) {
 		case Variant::NIL: {
 			r_file->store_32(VARIANT_NIL);
@@ -2180,7 +2180,7 @@ void ResourceFormatSaverBinaryInstance::_find_resources(const Variant &p_variant
 	}
 }
 
-void ResourceFormatSaverBinaryInstance::save_unicode_string(Ref<FileAccess> r_file, const String &p_string, bool p_bit_on_len) {
+void ResourceFormatSaverBinaryInstance::save_unicode_string(const Ref<FileAccess> &r_file, const String &p_string, bool p_bit_on_len) {
 	CharString utf8 = p_string.utf8();
 	if (p_bit_on_len) {
 		r_file->store_32(uint32_t((utf8.length() + 1) | 0x80000000));
@@ -2289,6 +2289,9 @@ class BinaryResourceOutput : public FileAccessMemory {
 public:
 	explicit BinaryResourceOutput(uint64_t p_limit, Span<uint8_t> p_borrowed = {}) :
 			limit(p_limit), borrowed(p_borrowed) {}
+	bool reserve_initial(uint64_t p_capacity) {
+		return p_capacity == 0 || _grow(MIN(p_capacity, limit));
+	}
 	uint64_t get_position() const override { return position; }
 	uint64_t get_length() const override { return length; }
 	Error get_error() const override { return error; }
@@ -2359,7 +2362,8 @@ void ResourceFormatSaverBinaryInstance::set_detached_script(const Ref<Resource> 
 	detached_scripts.insert(p_resource, { p_dependency, p_global_name });
 }
 
-Dictionary ResourceFormatSaverBinaryInstance::save_to_buffer(const String &p_path, const Ref<Resource> &p_resource, int64_t p_maximum_bytes, bool p_snapshot_detached_scene) {
+Dictionary ResourceFormatSaverBinaryInstance::save_to_buffer(const String &p_path, const Ref<Resource> &p_resource, int64_t p_maximum_bytes,
+		bool p_snapshot_detached_scene, uint64_t p_initial_capacity) {
 	GodotProfileExecutionZone("godot_resources", "BinaryResource::save_to_buffer");
 	Dictionary result;
 	if (p_maximum_bytes <= 0) {
@@ -2367,6 +2371,10 @@ Dictionary ResourceFormatSaverBinaryInstance::save_to_buffer(const String &p_pat
 		return result;
 	}
 	Ref<BinaryResourceOutput<>> output = memnew(BinaryResourceOutput<>(p_maximum_bytes));
+	if (!output->reserve_initial(p_initial_capacity)) {
+		result["error"] = output->get_error();
+		return result;
+	}
 	// A canonical PackedScene belongs only to this save job. Retain the same
 	// value-only bundle that dependency discovery inspected.
 	detached_scene_snapshot_owner = p_snapshot_detached_scene ? p_resource.ptr() : nullptr;
