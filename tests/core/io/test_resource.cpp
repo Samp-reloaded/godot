@@ -32,6 +32,7 @@
 
 TEST_FORCE_LINK(test_resource)
 
+#include "core/io/file_access.h"
 #include "core/io/missing_resource.h"
 #include "core/io/resource.h"
 #include "core/io/resource_format_binary.h"
@@ -667,6 +668,40 @@ TEST_CASE("[Resource] Private save views retain binary bytes and dependencies") 
 	CHECK(PackedStringArray(ordinary["dependencies"]) == PackedStringArray(optimized["dependencies"]));
 	CHECK(PackedStringArray(optimized["dependencies"]).size() == 1);
 	external->set_path_cache(String());
+}
+
+TEST_CASE("[Resource] Packed vector output matches scalar encoding") {
+	const PackedVector3Array faces{ Vector3(1.25, -2.5, 0.5), Vector3(-0.0, 9.125, -1.0), Vector3(16.0, 4.5, 0.0) };
+	const String packed_path = TestUtils::get_temp_path("packed_vectors.bin");
+	const String scalar_path = TestUtils::get_temp_path("scalar_vectors.bin");
+	for (bool big_endian : { false, true }) {
+		HashMap<Ref<Resource>, int> internal;
+		HashMap<Ref<Resource>, int> external;
+		HashMap<StringName, int> strings;
+		Ref<FileAccess> packed = FileAccess::open(packed_path, FileAccess::WRITE);
+		REQUIRE(packed.is_valid());
+		packed->set_big_endian(big_endian);
+		ResourceFormatSaverBinaryInstance::write_variant(packed, faces, internal, external, strings);
+		packed.unref();
+
+		Ref<FileAccess> scalar = FileAccess::open(scalar_path, FileAccess::WRITE);
+		REQUIRE(scalar.is_valid());
+		scalar->set_big_endian(big_endian);
+		REQUIRE(scalar->store_32(uint32_t(faces.size())));
+		for (const Vector3 &point : faces) {
+			REQUIRE(scalar->store_real(point.x));
+			REQUIRE(scalar->store_real(point.y));
+			REQUIRE(scalar->store_real(point.z));
+		}
+		scalar.unref();
+
+		packed = FileAccess::open(packed_path, FileAccess::READ);
+		REQUIRE(packed.is_valid());
+		packed->seek(sizeof(uint32_t)); // Skip the packed vector variant ID.
+		const PackedByteArray expected = FileAccess::get_file_as_bytes(scalar_path);
+		CHECK(packed->get_buffer(expected.size()) == expected);
+		CHECK(packed->get_position() == packed->get_length());
+	}
 }
 
 } // namespace TestResource

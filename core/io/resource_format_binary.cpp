@@ -1579,6 +1579,19 @@ void ResourceFormatSaverBinaryInstance::_pad_buffer(const Ref<FileAccess> &r_fil
 	}
 }
 
+template <typename T>
+static bool store_native_packed_array(const Ref<FileAccess> &r_file, const Vector<T> &p_values) {
+	static_assert(std::is_trivially_copyable_v<T>);
+	const uint16_t native_one = 1;
+	if (r_file->is_big_endian() || *reinterpret_cast<const uint8_t *>(&native_one) == 0) {
+		return false;
+	}
+	if (!p_values.is_empty()) {
+		r_file->store_buffer(reinterpret_cast<const uint8_t *>(p_values.ptr()), uint64_t(p_values.size()) * sizeof(T));
+	}
+	return true;
+}
+
 void ResourceFormatSaverBinaryInstance::write_variant(const Ref<FileAccess> &r_file, const Variant &p_property, HashMap<Ref<Resource>, int> &r_resource_map, HashMap<Ref<Resource>, int> &r_external_resources, HashMap<StringName, int> &r_string_map, const PropertyInfo &p_hint, const BorrowedByteArray *p_borrowed) {
 	switch (p_property.get_type()) {
 		case Variant::NIL: {
@@ -1914,6 +1927,9 @@ void ResourceFormatSaverBinaryInstance::write_variant(const Ref<FileAccess> &r_f
 			Vector<int64_t> arr = p_property;
 			int len = arr.size();
 			r_file->store_32(uint32_t(len));
+			if (store_native_packed_array(r_file, arr)) {
+				break;
+			}
 			const int64_t *r = arr.ptr();
 			for (int i = 0; i < len; i++) {
 				r_file->store_64(uint64_t(r[i]));
@@ -1925,6 +1941,9 @@ void ResourceFormatSaverBinaryInstance::write_variant(const Ref<FileAccess> &r_f
 			Vector<float> arr = p_property;
 			int len = arr.size();
 			r_file->store_32(uint32_t(len));
+			if (store_native_packed_array(r_file, arr)) {
+				break;
+			}
 			const float *r = arr.ptr();
 			for (int i = 0; i < len; i++) {
 				r_file->store_float(r[i]);
@@ -1936,6 +1955,9 @@ void ResourceFormatSaverBinaryInstance::write_variant(const Ref<FileAccess> &r_f
 			Vector<double> arr = p_property;
 			int len = arr.size();
 			r_file->store_32(uint32_t(len));
+			if (store_native_packed_array(r_file, arr)) {
+				break;
+			}
 			const double *r = arr.ptr();
 			for (int i = 0; i < len; i++) {
 				r_file->store_double(r[i]);
@@ -1958,6 +1980,10 @@ void ResourceFormatSaverBinaryInstance::write_variant(const Ref<FileAccess> &r_f
 			Vector<Vector2> arr = p_property;
 			int len = arr.size();
 			r_file->store_32(uint32_t(len));
+			static_assert(sizeof(Vector2) == 2 * sizeof(real_t));
+			if (store_native_packed_array(r_file, arr)) {
+				break;
+			}
 			const Vector2 *r = arr.ptr();
 			for (int i = 0; i < len; i++) {
 				r_file->store_real(r[i].x);
@@ -1970,6 +1996,10 @@ void ResourceFormatSaverBinaryInstance::write_variant(const Ref<FileAccess> &r_f
 			Vector<Vector3> arr = p_property;
 			int len = arr.size();
 			r_file->store_32(uint32_t(len));
+			static_assert(sizeof(Vector3) == 3 * sizeof(real_t));
+			if (store_native_packed_array(r_file, arr)) {
+				break;
+			}
 			const Vector3 *r = arr.ptr();
 			for (int i = 0; i < len; i++) {
 				r_file->store_real(r[i].x);
@@ -1983,6 +2013,10 @@ void ResourceFormatSaverBinaryInstance::write_variant(const Ref<FileAccess> &r_f
 			Vector<Color> arr = p_property;
 			int len = arr.size();
 			r_file->store_32(uint32_t(len));
+			static_assert(sizeof(Color) == 4 * sizeof(float));
+			if (store_native_packed_array(r_file, arr)) {
+				break;
+			}
 			const Color *r = arr.ptr();
 			for (int i = 0; i < len; i++) {
 				r_file->store_float(r[i].r);
@@ -1997,6 +2031,10 @@ void ResourceFormatSaverBinaryInstance::write_variant(const Ref<FileAccess> &r_f
 			Vector<Vector4> arr = p_property;
 			int len = arr.size();
 			r_file->store_32(uint32_t(len));
+			static_assert(sizeof(Vector4) == 4 * sizeof(real_t));
+			if (store_native_packed_array(r_file, arr)) {
+				break;
+			}
 			const Vector4 *r = arr.ptr();
 			for (int i = 0; i < len; i++) {
 				r_file->store_real(r[i].x);
