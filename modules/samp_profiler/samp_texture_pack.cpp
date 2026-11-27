@@ -245,7 +245,7 @@ Dictionary SampProfiler::serialize_binary_texture_dictionary(const String &p_pat
 			"res://src/Samp.Godot/Caching/CachedTextureDictionaryResource.cs", "CSharpScript");
 	ResourceFormatSaverBinaryInstance saver;
 	saver.set_detached_script(dictionary, script, "CachedTextureDictionaryResource");
-	Dictionary encoded = saver.save_to_buffer(p_path, dictionary, maximum_bytes);
+	Dictionary encoded = saver.save_view_to_buffer(p_path, dictionary, maximum_bytes);
 	// These links were never registered. Clear their private path caches so their
 	// destruction does not require a lookup under ResourceCache's global lock.
 	script->set_path_cache(String());

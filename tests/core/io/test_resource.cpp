@@ -32,10 +32,13 @@
 
 TEST_FORCE_LINK(test_resource)
 
+#include "core/io/missing_resource.h"
 #include "core/io/resource.h"
+#include "core/io/resource_format_binary.h"
 #include "core/io/resource_loader.h"
 #include "core/io/resource_saver.h"
 #include "core/object/class_db.h"
+#include "core/variant/array.h"
 #include "scene/main/node.h"
 #include "tests/test_utils.h"
 
@@ -624,6 +627,46 @@ TEST_CASE("[Resource] Breaking circular references on save") {
 
 	// Break circular reference to avoid memory leak
 	resource_c->remove_meta("next");
+}
+
+TEST_CASE("[Resource] Private save views retain binary bytes and dependencies") {
+	Ref<MissingResource> external;
+	external.instantiate();
+	external->set_original_class("ImageTexture");
+	external->set_path_cache("res://test_data/save_view_texture.res");
+
+	Ref<MissingResource> mesh;
+	mesh.instantiate();
+	mesh->set_original_class("ArrayMesh");
+	mesh->set_recording_properties(true);
+	mesh->set_scene_unique_id("mesh");
+	mesh->set_name("surface");
+	Array surfaces;
+	surfaces.push_back(Dictionary{ { "texture", external }, { "packed", String("vertex stream").to_utf8_buffer() } });
+	mesh->set(SNAME("_surfaces"), surfaces);
+	mesh->set_meta(SNAME("profile"), "world");
+
+	Ref<MissingResource> root;
+	root.instantiate();
+	root->set_original_class("Resource");
+	root->set_recording_properties(true);
+	root->set_scene_unique_id("root");
+	Array meshes;
+	meshes.push_back(mesh);
+	meshes.push_back(mesh);
+	root->set(SNAME("Meshes"), meshes);
+
+	const String path = TestUtils::get_temp_path("save_view.res");
+	ResourceFormatSaverBinaryInstance ordinary_saver;
+	ResourceFormatSaverBinaryInstance view_saver;
+	const Dictionary ordinary = ordinary_saver.save_to_buffer(path, root, 4096);
+	const Dictionary optimized = view_saver.save_view_to_buffer(path, root, 4096);
+	REQUIRE(int(ordinary["error"]) == OK);
+	REQUIRE(int(optimized["error"]) == OK);
+	CHECK(PackedByteArray(ordinary["bytes"]) == PackedByteArray(optimized["bytes"]));
+	CHECK(PackedStringArray(ordinary["dependencies"]) == PackedStringArray(optimized["dependencies"]));
+	CHECK(PackedStringArray(optimized["dependencies"]).size() == 1);
+	external->set_path_cache(String());
 }
 
 } // namespace TestResource

@@ -317,5 +317,5 @@ Dictionary SampProfiler::serialize_binary_model_save_view(const Ref<RefCounted> 
 	for (const SampModelSaveView::ScriptLink &script : captured->scripts) {
 		saver.set_detached_script(script.owner, script.script, script.global_name);
 	}
-	return saver.save_to_buffer(p_path, captured->root, MIN(p_maximum_bytes, MAX_CAPTURE_BYTES));
+	return saver.save_view_to_buffer(p_path, captured->root, MIN(p_maximum_bytes, MAX_CAPTURE_BYTES));
 }

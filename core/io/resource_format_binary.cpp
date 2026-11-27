@@ -2086,8 +2086,11 @@ void ResourceFormatSaverBinaryInstance::_find_resources(const Variant &p_variant
 			}
 
 			List<PropertyInfo> property_list;
-			LocalVector<StringName> shader_storage_names;
+			LocalVector<StringName> storage_names;
+			LocalVector<Variant> storage_values;
 			const bool native_shader = &res->get_gdtype() == &ShaderMaterial::get_gdtype_static() && res->get_script_instance() == nullptr;
+			const bool save_view = snapshot_save_views && &res->get_gdtype() == &MissingResource::get_gdtype_static() &&
+					res->get_script_instance() == nullptr && static_cast<const MissingResource *>(res.ptr())->is_recording_properties();
 			if (native_shader) {
 				GodotProfileExecutionZone("godot_resources", "BinaryResource::snapshot_shader_properties");
 				_profile_save_call(SaveProfileCall::DISCOVER_LIST, [&]() { res->get_property_list(&property_list); });
@@ -2098,8 +2101,8 @@ void ResourceFormatSaverBinaryInstance::_find_resources(const Variant &p_variant
 			for (const PropertyInfo &E : property_list) {
 				if (E.usage & PROPERTY_USAGE_STORAGE) {
 					const StringName property_name = E.name;
-					if (native_shader) {
-						shader_storage_names.push_back(property_name);
+					if (native_shader || save_view) {
+						storage_names.push_back(property_name);
 					}
 					Variant value;
 					if (!(E.usage & PROPERTY_USAGE_RESOURCE_NOT_PERSISTENT) && is_native_mesh_surface_property(res.ptr(), E, property_name)) {
@@ -2132,15 +2135,20 @@ void ResourceFormatSaverBinaryInstance::_find_resources(const Variant &p_variant
 					} else {
 						_find_resources(value);
 					}
+					if (save_view) {
+						storage_values.push_back(std::move(value));
+					}
 				}
 			}
 
-			if (native_shader) {
-				// These uniforms were used to discover the external dependency table.
-				// Use the same interned storage names and flags when encoding this native material.
-				ShaderPropertySnapshot &snapshot = shader_property_snapshots[res.ptr()];
+			if (native_shader || save_view) {
+				// These fields determine the dependency table. A private save view is
+				// immutable for this save, so encoding can use the same field values.
+				PropertySnapshot &snapshot = property_snapshots[res.ptr()];
 				snapshot.properties = std::move(property_list);
-				snapshot.storage_names = std::move(shader_storage_names);
+				snapshot.storage_names = std::move(storage_names);
+				snapshot.storage_values = std::move(storage_values);
+				snapshot.captured_values = save_view;
 			}
 			saved_resources.push_back(res);
 
@@ -2398,13 +2406,23 @@ Dictionary ResourceFormatSaverBinaryInstance::save_to_buffer(const String &p_pat
 	return result;
 }
 
+Dictionary ResourceFormatSaverBinaryInstance::save_view_to_buffer(const String &p_path, const Ref<Resource> &p_resource,
+		int64_t p_maximum_bytes, uint64_t p_initial_capacity) {
+	snapshot_save_views = true;
+	Dictionary result = save_to_buffer(p_path, p_resource, p_maximum_bytes, false, p_initial_capacity);
+	snapshot_save_views = false;
+	return result;
+}
+
 Error ResourceFormatSaverBinaryInstance::save_detached_with_borrowed_bytes(const String &p_path, const Ref<Resource> &p_resource,
 		int64_t p_maximum_bytes, const PackedByteArray &p_marker, Span<uint8_t> p_bytes,
 		PackedByteArray &r_metadata, uint64_t &r_prefix_size) {
 	ERR_FAIL_COND_V(p_maximum_bytes <= 0 || p_marker.is_empty() || p_bytes.is_empty() || p_bytes.size() > INT32_MAX, ERR_INVALID_PARAMETER);
 	Ref<BinaryResourceOutput<true>> output = memnew(BinaryResourceOutput<true>(p_maximum_bytes, p_bytes));
 	const BorrowedByteArray borrowed{ p_marker.ptr(), p_bytes };
+	snapshot_save_views = true;
 	const Error saved = _save(p_path, p_resource, ResourceSaver::FLAG_NONE, output, &borrowed);
+	snapshot_save_views = false;
 	RETURN_IF_ERROR(output->get_error());
 	RETURN_IF_ERROR(saved);
 	if (!external_resources.is_empty() || output->get_prefix_size() == UINT64_MAX) {
@@ -2538,23 +2556,23 @@ Error ResourceFormatSaverBinaryInstance::_save(const String &p_path, const Ref<R
 			}
 
 			List<PropertyInfo> property_list;
-			const ShaderPropertySnapshot *shader_snapshot = shader_property_snapshots.getptr(E.ptr());
-			if (!shader_snapshot) {
+			const PropertySnapshot *snapshot = property_snapshots.getptr(E.ptr());
+			const bool save_view = snapshot && snapshot->captured_values;
+			if (!snapshot) {
 				_profile_save_call(SaveProfileCall::COLLECT_LIST, [&]() { E->get_property_list(&property_list); });
 			}
 
 #ifdef GODOT_USE_PERFETTO
-			if (save_profile && shader_snapshot) {
-				save_profile->interned_shader_property_names += shader_snapshot->storage_names.size();
+			if (save_profile && snapshot && !save_view) {
+				save_profile->interned_shader_property_names += snapshot->storage_names.size();
 			}
 #endif
-			const List<PropertyInfo> &properties = shader_snapshot ? shader_snapshot->properties : property_list;
-			uint32_t shader_storage_index = 0;
+			const List<PropertyInfo> &properties = snapshot ? snapshot->properties : property_list;
+			uint32_t storage_index = 0;
 			for (const PropertyInfo &F : properties) {
 				const bool is_storage = F.usage & PROPERTY_USAGE_STORAGE;
-				const StringName *interned_name = shader_snapshot && is_storage
-						? &shader_snapshot->storage_names[shader_storage_index++]
-						: nullptr;
+				const bool has_storage_snapshot = snapshot && is_storage;
+				const uint32_t snapshot_index = has_storage_snapshot ? storage_index++ : 0;
 				if ((detached && F.name == "script") || (skip_editor && F.name.begins_with("__editor"))) {
 					continue;
 				}
@@ -2563,7 +2581,7 @@ Error ResourceFormatSaverBinaryInstance::_save(const String &p_path, const Ref<R
 				}
 
 				if (is_storage || missing_resource_properties.has(F.name)) {
-					const StringName property_name = interned_name ? *interned_name : StringName(F.name);
+					const StringName property_name = has_storage_snapshot ? snapshot->storage_names[snapshot_index] : StringName(F.name);
 					Property p;
 					p.name_idx = get_string_index(property_name);
 
@@ -2577,8 +2595,13 @@ Error ResourceFormatSaverBinaryInstance::_save(const String &p_path, const Ref<R
 					} else if (E.ptr() == detached_scene_snapshot_owner && property_name == SNAME("_bundled")) {
 						p.value = detached_scene_snapshot;
 					} else {
-						const Variant *snapshot = is_native_mesh_surface_property(E.ptr(), F, property_name) ? mesh_surface_snapshots.getptr(E.ptr()) : nullptr;
-						p.value = snapshot ? *snapshot : _profile_save_call(SaveProfileCall::COLLECT_GET, [&]() { return E->get(property_name); });
+						const Variant *stored = nullptr;
+						if (save_view && has_storage_snapshot) {
+							stored = &snapshot->storage_values[snapshot_index];
+						} else if (is_native_mesh_surface_property(E.ptr(), F, property_name)) {
+							stored = mesh_surface_snapshots.getptr(E.ptr());
+						}
+						p.value = stored ? *stored : _profile_save_call(SaveProfileCall::COLLECT_GET, [&]() { return E->get(property_name); });
 					}
 
 					if (F.type == Variant::OBJECT && missing_resource_properties.has(F.name)) {
@@ -2589,10 +2612,20 @@ Error ResourceFormatSaverBinaryInstance::_save(const String &p_path, const Ref<R
 						}
 					}
 
-					bool is_script = property_name == CoreStringName(script);
-					Variant default_value = is_script ? Variant() : _profile_save_call(SaveProfileCall::COLLECT_DEFAULT, [&]() {
-						return PropertyUtils::get_property_default_value(E.ptr(), property_name);
-					});
+					Variant default_value;
+					if (property_name != CoreStringName(script)) {
+						const Variant *cached_default = save_view ? save_view_defaults.getptr(property_name) : nullptr;
+						if (cached_default) {
+							default_value = *cached_default;
+						} else {
+							default_value = _profile_save_call(SaveProfileCall::COLLECT_DEFAULT, [&]() {
+								return PropertyUtils::get_property_default_value(E.ptr(), property_name);
+							});
+							if (save_view) {
+								save_view_defaults.insert(property_name, default_value);
+							}
+						}
+					}
 
 					if (default_value.get_type() != Variant::NIL && bool(Variant::evaluate(Variant::OP_EQUAL, p.value, default_value))) {
 						continue;
@@ -2605,7 +2638,8 @@ Error ResourceFormatSaverBinaryInstance::_save(const String &p_path, const Ref<R
 	}
 
 	mesh_surface_snapshots.clear();
-	shader_property_snapshots.clear();
+	property_snapshots.clear();
+	save_view_defaults.clear();
 
 #ifdef GODOT_USE_PERFETTO
 	if (profile_getters && profile_generation == godot_perfetto_capture_generation()) {

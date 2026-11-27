@@ -159,11 +159,15 @@ class ResourceFormatSaverBinaryInstance {
 
 	// The keys are owned by saved_resources for this save.
 	HashMap<const Resource *, Variant> mesh_surface_snapshots;
-	struct ShaderPropertySnapshot {
+	struct PropertySnapshot {
 		List<PropertyInfo> properties;
 		LocalVector<StringName> storage_names;
+		LocalVector<Variant> storage_values;
+		bool captured_values = false;
 	};
-	HashMap<const Resource *, ShaderPropertySnapshot> shader_property_snapshots;
+	HashMap<const Resource *, PropertySnapshot> property_snapshots;
+	bool snapshot_save_views = false;
+	HashMap<StringName, Variant> save_view_defaults;
 	const Resource *detached_scene_snapshot_owner = nullptr;
 	Variant detached_scene_snapshot;
 
@@ -209,6 +213,8 @@ public:
 	void set_detached_script(const Ref<Resource> &p_resource, const Ref<Resource> &p_dependency, const String &p_global_name);
 	Dictionary save_to_buffer(const String &p_path, const Ref<Resource> &p_resource, int64_t p_maximum_bytes,
 			bool p_snapshot_detached_scene = false, uint64_t p_initial_capacity = 0);
+	Dictionary save_view_to_buffer(const String &p_path, const Ref<Resource> &p_resource, int64_t p_maximum_bytes,
+			uint64_t p_initial_capacity = 0);
 	Error save_detached_with_borrowed_bytes(const String &p_path, const Ref<Resource> &p_resource, int64_t p_maximum_bytes,
 			const PackedByteArray &p_marker, Span<uint8_t> p_bytes, PackedByteArray &r_metadata, uint64_t &r_prefix_size);
 	Error set_uid(const String &p_path, ResourceUID::ID p_uid);

@@ -506,7 +506,7 @@ Dictionary SampProfiler::serialize_binary_texture_leaf(const PackedByteArray &p_
 
 	// FLAG_NONE keeps both Resources pathless. The synthetic name gives their local IDs a stable seed.
 	ResourceFormatSaverBinaryInstance saver;
-	Dictionary encoded = saver.save_to_buffer("res://samp/texture-leaf.res", view, MIN(p_maximum_bytes, maximum_buffer_bytes));
+	Dictionary encoded = saver.save_view_to_buffer("res://samp/texture-leaf.res", view, MIN(p_maximum_bytes, maximum_buffer_bytes));
 	if (int64_t(encoded["error"]) == OK && !PackedStringArray(encoded["dependencies"]).is_empty()) {
 		rejected["error"] = ERR_INVALID_DATA;
 		return rejected;
@@ -944,7 +944,7 @@ Dictionary SampProfiler::serialize_binary_static_mesh(const Array &p_surfaces, c
 		return Dictionary{ { "error", packed } };
 	}
 	ResourceFormatSaverBinaryInstance saver;
-	return saver.save_to_buffer(p_path, view, limit, false, model_save_buffer_capacity(limit, remaining));
+	return saver.save_view_to_buffer(p_path, view, limit, model_save_buffer_capacity(limit, remaining));
 }
 
 Dictionary SampProfiler::serialize_binary_static_model(const Array &p_meshes, const Dictionary &p_manifest,
@@ -1043,7 +1043,7 @@ Dictionary SampProfiler::_serialize_binary_model(const Array &p_meshes, const Di
 			"res://src/Samp.Godot/Caching/CachedModelGeometryResource.cs", "CSharpScript"), "CachedModelGeometryResource");
 	saver.set_detached_script(metadata, static_mesh_external_resource(scripts,
 			"res://src/Samp.Godot/Caching/CachedModelMetadataResource.cs", "CSharpScript"), "CachedModelMetadataResource");
-	return saver.save_to_buffer(p_path, root, limit, false, model_save_buffer_capacity(limit, remaining));
+	return saver.save_view_to_buffer(p_path, root, limit, model_save_buffer_capacity(limit, remaining));
 }
 
 Dictionary SampProfiler::get_capabilities() const {
