@@ -82,6 +82,7 @@ public:
 			const PackedInt32Array &p_texture_rows, const PackedInt32Array &p_mip_rows, const PackedStringArray &p_member_paths, int64_t p_maximum_bytes) const;
 	Dictionary write_binary_texture_pack(const String &p_staging_path, const PackedByteArray &p_payload, const Array &p_members, bool p_use_xxh128) const;
 	Dictionary write_binary_texture_pack_members(const String &p_staging_path, const Array &p_members, bool p_use_xxh128) const;
+	Dictionary inspect_binary_pack_payload(const PackedByteArray &p_bytes) const;
 	Dictionary generate_indexed_normals(const PackedVector3Array &p_positions, const PackedInt32Array &p_clockwise_indices) const;
 	Dictionary serialize_binary_static_mesh(const Array &p_surfaces, const String &p_path, int64_t p_maximum_bytes) const;
 	Dictionary serialize_binary_static_model(const Array &p_meshes, const Dictionary &p_manifest,

@@ -158,6 +158,7 @@ void SampProfiler::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("serialize_binary_texture_dictionary", "path", "names", "masks", "texture_rows", "mip_rows", "member_paths", "maximum_bytes"), &SampProfiler::serialize_binary_texture_dictionary);
 	ClassDB::bind_method(D_METHOD("write_binary_texture_pack", "staging_path", "payload", "members", "use_xxh128"), &SampProfiler::write_binary_texture_pack);
 	ClassDB::bind_method(D_METHOD("write_binary_texture_pack_members", "staging_path", "members", "use_xxh128"), &SampProfiler::write_binary_texture_pack_members);
+	ClassDB::bind_method(D_METHOD("inspect_binary_pack_payload", "bytes"), &SampProfiler::inspect_binary_pack_payload);
 	ClassDB::bind_method(D_METHOD("generate_indexed_normals", "positions", "clockwise_indices"), &SampProfiler::generate_indexed_normals);
 	ClassDB::bind_method(D_METHOD("serialize_binary_static_mesh", "surfaces", "path", "maximum_bytes"), &SampProfiler::serialize_binary_static_mesh);
 	ClassDB::bind_method(D_METHOD("serialize_binary_static_model", "meshes", "manifest", "path", "maximum_bytes"), &SampProfiler::serialize_binary_static_model);

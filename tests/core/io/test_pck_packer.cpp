@@ -32,13 +32,18 @@
 
 TEST_FORCE_LINK(test_pck_packer)
 
+#include "core/config/engine.h"
 #include "core/io/content_hash.h"
 #include "core/io/delta_encoding.h"
+#include "core/io/dir_access.h"
 #include "core/io/file_access.h"
 #include "core/io/file_access_pack.h"
 #include "core/io/pck_packer.h"
 #include "core/os/os.h"
+#include "core/variant/array.h"
+#include "core/variant/dictionary.h"
 #include "core/version.h"
+#include "modules/modules_enabled.gen.h"
 #include "tests/test_tools.h"
 #include "tests/test_utils.h"
 
@@ -221,6 +226,48 @@ TEST_CASE("[PCKPacker] Preplanned packs hash the finalized byte stream") {
 		CHECK(digest == exact.digest);
 	}
 }
+
+#ifdef MODULE_SAMP_PROFILER_ENABLED
+TEST_CASE("[PCKPacker] Native pack payload receipts match raw members in V4 and V5") {
+	Object *profiler = Engine::get_singleton()->get_singleton_object(SNAME("SampProfiler"));
+	REQUIRE(profiler != nullptr);
+	const PackedByteArray source = String("abc").to_utf8_buffer();
+	const Dictionary payload = profiler->call(SNAME("inspect_binary_pack_payload"), source);
+	CHECK(int64_t(payload["size"]) == source.size());
+	CHECK(String(payload["xxh128"]) == "06b05ab6733a618578af5f94892f3950");
+	CHECK(PackedByteArray(payload["bytes"]) == source);
+	Array members;
+	members.push_back(Dictionary{ { "path", "res://pack-payload-fixture/raw.res" }, { "bytes", payload["bytes"] } });
+
+	for (bool use_xxh128 : { false, true }) {
+		const String path = TestUtils::get_temp_path(use_xxh128 ? "native_raw_v5.pck" : "native_raw_v4.pck");
+		if (FileAccess::exists(path)) {
+			REQUIRE(DirAccess::remove_absolute(path) == OK);
+		}
+		const Dictionary pack = profiler->call(SNAME("write_binary_texture_pack_members"), path, members, use_xxh128);
+		REQUIRE(int(pack["error"]) == OK);
+		CHECK(PackedInt64Array(pack["member_sizes"]) == PackedInt64Array{ source.size() });
+		CHECK(ContentHash::hex(pack["member_digests"]) == (use_xxh128 ? String(payload["xxh128"]) : String("900150983cd24fb0d6963f7d28e17f72")));
+
+		const PackedByteArray image = FileAccess::get_file_as_bytes(path);
+		CHECK(int64_t(pack["pack_size"]) == image.size());
+		ContentHash::Result digest;
+		REQUIRE(ContentHash::hash_buffer(image, HashingContext::HASH_XXH128, digest) == OK);
+		CHECK(PackedByteArray(pack["pack_digest"]) == digest.digest);
+
+		Ref<FileAccess> file = FileAccess::open(path, FileAccess::READ);
+		REQUIRE(file.is_valid());
+		file->seek(4);
+		CHECK(file->get_32() == (use_xxh128 ? PACK_FORMAT_VERSION_V5 : PACK_FORMAT_VERSION_V4));
+		file->seek(24);
+		const uint64_t file_base = file->get_64();
+		file->seek(file_base);
+		CHECK(file->get_buffer(source.size()) == source);
+		file.unref();
+		REQUIRE(DirAccess::remove_absolute(path) == OK);
+	}
+}
+#endif
 
 TEST_CASE("[PCKPacker] Content hash algorithms survive pack round trips") {
 	PackedData *packed_data = PackedData::get_singleton();
