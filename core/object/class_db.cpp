@@ -1919,6 +1919,18 @@ void ClassDB::get_extensions_for_type(const StringName &p_class, List<String> *p
 	}
 }
 
+Variant ClassDB::class_get_cached_default_property_value(const StringName &p_class, const StringName &p_property, bool *r_valid) {
+	DefaultPropertyValue value;
+	{
+		RWLockRead lock(class_defaults_lock);
+		value = find_default_value(p_class, p_property);
+	}
+	if (r_valid != nullptr) {
+		*r_valid = bool(value);
+	}
+	return value ? *value : Variant();
+}
+
 Variant ClassDB::class_get_default_property_value(const StringName &p_class, const StringName &p_property, bool *r_valid) {
 	DefaultPropertyValue value;
 	bool cached;

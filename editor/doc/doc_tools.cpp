@@ -385,7 +385,7 @@ static Variant get_documentation_default_value(const StringName &p_class_name, c
 		// Cannot get default value of classes that can't be instantiated.
 
 		// Let's see if the abstract class has an explicitly set default.
-		default_value = ClassDB::class_get_default_property_value(p_class_name, p_property_name, &r_default_value_valid);
+		default_value = ClassDB::class_get_cached_default_property_value(p_class_name, p_property_name, &r_default_value_valid);
 		if (r_default_value_valid) {
 			return default_value;
 		}
