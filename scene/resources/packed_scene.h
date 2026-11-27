@@ -224,6 +224,7 @@ public:
 			const PackedInt32Array &p_kinds, const Array &p_transforms, const PackedByteArray &p_visible,
 			const PackedStringArray &p_metadata);
 	Dictionary get_canonical_topology_descriptor() const;
+	bool matches_canonical_topology_state(const SceneState &p_readback) const;
 
 	//build API
 

@@ -35,11 +35,13 @@
 #include "core/io/image.h"
 #include "core/io/missing_resource.h"
 #include "core/io/resource_format_binary.h"
+#include "core/math/plane.h"
 #include "core/object/class_db.h"
 #include "core/os/thread.h"
 #include "core/profiling/execution_detail_profile.h"
 #include "core/profiling/perfetto_capture.h"
 #include "core/profiling/profiling.h"
+#include "core/templates/hash_set.h"
 #include "scene/main/node.h"
 #include "scene/resources/packed_scene.h"
 #include "servers/rendering/rendering_server.h"
@@ -153,8 +155,15 @@ void SampProfiler::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("serialize_binary_canonical_topology_descriptor", "parents", "names", "kinds", "transforms", "visible", "metadata", "path", "maximum_bytes"), &SampProfiler::serialize_binary_canonical_topology_descriptor);
 	ClassDB::bind_method(D_METHOD("describe_binary_canonical_topology", "scene"), &SampProfiler::describe_binary_canonical_topology);
 	ClassDB::bind_method(D_METHOD("serialize_binary_texture_leaf", "pixels", "width", "height", "mipmaps", "format", "resource_name", "metadata", "maximum_bytes"), &SampProfiler::serialize_binary_texture_leaf);
+	ClassDB::bind_method(D_METHOD("serialize_binary_texture_dictionary", "path", "names", "masks", "texture_rows", "mip_rows", "member_paths", "maximum_bytes"), &SampProfiler::serialize_binary_texture_dictionary);
+	ClassDB::bind_method(D_METHOD("write_binary_texture_pack", "staging_path", "payload", "members", "use_xxh128"), &SampProfiler::write_binary_texture_pack);
+	ClassDB::bind_method(D_METHOD("write_binary_texture_pack_members", "staging_path", "members", "use_xxh128"), &SampProfiler::write_binary_texture_pack_members);
+	ClassDB::bind_method(D_METHOD("generate_indexed_normals", "positions", "clockwise_indices"), &SampProfiler::generate_indexed_normals);
 	ClassDB::bind_method(D_METHOD("serialize_binary_static_mesh", "surfaces", "path", "maximum_bytes"), &SampProfiler::serialize_binary_static_mesh);
 	ClassDB::bind_method(D_METHOD("serialize_binary_static_model", "meshes", "manifest", "path", "maximum_bytes"), &SampProfiler::serialize_binary_static_model);
+	ClassDB::bind_method(D_METHOD("serialize_binary_model", "meshes", "manifest", "path", "maximum_bytes"), &SampProfiler::serialize_binary_model);
+	ClassDB::bind_method(D_METHOD("capture_binary_model_save_view", "graph"), &SampProfiler::capture_binary_model_save_view);
+	ClassDB::bind_method(D_METHOD("serialize_binary_model_save_view", "view", "path", "maximum_bytes"), &SampProfiler::serialize_binary_model_save_view);
 	ClassDB::bind_method(D_METHOD("register_marker", "name", "source_file", "line"), &SampProfiler::register_marker, DEFVAL(""), DEFVAL(0));
 	ClassDB::bind_method(D_METHOD("begin_zone", "marker_id"), &SampProfiler::begin_zone);
 	ClassDB::bind_method(D_METHOD("end_zone", "token"), &SampProfiler::end_zone);
@@ -232,7 +241,7 @@ bool is_canonical_scene_node(Node *p_node, Node *p_owner, const StringName &p_ty
 } // namespace
 #endif
 
-Dictionary SampProfiler::serialize_binary_canonical_topology(Node *p_root, const String &p_path, int64_t p_maximum_bytes) const {
+Dictionary SampProfiler::_serialize_binary_canonical_topology(Node *p_root, const String &p_path, int64_t p_maximum_bytes, bool p_readback) const {
 	Dictionary rejected;
 	rejected["error"] = ERR_UNAVAILABLE;
 #ifdef _3D_DISABLED
@@ -318,24 +327,25 @@ Dictionary SampProfiler::serialize_binary_canonical_topology(Node *p_root, const
 		}
 	}
 	ResourceFormatSaverBinaryInstance saver;
-	Dictionary encoded = saver.save_to_buffer(p_path, scene, MIN(p_maximum_bytes, maximum_buffer));
+	Dictionary encoded = saver.save_to_buffer(p_path, scene, MIN(p_maximum_bytes, maximum_buffer), true);
 	if (int64_t(encoded["error"]) == OK) {
 		encoded["node_count"] = state->get_node_count();
+		if (p_readback) {
+			const Ref<PackedScene> restored = ResourceFormatLoaderBinary::load_detached_scene_from_buffer(encoded["bytes"], p_path);
+			encoded["restored_scene"] = restored;
+			encoded["verified_scene_state"] = restored.is_valid() && state->matches_canonical_topology_state(*restored->get_state().ptr());
+		}
 	}
 	return encoded;
 #endif
 }
 
+Dictionary SampProfiler::serialize_binary_canonical_topology(Node *p_root, const String &p_path, int64_t p_maximum_bytes) const {
+	return _serialize_binary_canonical_topology(p_root, p_path, p_maximum_bytes, false);
+}
+
 Dictionary SampProfiler::serialize_binary_canonical_topology_with_readback(Node *p_root, const String &p_path, int64_t p_maximum_bytes) const {
-	Dictionary result = serialize_binary_canonical_topology(p_root, p_path, p_maximum_bytes);
-	if (int64_t(result["error"]) == OK) {
-		const PackedByteArray bytes = result["bytes"];
-		// Decode only the output of our own constrained canonical serializer. The managed
-		// caller still instantiates the loaded scene and compares the expected graph.
-		const Ref<PackedScene> scene = ResourceFormatLoaderBinary::load_detached_scene_from_buffer(bytes, p_path);
-		result["restored_scene"] = scene;
-	}
-	return result;
+	return _serialize_binary_canonical_topology(p_root, p_path, p_maximum_bytes, true);
 }
 
 Dictionary SampProfiler::serialize_binary_canonical_topology_descriptor(const PackedInt32Array &p_parents, const PackedStringArray &p_names,
@@ -361,21 +371,13 @@ Dictionary SampProfiler::serialize_binary_canonical_topology_descriptor(const Pa
 		return rejected;
 	}
 	ResourceFormatSaverBinaryInstance saver;
-	Dictionary encoded = saver.save_to_buffer(p_path, scene, MIN(p_maximum_bytes, int64_t(2 * 1024 * 1024)));
+	Dictionary encoded = saver.save_to_buffer(p_path, scene, MIN(p_maximum_bytes, int64_t(2 * 1024 * 1024)), true);
 	if (int64_t(encoded["error"]) != OK) {
 		return encoded;
 	}
 	const PackedByteArray bytes = encoded["bytes"];
 	const Ref<PackedScene> restored = ResourceFormatLoaderBinary::load_detached_scene_from_buffer(bytes, p_path);
-	if (restored.is_null()) {
-		rejected["error"] = ERR_INVALID_DATA;
-		return rejected;
-	}
-	const Dictionary observed = restored->get_state()->get_canonical_topology_descriptor();
-	if (int64_t(observed["error"]) != OK || PackedInt32Array(observed["parents"]) != p_parents
-			|| PackedStringArray(observed["names"]) != p_names || PackedInt32Array(observed["kinds"]) != p_kinds
-			|| Array(observed["transforms"]) != p_transforms || PackedByteArray(observed["visible"]) != p_visible
-			|| PackedStringArray(observed["metadata"]) != p_metadata) {
+	if (restored.is_null() || !state->matches_canonical_topology_state(*restored->get_state().ptr())) {
 		rejected["error"] = ERR_INVALID_DATA;
 		return rejected;
 	}
@@ -394,6 +396,77 @@ Dictionary SampProfiler::describe_binary_canonical_topology(const Ref<PackedScen
 		return rejected;
 	}
 	return p_scene->get_state()->get_canonical_topology_descriptor();
+}
+
+static Ref<MissingResource> texture_leaf_save_view(const Ref<Resource> &p_image, const String &p_name, const Dictionary &p_metadata) {
+	// A scripted Resource or renderer-backed ImageTexture could acquire references outside this call.
+	// The native save view records the same ImageTexture properties without creating a rendering RID.
+	if (p_name.length() > 4096 || p_metadata.size() > 64) {
+		return {};
+	}
+	Ref<MissingResource> view;
+	view.instantiate();
+	view->set_original_class("ImageTexture");
+	view->set_recording_properties(true);
+	view->set_name(p_name);
+	view->set(SNAME("image"), p_image);
+	for (const KeyValue<Variant, Variant> &entry : p_metadata) {
+		if (entry.key.get_type() != Variant::STRING && entry.key.get_type() != Variant::STRING_NAME) {
+			return {};
+		}
+		const String name = entry.key;
+		if (name.length() > 256 || !name.is_valid_ascii_identifier() || name == "_skip_save_") {
+			return {};
+		}
+		switch (entry.value.get_type()) {
+			case Variant::NIL:
+			case Variant::BOOL:
+			case Variant::INT:
+			case Variant::FLOAT:
+				break;
+			case Variant::STRING:
+			case Variant::STRING_NAME:
+				if (String(entry.value).length() > 4096) {
+					return {};
+				}
+				break;
+			default:
+				return {};
+		}
+		view->set_meta(StringName(name), entry.value);
+	}
+	return view;
+}
+
+Error SampProfiler::_encode_texture_pack_leaf(Span<uint8_t> p_pixels, int p_width, int p_height, bool p_mipmaps, int p_format,
+		const String &p_name, const Dictionary &p_metadata, int64_t p_maximum_bytes, PackedByteArray &r_metadata,
+		uint64_t &r_prefix_size) const {
+	GodotProfileExecutionBytes("godot_resources", "BinaryResource::serialize_texture_leaf_metadata", p_pixels.size());
+	// The pack admission already validates dimensions, format, and the exact mip payload size.
+	// These are the ordinary Image data properties. The serializer expands the private marker
+	// to the borrowed pixel range while retaining just the resource bytes around that range.
+	PackedByteArray marker;
+	RETURN_IF_ERROR(marker.resize_initialized(1));
+	Dictionary data;
+	data["width"] = p_width;
+	data["height"] = p_height;
+	data["format"] = Image::get_format_name(Image::Format(p_format));
+	data["mipmaps"] = p_mipmaps;
+	data["data"] = marker;
+
+	Ref<MissingResource> image;
+	image.instantiate();
+	image->set_original_class("Image");
+	image->set_recording_properties(true);
+	image->set(SNAME("data"), data);
+	const Ref<MissingResource> view = texture_leaf_save_view(image, p_name, p_metadata);
+	if (view.is_null()) {
+		return ERR_INVALID_PARAMETER;
+	}
+
+	ResourceFormatSaverBinaryInstance saver;
+	return saver.save_detached_with_borrowed_bytes("res://samp/texture-leaf.res", view, p_maximum_bytes,
+			marker, p_pixels, r_metadata, r_prefix_size);
 }
 
 Dictionary SampProfiler::serialize_binary_texture_leaf(const PackedByteArray &p_pixels, int p_width, int p_height, bool p_mipmaps, int p_format, const String &p_resource_name, const Dictionary &p_metadata, int64_t p_maximum_bytes) const {
@@ -417,8 +490,7 @@ Dictionary SampProfiler::serialize_binary_texture_leaf(const PackedByteArray &p_
 		return rejected;
 	}
 	if (p_width <= 0 || p_width > Image::MAX_WIDTH || p_height <= 0 || p_height > Image::MAX_HEIGHT ||
-			int64_t(p_width) * p_height > Image::MAX_PIXELS || p_maximum_bytes <= 0 ||
-			p_resource_name.length() > 4096 || p_metadata.size() > 64) {
+			int64_t(p_width) * p_height > Image::MAX_PIXELS || p_maximum_bytes <= 0) {
 		return rejected;
 	}
 	const Image::Format format = Image::Format(p_format);
@@ -426,39 +498,10 @@ Dictionary SampProfiler::serialize_binary_texture_leaf(const PackedByteArray &p_
 		return rejected;
 	}
 
-	// A scripted Resource or renderer-backed ImageTexture could acquire references outside this call.
-	// The native save view records the same ImageTexture properties without creating a rendering RID.
-	Ref<Image> image = Image::create_from_data(p_width, p_height, p_mipmaps, format, p_pixels);
-	Ref<MissingResource> view;
-	view.instantiate();
-	view->set_original_class("ImageTexture");
-	view->set_recording_properties(true);
-	view->set_name(p_resource_name);
-	view->set(SNAME("image"), image);
-	for (const KeyValue<Variant, Variant> &entry : p_metadata) {
-		if (entry.key.get_type() != Variant::STRING && entry.key.get_type() != Variant::STRING_NAME) {
-			return rejected;
-		}
-		const String name = entry.key;
-		if (name.length() > 256 || !name.is_valid_ascii_identifier() || name == "_skip_save_") {
-			return rejected;
-		}
-		switch (entry.value.get_type()) {
-			case Variant::NIL:
-			case Variant::BOOL:
-			case Variant::INT:
-			case Variant::FLOAT:
-				break;
-			case Variant::STRING:
-			case Variant::STRING_NAME:
-				if (String(entry.value).length() > 4096) {
-					return rejected;
-				}
-				break;
-			default:
-				return rejected;
-		}
-		view->set_meta(StringName(name), entry.value);
+	const Ref<Image> image = Image::create_from_data(p_width, p_height, p_mipmaps, format, p_pixels);
+	const Ref<MissingResource> view = texture_leaf_save_view(image, p_resource_name, p_metadata);
+	if (view.is_null()) {
+		return rejected;
 	}
 
 	// FLAG_NONE keeps both Resources pathless. The synthetic name gives their local IDs a stable seed.
@@ -471,11 +514,76 @@ Dictionary SampProfiler::serialize_binary_texture_leaf(const PackedByteArray &p_
 	return encoded;
 }
 
-static Error pack_static_mesh_surface(RenderingServer &p_server, const Array &p_arrays, uint64_t p_flags, int64_t &r_remaining, Dictionary &r_storage) {
+Dictionary SampProfiler::generate_indexed_normals(const PackedVector3Array &p_positions, const PackedInt32Array &p_clockwise_indices) const {
+	GodotProfileExecutionZone("godot_resources", "Mesh::generate_indexed_normals");
+	const int64_t vertex_count = p_positions.size();
+	const int64_t index_count = p_clockwise_indices.size();
+	if (vertex_count == 0 || index_count == 0 || index_count % 3 != 0) {
+		return Dictionary{ { "error", ERR_INVALID_PARAMETER } };
+	}
+	if (vertex_count > INT32_MAX || index_count > UINT32_MAX) {
+		return Dictionary{ { "error", ERR_PARAMETER_RANGE_ERROR } };
+	}
+
+	PackedVector3Array normals;
+	PackedByteArray referenced;
+	if (normals.resize_uninitialized(vertex_count) != OK || referenced.resize_initialized(vertex_count) != OK) {
+		return Dictionary{ { "error", ERR_OUT_OF_MEMORY } };
+	}
+	const Vector3 *positions = p_positions.ptr();
+	const int32_t *indices = p_clockwise_indices.ptr();
+	Vector3 *sums = normals.ptrw();
+	uint8_t *seen = referenced.ptrw();
+	for (int64_t corner = 0; corner < index_count; corner += 3) {
+		const int32_t *triangle = indices + corner;
+		for (int i = 0; i < 3; ++i) {
+			if (triangle[i] < 0 || triangle[i] >= vertex_count) {
+				return Dictionary{ { "error", ERR_INVALID_DATA } };
+			}
+		}
+		// SurfaceTool inserts the first face normal directly and then adds in face
+		// order. The caller assigns a distinct smooth group to each source vertex.
+		const Vector3 normal = Plane(positions[triangle[0]], positions[triangle[1]], positions[triangle[2]]).normal;
+		for (int i = 0; i < 3; ++i) {
+			const int32_t index = triangle[i];
+			if (seen[index]) {
+				sums[index] += normal;
+			} else {
+				sums[index] = normal;
+				seen[index] = 1;
+			}
+		}
+	}
+
+	PackedInt32Array undefined_vertices;
+	int64_t unreferenced_vertices = 0;
+	for (int64_t vertex = 0; vertex < vertex_count; ++vertex) {
+		if (!positions[vertex].is_finite()) {
+			return Dictionary{ { "error", ERR_INVALID_DATA } };
+		}
+		if (!seen[vertex]) {
+			sums[vertex] = Vector3();
+			++unreferenced_vertices;
+			continue;
+		}
+		Vector3 &normal = sums[vertex];
+		normal.normalize();
+		if (!normal.is_finite()) {
+			return Dictionary{ { "error", ERR_INVALID_DATA } };
+		}
+		if (normal.is_zero_approx() && undefined_vertices.push_back(int32_t(vertex))) {
+			return Dictionary{ { "error", ERR_OUT_OF_MEMORY } };
+		}
+	}
+	return Dictionary{ { "error", OK }, { "normals", normals }, { "undefined_vertices", undefined_vertices },
+		{ "unreferenced_vertices", unreferenced_vertices } };
+}
+
+static Error pack_model_mesh_surface(RenderingServer &p_server, const Array &p_arrays, const Array &p_blend_shapes,
+		bool p_allow_skin, uint64_t p_flags, int64_t &r_remaining, Dictionary &r_storage) {
 	constexpr uint64_t custom_format_flags = ((1ULL << (RSE::ARRAY_CUSTOM_COUNT * RSE::ARRAY_FORMAT_CUSTOM_BITS)) - 1) << RSE::ARRAY_FORMAT_CUSTOM_BASE;
 	if ((p_flags & ~(custom_format_flags | RSE::ARRAY_FLAG_USE_DYNAMIC_UPDATE)) ||
-			p_arrays.size() != RSE::ARRAY_MAX || p_arrays[RSE::ARRAY_VERTEX].get_type() != Variant::PACKED_VECTOR3_ARRAY ||
-			p_arrays[RSE::ARRAY_BONES].get_type() != Variant::NIL || p_arrays[RSE::ARRAY_WEIGHTS].get_type() != Variant::NIL) {
+			p_arrays.size() != RSE::ARRAY_MAX || p_arrays[RSE::ARRAY_VERTEX].get_type() != Variant::PACKED_VECTOR3_ARRAY) {
 		return ERR_INVALID_PARAMETER;
 	}
 
@@ -486,9 +594,9 @@ static Error pack_static_mesh_surface(RenderingServer &p_server, const Array &p_
 		return ERR_INVALID_PARAMETER;
 	}
 	const PackedInt32Array indices = indexed ? PackedInt32Array(index_array) : PackedInt32Array();
-	const int vertex_count = positions.size();
-	const int draw_count = indexed ? indices.size() : vertex_count;
-	if (vertex_count < 3 || draw_count < 3 || draw_count % 3 != 0) {
+	const int64_t vertex_count = positions.size();
+	const int64_t draw_count = indexed ? indices.size() : vertex_count;
+	if (vertex_count < 3 || draw_count < 3 || draw_count % 3 != 0 || vertex_count > INT32_MAX || draw_count > INT32_MAX) {
 		return ERR_INVALID_DATA;
 	}
 
@@ -501,13 +609,44 @@ static Error pack_static_mesh_surface(RenderingServer &p_server, const Array &p_
 	if (format & RSE::ARRAY_FORMAT_NORMAL) {
 		format |= RSE::ARRAY_FORMAT_TANGENT;
 	}
+	const Variant &bone_array = p_arrays[RSE::ARRAY_BONES];
+	const Variant &weight_array = p_arrays[RSE::ARRAY_WEIGHTS];
+	int64_t bone_bounds_bytes = 0;
+	if (bone_array.get_type() != Variant::NIL || weight_array.get_type() != Variant::NIL) {
+		if (!p_allow_skin || bone_array.get_type() != Variant::PACKED_INT32_ARRAY || weight_array.get_type() != Variant::PACKED_FLOAT32_ARRAY) {
+			return ERR_INVALID_PARAMETER;
+		}
+		const PackedInt32Array bones = bone_array;
+		const PackedFloat32Array weights = weight_array;
+		const bool eight_weights = bones.size() == vertex_count * 8;
+		if ((!eight_weights && bones.size() != vertex_count * 4) || weights.size() != bones.size()) {
+			return ERR_INVALID_DATA;
+		}
+		if (eight_weights) {
+			format |= RSE::ARRAY_FLAG_USE_8_BONE_WEIGHTS;
+		}
+		int32_t maximum_bone = 0;
+		for (int64_t index = 0; index < bones.size(); ++index) {
+			const int32_t bone = bones[index];
+			if (bone < 0 || bone > UINT16_MAX || !Math::is_finite(weights[index])) {
+				return ERR_INVALID_DATA;
+			}
+			maximum_bone = MAX(maximum_bone, bone);
+		}
+		bone_bounds_bytes = (int64_t(maximum_bone) + 1) * sizeof(AABB);
+	}
 
 	// Bound the allocations inside the numeric packer, before it creates contiguous surface streams.
 	uint32_t offsets[RSE::ARRAY_MAX];
 	uint32_t vertex_stride, normal_stride, attribute_stride, skin_stride;
-	p_server.mesh_surface_make_offsets_from_format(format, vertex_count, indices.size(), offsets, vertex_stride, normal_stride, attribute_stride, skin_stride);
-	const int64_t storage_bytes = int64_t(vertex_stride + normal_stride + attribute_stride) * vertex_count +
-			int64_t(offsets[RSE::ARRAY_INDEX]) * indices.size();
+	p_server.mesh_surface_make_offsets_from_format(format, int(vertex_count), int(indices.size()), offsets, vertex_stride, normal_stride, attribute_stride, skin_stride);
+	const int64_t vertex_bytes = int64_t(vertex_stride + normal_stride) * vertex_count;
+	const int64_t vertex_buffers = int64_t(p_blend_shapes.size()) + 1;
+	if (vertex_bytes > r_remaining / vertex_buffers) {
+		return ERR_PARAMETER_RANGE_ERROR;
+	}
+	const int64_t storage_bytes = vertex_bytes * vertex_buffers + int64_t(attribute_stride + skin_stride) * vertex_count +
+			int64_t(offsets[RSE::ARRAY_INDEX]) * indices.size() + bone_bounds_bytes;
 	if (storage_bytes > r_remaining) {
 		return ERR_PARAMETER_RANGE_ERROR;
 	}
@@ -519,13 +658,13 @@ static Error pack_static_mesh_surface(RenderingServer &p_server, const Array &p_
 
 	RenderingServerTypes::SurfaceData surface;
 	// This inherited packer operates on value arrays. It never creates or reads a rendering RID.
-	const Error packed = p_server.mesh_create_surface_data_from_arrays(&surface, RSE::PRIMITIVE_TRIANGLES, p_arrays, Array(), Dictionary(), p_flags);
+	const Error packed = p_server.mesh_create_surface_data_from_arrays(&surface, RSE::PRIMITIVE_TRIANGLES, p_arrays, p_blend_shapes, Dictionary(), p_flags);
 	if (packed != OK) {
 		return packed;
 	}
 	r_remaining -= storage_bytes;
 
-	// Match the static 3D subset of ArrayMesh::_get_surfaces. ResourceLoader restores a real ArrayMesh.
+	// Match the stored 3D surface fields of ArrayMesh::_get_surfaces.
 	r_storage["format"] = surface.format;
 	r_storage["primitive"] = surface.primitive;
 	r_storage["vertex_data"] = surface.vertex_data;
@@ -533,11 +672,28 @@ static Error pack_static_mesh_surface(RenderingServer &p_server, const Array &p_
 	if (!surface.attribute_data.is_empty()) {
 		r_storage["attribute_data"] = surface.attribute_data;
 	}
+	if (!surface.skin_data.is_empty()) {
+		r_storage["skin_data"] = surface.skin_data;
+	}
 	r_storage["aabb"] = surface.aabb;
 	r_storage["uv_scale"] = surface.uv_scale;
 	if (surface.index_count) {
 		r_storage["index_data"] = surface.index_data;
 		r_storage["index_count"] = surface.index_count;
+	}
+	if (!surface.bone_aabbs.is_empty()) {
+		Array bone_aabbs;
+		const Error allocation = bone_aabbs.resize(int(surface.bone_aabbs.size()));
+		if (allocation != OK) {
+			return allocation;
+		}
+		for (int index = 0; index < bone_aabbs.size(); ++index) {
+			bone_aabbs[index] = surface.bone_aabbs[index];
+		}
+		r_storage["bone_aabbs"] = bone_aabbs;
+	}
+	if (!surface.blend_shape_data.is_empty()) {
+		r_storage["blend_shapes"] = surface.blend_shape_data;
 	}
 	return OK;
 }
@@ -652,20 +808,64 @@ struct StaticMeshDependencyViews {
 	HashMap<String, Ref<MissingResource>> textures;
 };
 
-static Error pack_static_mesh(RenderingServer &p_server, const Array &p_surfaces, const String &p_local_path,
+static Error pack_model_mesh(RenderingServer &p_server, const Variant &p_mesh, bool p_generalized, const String &p_local_path,
 		int64_t &r_remaining, StaticMeshDependencyViews &r_dependencies, Ref<MissingResource> &r_mesh) {
-	if (p_surfaces.is_empty() || p_surfaces.size() > RSE::MAX_MESH_SURFACES) {
+	Array surfaces;
+	PackedStringArray blend_shape_names;
+	Array blend_shape_arrays;
+	int64_t blend_shape_mode = RSE::BLEND_SHAPE_MODE_NORMALIZED;
+	if (p_generalized) {
+		if (p_mesh.get_type() != Variant::DICTIONARY) {
+			return ERR_INVALID_PARAMETER;
+		}
+		const Dictionary mesh = p_mesh;
+		const Variant surface_rows = mesh.get("surfaces", Variant());
+		const Variant names = mesh.get("blend_shape_names", Variant());
+		const Variant shapes = mesh.get("blend_shape_arrays", Variant());
+		const Variant mode = mesh.get("blend_shape_mode", int(RSE::BLEND_SHAPE_MODE_NORMALIZED));
+		if (surface_rows.get_type() != Variant::ARRAY || names.get_type() != Variant::PACKED_STRING_ARRAY ||
+				shapes.get_type() != Variant::ARRAY || mode.get_type() != Variant::INT) {
+			return ERR_INVALID_PARAMETER;
+		}
+		surfaces = surface_rows;
+		blend_shape_names = names;
+		blend_shape_arrays = shapes;
+		blend_shape_mode = mode;
+		if (blend_shape_names.size() != blend_shape_arrays.size() ||
+				(blend_shape_mode != RSE::BLEND_SHAPE_MODE_NORMALIZED && blend_shape_mode != RSE::BLEND_SHAPE_MODE_RELATIVE)) {
+			return ERR_INVALID_DATA;
+		}
+		HashSet<String> unique_names;
+		for (int index = 0; index < blend_shape_arrays.size(); ++index) {
+			const String &name = blend_shape_names[index];
+			const Variant &shape = blend_shape_arrays[index];
+			if (name.is_empty() || name.length() > 4096 || unique_names.has(name) ||
+					shape.get_type() != Variant::ARRAY || Array(shape).size() != RSE::ARRAY_MAX) {
+				return ERR_INVALID_DATA;
+			}
+			unique_names.insert(name);
+		}
+	} else {
+		if (p_mesh.get_type() != Variant::ARRAY) {
+			return ERR_INVALID_PARAMETER;
+		}
+		surfaces = p_mesh;
+	}
+	if (surfaces.is_empty() || surfaces.size() > RSE::MAX_MESH_SURFACES) {
 		return ERR_INVALID_PARAMETER;
 	}
 	Array storage;
-	storage.resize(p_surfaces.size());
+	const Error allocation = storage.resize(surfaces.size());
+	if (allocation != OK) {
+		return allocation;
+	}
 	{
 		GodotProfileExecutionZone("godot_resources", "BinaryResource::pack_static_mesh_surfaces");
-		for (int i = 0; i < p_surfaces.size(); i++) {
-			if (p_surfaces[i].get_type() != Variant::DICTIONARY) {
+		for (int i = 0; i < surfaces.size(); i++) {
+			if (surfaces[i].get_type() != Variant::DICTIONARY) {
 				return ERR_INVALID_PARAMETER;
 			}
-			const Dictionary input = p_surfaces[i];
+			const Dictionary input = surfaces[i];
 			const Variant arrays = input.get("arrays", Variant());
 			const Variant flags = input.get("flags", 0);
 			const Variant name = input.get("name", String());
@@ -684,7 +884,7 @@ static Error pack_static_mesh(RenderingServer &p_server, const Array &p_surfaces
 			}
 
 			Dictionary surface;
-			const Error packed = pack_static_mesh_surface(p_server, arrays, uint64_t(flags), r_remaining, surface);
+			const Error packed = pack_model_mesh_surface(p_server, arrays, blend_shape_arrays, p_generalized, uint64_t(flags), r_remaining, surface);
 			if (packed != OK) {
 				return packed;
 			}
@@ -707,8 +907,12 @@ static Error pack_static_mesh(RenderingServer &p_server, const Array &p_surfaces
 	r_mesh.instantiate();
 	r_mesh->set_original_class("ArrayMesh");
 	r_mesh->set_recording_properties(true);
+	if (!blend_shape_names.is_empty()) {
+		// ArrayMesh creates the renderer mesh and its blend shape count while loading _surfaces.
+		r_mesh->set(SNAME("_blend_shape_names"), blend_shape_names);
+	}
 	r_mesh->set(SNAME("_surfaces"), storage);
-	r_mesh->set(SNAME("blend_shape_mode"), int(RSE::BLEND_SHAPE_MODE_NORMALIZED));
+	r_mesh->set(SNAME("blend_shape_mode"), blend_shape_mode);
 	return OK;
 }
 
@@ -727,7 +931,7 @@ Dictionary SampProfiler::serialize_binary_static_mesh(const Array &p_surfaces, c
 	int64_t remaining = limit;
 	StaticMeshDependencyViews dependencies;
 	Ref<MissingResource> view;
-	const Error packed = pack_static_mesh(*server, p_surfaces, local_path, remaining, dependencies, view);
+	const Error packed = pack_model_mesh(*server, p_surfaces, false, local_path, remaining, dependencies, view);
 	if (packed != OK) {
 		return Dictionary{ { "error", packed } };
 	}
@@ -738,6 +942,17 @@ Dictionary SampProfiler::serialize_binary_static_mesh(const Array &p_surfaces, c
 Dictionary SampProfiler::serialize_binary_static_model(const Array &p_meshes, const Dictionary &p_manifest,
 		const String &p_path, int64_t p_maximum_bytes) const {
 	GodotProfileExecutionZone("godot_resources", "BinaryResource::serialize_static_model");
+	return _serialize_binary_model(p_meshes, p_manifest, p_path, p_maximum_bytes, false);
+}
+
+Dictionary SampProfiler::serialize_binary_model(const Array &p_meshes, const Dictionary &p_manifest,
+		const String &p_path, int64_t p_maximum_bytes) const {
+	GodotProfileExecutionZone("godot_resources", "BinaryResource::serialize_model");
+	return _serialize_binary_model(p_meshes, p_manifest, p_path, p_maximum_bytes, true);
+}
+
+Dictionary SampProfiler::_serialize_binary_model(const Array &p_meshes, const Dictionary &p_manifest,
+		const String &p_path, int64_t p_maximum_bytes, bool p_generalized) const {
 	RenderingServer *server = RenderingServer::get_singleton();
 	if (!server || Engine::get_singleton()->is_editor_hint()) {
 		return Dictionary{ { "error", ERR_UNAVAILABLE } };
@@ -785,11 +1000,8 @@ Dictionary SampProfiler::serialize_binary_static_model(const Array &p_meshes, co
 	Array meshes;
 	meshes.resize(p_meshes.size());
 	for (int index = 0; index < p_meshes.size(); ++index) {
-		if (p_meshes[index].get_type() != Variant::ARRAY) {
-			return Dictionary{ { "error", ERR_INVALID_PARAMETER } };
-		}
 		Ref<MissingResource> mesh;
-		const Error packed = pack_static_mesh(*server, p_meshes[index], local_path, remaining, dependencies, mesh);
+		const Error packed = pack_model_mesh(*server, p_meshes[index], p_generalized, local_path, remaining, dependencies, mesh);
 		if (packed != OK) {
 			return Dictionary{ { "error", packed } };
 		}

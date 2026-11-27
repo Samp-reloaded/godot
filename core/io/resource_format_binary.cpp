@@ -1579,7 +1579,7 @@ void ResourceFormatSaverBinaryInstance::_pad_buffer(Ref<FileAccess> r_file, int 
 	}
 }
 
-void ResourceFormatSaverBinaryInstance::write_variant(Ref<FileAccess> r_file, const Variant &p_property, HashMap<Ref<Resource>, int> &r_resource_map, HashMap<Ref<Resource>, int> &r_external_resources, HashMap<StringName, int> &r_string_map, const PropertyInfo &p_hint) {
+void ResourceFormatSaverBinaryInstance::write_variant(Ref<FileAccess> r_file, const Variant &p_property, HashMap<Ref<Resource>, int> &r_resource_map, HashMap<Ref<Resource>, int> &r_external_resources, HashMap<StringName, int> &r_string_map, const PropertyInfo &p_hint, const BorrowedByteArray *p_borrowed) {
 	switch (p_property.get_type()) {
 		case Variant::NIL: {
 			r_file->store_32(VARIANT_NIL);
@@ -1864,8 +1864,8 @@ void ResourceFormatSaverBinaryInstance::write_variant(Ref<FileAccess> r_file, co
 			r_file->store_32(uint32_t(d.size()));
 
 			for (const KeyValue<Variant, Variant> &kv : d) {
-				write_variant(r_file, kv.key, r_resource_map, r_external_resources, r_string_map);
-				write_variant(r_file, kv.value, r_resource_map, r_external_resources, r_string_map);
+				write_variant(r_file, kv.key, r_resource_map, r_external_resources, r_string_map, PropertyInfo(), p_borrowed);
+				write_variant(r_file, kv.value, r_resource_map, r_external_resources, r_string_map, PropertyInfo(), p_borrowed);
 			}
 
 		} break;
@@ -1874,18 +1874,18 @@ void ResourceFormatSaverBinaryInstance::write_variant(Ref<FileAccess> r_file, co
 			Array a = p_property;
 			r_file->store_32(uint32_t(a.size()));
 			for (const Variant &var : a) {
-				write_variant(r_file, var, r_resource_map, r_external_resources, r_string_map);
+				write_variant(r_file, var, r_resource_map, r_external_resources, r_string_map, PropertyInfo(), p_borrowed);
 			}
 
 		} break;
 		case Variant::PACKED_BYTE_ARRAY: {
 			r_file->store_32(VARIANT_PACKED_BYTE_ARRAY);
-			Vector<uint8_t> arr = p_property;
-			int len = arr.size();
-			r_file->store_32(uint32_t(len));
-			const uint8_t *r = arr.ptr();
-			r_file->store_buffer(r, len);
-			_pad_buffer(r_file, len);
+			const Vector<uint8_t> arr = p_property;
+			const Span<uint8_t> bytes = p_borrowed && arr.ptr() == p_borrowed->marker
+					? p_borrowed->bytes : Span<uint8_t>(arr.ptr(), arr.size());
+			r_file->store_32(uint32_t(bytes.size()));
+			r_file->store_buffer(bytes.ptr(), bytes.size());
+			_pad_buffer(r_file, int(bytes.size()));
 
 		} break;
 		case Variant::PACKED_INT32_ARRAY: {
@@ -1894,8 +1894,18 @@ void ResourceFormatSaverBinaryInstance::write_variant(Ref<FileAccess> r_file, co
 			int len = arr.size();
 			r_file->store_32(uint32_t(len));
 			const int32_t *r = arr.ptr();
-			for (int i = 0; i < len; i++) {
-				r_file->store_32(uint32_t(r[i]));
+			// SceneState stores node rows and IDs in these arrays. On a matching
+			// byte order the complete column can be written in one operation.
+			const uint16_t native_one = 1;
+			const bool native_big_endian = *reinterpret_cast<const uint8_t *>(&native_one) == 0;
+			if (r_file->is_big_endian() == native_big_endian) {
+				if (len > 0) {
+					r_file->store_buffer(reinterpret_cast<const uint8_t *>(r), uint64_t(len) * sizeof(*r));
+				}
+			} else {
+				for (int i = 0; i < len; i++) {
+					r_file->store_32(uint32_t(r[i]));
+				}
 			}
 
 		} break;
@@ -2103,6 +2113,9 @@ void ResourceFormatSaverBinaryInstance::_find_resources(const Variant &p_variant
 					} else {
 						value = _profile_save_call(SaveProfileCall::DISCOVER_GET, [&]() { return res->get(property_name); });
 					}
+					if (res.ptr() == detached_scene_snapshot_owner && property_name == SNAME("_bundled")) {
+						detached_scene_snapshot = value;
+					}
 					if (E.usage & PROPERTY_USAGE_RESOURCE_NOT_PERSISTENT) {
 						NonPersistentKey npk;
 						npk.base = res;
@@ -2200,6 +2213,7 @@ namespace {
 
 // Binary resources patch their offset table after writing. Keep that seekable
 // output local to one save; callers provide the budget for outstanding buffers.
+template <bool Segmented = false>
 class BinaryResourceOutput : public FileAccessMemory {
 	Vector<uint8_t> bytes;
 	uint8_t *write_ptr = nullptr;
@@ -2208,6 +2222,17 @@ class BinaryResourceOutput : public FileAccessMemory {
 	uint64_t position = 0;
 	uint64_t length = 0;
 	Error error = OK;
+	const Span<uint8_t> borrowed;
+	uint64_t borrowed_at = UINT64_MAX;
+
+	_FORCE_INLINE_ uint64_t _stored_position(uint64_t p_position) const {
+		if constexpr (Segmented) {
+			if (p_position > borrowed_at) {
+				return p_position - borrowed.size();
+			}
+		}
+		return p_position;
+	}
 
 	bool _grow(uint64_t p_end) {
 		const uint64_t next = capacity ? capacity + ((capacity + 1) >> 1) : 256;
@@ -2235,10 +2260,17 @@ class BinaryResourceOutput : public FileAccessMemory {
 			return nullptr;
 		}
 		const uint64_t end = position + p_size;
-		if (end > capacity && !_grow(end)) {
+		if constexpr (Segmented) {
+			if (position <= borrowed_at && end > borrowed_at) {
+				error = ERR_INVALID_PARAMETER;
+				return nullptr;
+			}
+		}
+		const uint64_t stored_end = _stored_position(end);
+		if (stored_end > capacity && !_grow(stored_end)) {
 			return nullptr;
 		}
-		uint8_t *const target = write_ptr + position;
+		uint8_t *const target = write_ptr + _stored_position(position);
 		position = end;
 		length = MAX(length, end);
 		return target;
@@ -2255,8 +2287,8 @@ class BinaryResourceOutput : public FileAccessMemory {
 	}
 
 public:
-	explicit BinaryResourceOutput(uint64_t p_limit) :
-			limit(p_limit) {}
+	explicit BinaryResourceOutput(uint64_t p_limit, Span<uint8_t> p_borrowed = {}) :
+			limit(p_limit), borrowed(p_borrowed) {}
 	uint64_t get_position() const override { return position; }
 	uint64_t get_length() const override { return length; }
 	Error get_error() const override { return error; }
@@ -2265,6 +2297,12 @@ public:
 		if (p_position > get_length()) {
 			error = ERR_INVALID_PARAMETER;
 			return;
+		}
+		if constexpr (Segmented) {
+			if (p_position >= borrowed_at && p_position - borrowed_at < borrowed.size()) {
+				error = ERR_INVALID_PARAMETER;
+				return;
+			}
 		}
 		position = p_position;
 	}
@@ -2279,6 +2317,22 @@ public:
 		if (p_size == 0) {
 			return error == OK;
 		}
+		if constexpr (Segmented) {
+			if (p_source == borrowed.ptr() && p_size == borrowed.size()) {
+				if (error != OK) {
+					return false;
+				}
+				if (borrowed_at != UINT64_MAX || position != length || p_size > limit - position) {
+					error = ERR_PARAMETER_RANGE_ERROR;
+					return false;
+				}
+				// Offsets remain logical. No copying until the complete resource is written.
+				borrowed_at = position;
+				position += p_size;
+				length = position;
+				return true;
+			}
+		}
 		uint8_t *const target = _write_span(p_size);
 		if (target == nullptr) {
 			return false;
@@ -2289,9 +2343,10 @@ public:
 	Error finish() {
 		GodotProfileExecutionBytes("godot_resources", "BinaryResource::finish_output_buffer", length);
 		write_ptr = nullptr;
-		return bytes.resize_uninitialized(length);
+		return bytes.resize_uninitialized(_stored_position(length));
 	}
 	const Vector<uint8_t> &get_bytes() const { return bytes; }
+	uint64_t get_prefix_size() const { return borrowed_at; }
 };
 
 } // namespace
@@ -2304,15 +2359,20 @@ void ResourceFormatSaverBinaryInstance::set_detached_script(const Ref<Resource> 
 	detached_scripts.insert(p_resource, { p_dependency, p_global_name });
 }
 
-Dictionary ResourceFormatSaverBinaryInstance::save_to_buffer(const String &p_path, const Ref<Resource> &p_resource, int64_t p_maximum_bytes) {
+Dictionary ResourceFormatSaverBinaryInstance::save_to_buffer(const String &p_path, const Ref<Resource> &p_resource, int64_t p_maximum_bytes, bool p_snapshot_detached_scene) {
 	GodotProfileExecutionZone("godot_resources", "BinaryResource::save_to_buffer");
 	Dictionary result;
 	if (p_maximum_bytes <= 0) {
 		result["error"] = ERR_INVALID_PARAMETER;
 		return result;
 	}
-	Ref<BinaryResourceOutput> output = memnew(BinaryResourceOutput(p_maximum_bytes));
+	Ref<BinaryResourceOutput<>> output = memnew(BinaryResourceOutput<>(p_maximum_bytes));
+	// A canonical PackedScene belongs only to this save job. Retain the same
+	// value-only bundle that dependency discovery inspected.
+	detached_scene_snapshot_owner = p_snapshot_detached_scene ? p_resource.ptr() : nullptr;
 	const Error saved = _save(p_path, p_resource, ResourceSaver::FLAG_NONE, output);
+	detached_scene_snapshot_owner = nullptr;
+	detached_scene_snapshot = Variant();
 	Error error = output->get_error() == OK ? saved : output->get_error();
 	if (error == OK) {
 		error = output->finish();
@@ -2328,6 +2388,24 @@ Dictionary ResourceFormatSaverBinaryInstance::save_to_buffer(const String &p_pat
 		result["dependencies"] = dependencies;
 	}
 	return result;
+}
+
+Error ResourceFormatSaverBinaryInstance::save_detached_with_borrowed_bytes(const String &p_path, const Ref<Resource> &p_resource,
+		int64_t p_maximum_bytes, const PackedByteArray &p_marker, Span<uint8_t> p_bytes,
+		PackedByteArray &r_metadata, uint64_t &r_prefix_size) {
+	ERR_FAIL_COND_V(p_maximum_bytes <= 0 || p_marker.is_empty() || p_bytes.is_empty() || p_bytes.size() > INT32_MAX, ERR_INVALID_PARAMETER);
+	Ref<BinaryResourceOutput<true>> output = memnew(BinaryResourceOutput<true>(p_maximum_bytes, p_bytes));
+	const BorrowedByteArray borrowed{ p_marker.ptr(), p_bytes };
+	const Error saved = _save(p_path, p_resource, ResourceSaver::FLAG_NONE, output, &borrowed);
+	RETURN_IF_ERROR(output->get_error());
+	RETURN_IF_ERROR(saved);
+	if (!external_resources.is_empty() || output->get_prefix_size() == UINT64_MAX) {
+		return ERR_INVALID_DATA;
+	}
+	RETURN_IF_ERROR(output->finish());
+	r_metadata = output->get_bytes();
+	r_prefix_size = output->get_prefix_size();
+	return OK;
 }
 
 Error ResourceFormatSaverBinaryInstance::save(const String &p_path, const Ref<Resource> &p_resource, uint32_t p_flags) {
@@ -2348,7 +2426,7 @@ Error ResourceFormatSaverBinaryInstance::save(const String &p_path, const Ref<Re
 	return _save(p_path, p_resource, p_flags, f);
 }
 
-Error ResourceFormatSaverBinaryInstance::_save(const String &p_path, const Ref<Resource> &p_resource, uint32_t p_flags, const Ref<FileAccess> &f) {
+Error ResourceFormatSaverBinaryInstance::_save(const String &p_path, const Ref<Resource> &p_resource, uint32_t p_flags, const Ref<FileAccess> &f, const BorrowedByteArray *p_borrowed) {
 	GodotProfileExecutionZone("godot_resources", "BinaryResource::encode_and_save");
 #ifdef GODOT_USE_PERFETTO
 	SaveProfile profile;
@@ -2488,6 +2566,8 @@ Error ResourceFormatSaverBinaryInstance::_save(const String &p_path, const Ref<R
 						if (non_persistent_map.has(npk)) {
 							p.value = non_persistent_map[npk];
 						}
+					} else if (E.ptr() == detached_scene_snapshot_owner && property_name == SNAME("_bundled")) {
+						p.value = detached_scene_snapshot;
 					} else {
 						const Variant *snapshot = is_native_mesh_surface_property(E.ptr(), F, property_name) ? mesh_surface_snapshots.getptr(E.ptr()) : nullptr;
 						p.value = snapshot ? *snapshot : _profile_save_call(SaveProfileCall::COLLECT_GET, [&]() { return E->get(property_name); });
@@ -2633,7 +2713,7 @@ Error ResourceFormatSaverBinaryInstance::_save(const String &p_path, const Ref<R
 
 			for (const Property &p : rd.properties) {
 				f->store_32(uint32_t(p.name_idx));
-				write_variant(f, p.value, resource_map, external_resources, string_map);
+				write_variant(f, p.value, resource_map, external_resources, string_map, PropertyInfo(), p_borrowed);
 			}
 		}
 	}

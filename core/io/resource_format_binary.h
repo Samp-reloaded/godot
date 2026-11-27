@@ -35,6 +35,7 @@
 #include "core/io/resource_saver.h"
 #include "core/templates/local_vector.h"
 #include "core/templates/rb_map.h"
+#include "core/templates/span.h"
 
 class ResourceLoaderBinary {
 	bool translation_remapped = false;
@@ -163,6 +164,8 @@ class ResourceFormatSaverBinaryInstance {
 		LocalVector<StringName> storage_names;
 	};
 	HashMap<const Resource *, ShaderPropertySnapshot> shader_property_snapshots;
+	const Resource *detached_scene_snapshot_owner = nullptr;
+	Variant detached_scene_snapshot;
 
 	struct Property {
 		int name_idx;
@@ -172,6 +175,11 @@ class ResourceFormatSaverBinaryInstance {
 	struct ResourceData {
 		String type;
 		LocalVector<Property> properties;
+	};
+
+	struct BorrowedByteArray {
+		const uint8_t *marker;
+		Span<uint8_t> bytes;
 	};
 
 	enum class SaveProfileCall { DISCOVER_LIST, DISCOVER_GET, COLLECT_LIST, COLLECT_GET, COLLECT_DEFAULT, COUNT };
@@ -184,7 +192,8 @@ class ResourceFormatSaverBinaryInstance {
 	void _find_resources(const Variant &p_variant, bool p_main = false);
 	static void save_unicode_string(Ref<FileAccess> r_file, const String &p_string, bool p_bit_on_len = false);
 	int get_string_index(const StringName &p_name);
-	Error _save(const String &p_path, const Ref<Resource> &p_resource, uint32_t p_flags, const Ref<FileAccess> &p_file);
+	Error _save(const String &p_path, const Ref<Resource> &p_resource, uint32_t p_flags, const Ref<FileAccess> &p_file,
+			const BorrowedByteArray *p_borrowed = nullptr);
 
 public:
 	enum {
@@ -198,9 +207,11 @@ public:
 	};
 	Error save(const String &p_path, const Ref<Resource> &p_resource, uint32_t p_flags = 0);
 	void set_detached_script(const Ref<Resource> &p_resource, const Ref<Resource> &p_dependency, const String &p_global_name);
-	Dictionary save_to_buffer(const String &p_path, const Ref<Resource> &p_resource, int64_t p_maximum_bytes);
+	Dictionary save_to_buffer(const String &p_path, const Ref<Resource> &p_resource, int64_t p_maximum_bytes, bool p_snapshot_detached_scene = false);
+	Error save_detached_with_borrowed_bytes(const String &p_path, const Ref<Resource> &p_resource, int64_t p_maximum_bytes,
+			const PackedByteArray &p_marker, Span<uint8_t> p_bytes, PackedByteArray &r_metadata, uint64_t &r_prefix_size);
 	Error set_uid(const String &p_path, ResourceUID::ID p_uid);
-	static void write_variant(Ref<FileAccess> r_file, const Variant &p_property, HashMap<Ref<Resource>, int> &r_resource_map, HashMap<Ref<Resource>, int> &r_external_resources, HashMap<StringName, int> &r_string_map, const PropertyInfo &p_hint = PropertyInfo());
+	static void write_variant(Ref<FileAccess> r_file, const Variant &p_property, HashMap<Ref<Resource>, int> &r_resource_map, HashMap<Ref<Resource>, int> &r_external_resources, HashMap<StringName, int> &r_string_map, const PropertyInfo &p_hint = PropertyInfo(), const BorrowedByteArray *p_borrowed = nullptr);
 };
 
 class ResourceFormatSaverBinary : public ResourceFormatSaver {

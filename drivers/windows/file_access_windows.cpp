@@ -388,7 +388,9 @@ void FileAccessWindows::flush() {
 	GodotProfileExecutionZone("godot_io", "FileAccessWindows::flush");
 	ERR_FAIL_NULL(f);
 
-	fflush(f);
+	if (fflush(f) != 0) {
+		last_error = ERR_FILE_CANT_WRITE;
+	}
 	if (prev_op == WRITE) {
 		prev_op = 0;
 	}

@@ -173,6 +173,55 @@ TEST_CASE("[PCKPacker] Pack a PCK file with some files and directories") {
 			"The generated non-empty PCK file shouldn't be too large.");
 }
 
+TEST_CASE("[PCKPacker] Preplanned packs hash the finalized byte stream") {
+	constexpr int direct_bytes = 16 * 1024;
+	constexpr int small_member_count = 320;
+	PackedByteArray first;
+	REQUIRE(first.resize_uninitialized(7 + direct_bytes + 6) == OK);
+	uint8_t *first_bytes = first.ptrw();
+	for (int index = 0; index < first.size(); ++index) {
+		first_bytes[index] = uint8_t(index);
+	}
+	const PackedByteArray second = String("second member").to_utf8_buffer();
+	const Span<uint8_t> parts[] = {
+		{ first.ptr(), 7 },
+		{ first.ptr() + 7, direct_bytes },
+		{ first.ptr() + 7 + direct_bytes, 6 },
+	};
+	const Span<uint8_t> whole[] = { { second.ptr(), uint64_t(second.size()) } };
+	const uint64_t aligned_payload_size = direct_bytes + 32 + small_member_count * 32;
+
+	for (const auto algorithm : { HashingContext::HASH_MD5, HashingContext::HASH_XXH128 }) {
+		const String ordinary_path = TestUtils::get_temp_path("preplanned_reference.pck");
+		const String preplanned_path = TestUtils::get_temp_path("preplanned_hashed.pck");
+		PCKPacker writer;
+		writer.set_hash_algorithm(algorithm);
+		REQUIRE(writer.pck_start(ordinary_path) == OK);
+		REQUIRE(writer.add_file_from_buffer("res://texture/sub/first.res", first) == OK);
+		for (int index = 0; index < small_member_count; ++index) {
+			REQUIRE(writer.add_file_from_buffer(vformat("res://texture/sub/small-member-%d.res", index), second) == OK);
+		}
+		REQUIRE(writer.flush() == OK);
+
+		REQUIRE(writer.pck_start_preplanned(preplanned_path, aligned_payload_size) == OK);
+		REQUIRE(writer.add_file_from_spans("res://texture/sub/first.res", parts) == OK);
+		for (int index = 0; index < small_member_count; ++index) {
+			REQUIRE(writer.add_file_from_spans(vformat("res://texture/sub/small-member-%d.res", index), whole) == OK);
+		}
+		REQUIRE(writer.flush() == OK);
+
+		uint64_t size = 0;
+		PackedByteArray digest;
+		REQUIRE(writer.get_written_digest(size, digest));
+		const PackedByteArray bytes = FileAccess::get_file_as_bytes(preplanned_path);
+		CHECK(bytes == FileAccess::get_file_as_bytes(ordinary_path));
+		CHECK(size == uint64_t(bytes.size()));
+		ContentHash::Result exact;
+		REQUIRE(ContentHash::hash_buffer(bytes, HashingContext::HASH_XXH128, exact) == OK);
+		CHECK(digest == exact.digest);
+	}
+}
+
 TEST_CASE("[PCKPacker] Content hash algorithms survive pack round trips") {
 	PackedData *packed_data = PackedData::get_singleton();
 	REQUIRE(packed_data != nullptr);

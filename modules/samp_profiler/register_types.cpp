@@ -35,6 +35,8 @@
 #include "core/config/engine.h"
 #include "core/object/class_db.h"
 
+void register_samp_model_save_view();
+
 namespace {
 SampProfiler *samp_profiler = nullptr;
 }
@@ -46,6 +48,7 @@ void initialize_samp_profiler_module(ModuleInitializationLevel p_level) {
 	// Keep the singleton callable through Object without requiring a generated
 	// SampProfiler wrapper in the stock GodotSharp assembly. Mono resolves an
 	// internal class to its nearest exposed base for the managed instance binding.
+	register_samp_model_save_view();
 	GDREGISTER_INTERNAL_CLASS(SampProfiler);
 	samp_profiler = memnew(SampProfiler);
 	Engine::get_singleton()->add_singleton(Engine::Singleton("SampProfiler", samp_profiler));

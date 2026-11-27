@@ -1898,26 +1898,32 @@ Dictionary SceneState::get_bundled_scene() const {
 
 	Vector<int> rnodes;
 	d["node_count"] = nodes.size();
+	int64_t node_words = 0;
+	for (const NodeData &node : nodes) {
+		node_words += 7 + int64_t(node.properties.size()) * 2 + node.groups.size();
+	}
+	ERR_FAIL_COND_V(rnodes.resize_uninitialized(node_words) != OK, Dictionary());
+	int *row = rnodes.ptrw();
 
 	for (int i = 0; i < nodes.size(); i++) {
 		const NodeData &nd = nodes[i];
-		rnodes.push_back(nd.parent);
-		rnodes.push_back(nd.owner);
-		rnodes.push_back(nd.type);
+		*row++ = nd.parent;
+		*row++ = nd.owner;
+		*row++ = nd.type;
 		uint32_t name_index = nd.name;
 		if (nd.index < (1 << (32 - NAME_INDEX_BITS)) - 1) { //save if less than 16k children
 			name_index |= uint32_t(nd.index + 1) << NAME_INDEX_BITS; //for backwards compatibility, index 0 is no index
 		}
-		rnodes.push_back(name_index);
-		rnodes.push_back(nd.instance);
-		rnodes.push_back(nd.properties.size());
-		for (int j = 0; j < nd.properties.size(); j++) {
-			rnodes.push_back(nd.properties[j].name);
-			rnodes.push_back(nd.properties[j].value);
+		*row++ = name_index;
+		*row++ = nd.instance;
+		*row++ = nd.properties.size();
+		for (const NodeData::Property &property : nd.properties) {
+			*row++ = property.name;
+			*row++ = property.value;
 		}
-		rnodes.push_back(nd.groups.size());
-		for (int j = 0; j < nd.groups.size(); j++) {
-			rnodes.push_back(nd.groups[j]);
+		*row++ = nd.groups.size();
+		for (int group : nd.groups) {
+			*row++ = group;
 		}
 	}
 
@@ -2509,6 +2515,43 @@ Error SceneState::set_canonical_topology_descriptor(const PackedInt32Array &p_pa
 		}
 	}
 	return OK;
+}
+
+bool SceneState::matches_canonical_topology_state(const SceneState &p_readback) const {
+	// Compare the stored rows directly. The caller built the expected scene from
+	// a bounded canonical source, so any extra instance state is a mismatch.
+	if (base_scene_idx != -1 || p_readback.base_scene_idx != -1
+			|| !connections.is_empty() || !p_readback.connections.is_empty()
+			|| !node_paths.is_empty() || !p_readback.node_paths.is_empty()
+			|| !id_paths.is_empty() || !p_readback.id_paths.is_empty()
+			|| !editable_instances.is_empty() || !p_readback.editable_instances.is_empty()
+			|| p_readback.nodes.size() != nodes.size() || p_readback.variants.size() != variants.size()
+			|| p_readback.names != names || p_readback.ids != ids) {
+		return false;
+	}
+	for (int i = 0; i < variants.size(); i++) {
+		const Variant &expected = variants[i];
+		const Variant &observed = p_readback.variants[i];
+		if (expected.get_type() != observed.get_type() || expected != observed) {
+			return false;
+		}
+	}
+	for (int i = 0; i < nodes.size(); i++) {
+		const NodeData &expected = nodes[i];
+		const NodeData &observed = p_readback.nodes[i];
+		if (observed.parent != expected.parent || observed.owner != expected.owner || observed.type != expected.type
+				|| observed.name != expected.name || observed.instance != expected.instance || observed.index != expected.index
+				|| observed.groups != expected.groups || observed.properties.size() != expected.properties.size()) {
+			return false;
+		}
+		for (int j = 0; j < expected.properties.size(); j++) {
+			if (observed.properties[j].name != expected.properties[j].name
+					|| observed.properties[j].value != expected.properties[j].value) {
+				return false;
+			}
+		}
+	}
+	return true;
 }
 
 Dictionary SceneState::get_canonical_topology_descriptor() const {

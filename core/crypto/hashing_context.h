@@ -58,6 +58,7 @@ public:
 
 	Error start(HashType p_type);
 	Error update(const PackedByteArray &p_chunk);
+	Error update_bytes(const uint8_t *p_bytes, size_t p_size);
 	PackedByteArray finish();
 
 	~HashingContext();

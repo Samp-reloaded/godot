@@ -56,10 +56,13 @@ Error HashingContext::start(HashType p_type) {
 }
 
 Error HashingContext::update(const PackedByteArray &p_chunk) {
+	return update_bytes(p_chunk.ptr(), p_chunk.size());
+}
+
+Error HashingContext::update_bytes(const uint8_t *p_bytes, size_t p_size) {
 	ERR_FAIL_NULL_V(ctx, ERR_UNCONFIGURED);
-	size_t len = p_chunk.size();
-	ERR_FAIL_COND_V(len == 0, FAILED);
-	return HashingAlgorithm::get(type)->update(ctx, p_chunk.ptr(), len);
+	ERR_FAIL_COND_V(p_size == 0 || p_bytes == nullptr, FAILED);
+	return HashingAlgorithm::get(type)->update(ctx, p_bytes, p_size);
 }
 
 PackedByteArray HashingContext::finish() {

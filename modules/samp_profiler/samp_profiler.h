@@ -31,6 +31,7 @@
 #pragma once
 
 #include "core/object/object.h"
+#include "core/templates/span.h"
 #include "core/variant/dictionary.h"
 
 #include <array>
@@ -54,6 +55,14 @@ class SampProfiler : public Object {
 	std::atomic<uint64_t> rejected_zones{ 0 };
 	std::atomic<uint64_t> invalid_zone_ends{ 0 };
 	Marker *get_marker(int64_t p_marker_id) const;
+	Dictionary _serialize_binary_canonical_topology(Node *p_root, const String &p_path, int64_t p_maximum_bytes, bool p_readback) const;
+	Error _encode_texture_pack_leaf(Span<uint8_t> p_pixels, int p_width, int p_height, bool p_mipmaps, int p_format,
+			const String &p_name, const Dictionary &p_metadata, int64_t p_maximum_bytes,
+			PackedByteArray &r_metadata, uint64_t &r_prefix_size) const;
+	Dictionary _write_binary_texture_pack(const String &p_staging_path, const Array &p_members, bool p_use_xxh128,
+			const PackedByteArray *p_slab) const;
+	Dictionary _serialize_binary_model(const Array &p_meshes, const Dictionary &p_manifest, const String &p_path,
+			int64_t p_maximum_bytes, bool p_generalized) const;
 
 protected:
 	static void _bind_methods();
@@ -69,9 +78,18 @@ public:
 			const PackedStringArray &p_metadata, const String &p_path, int64_t p_maximum_bytes) const;
 	Dictionary describe_binary_canonical_topology(const Ref<PackedScene> &p_scene) const;
 	Dictionary serialize_binary_texture_leaf(const PackedByteArray &p_pixels, int p_width, int p_height, bool p_mipmaps, int p_format, const String &p_resource_name, const Dictionary &p_metadata, int64_t p_maximum_bytes) const;
+	Dictionary serialize_binary_texture_dictionary(const String &p_path, const PackedStringArray &p_names, const PackedStringArray &p_masks,
+			const PackedInt32Array &p_texture_rows, const PackedInt32Array &p_mip_rows, const PackedStringArray &p_member_paths, int64_t p_maximum_bytes) const;
+	Dictionary write_binary_texture_pack(const String &p_staging_path, const PackedByteArray &p_payload, const Array &p_members, bool p_use_xxh128) const;
+	Dictionary write_binary_texture_pack_members(const String &p_staging_path, const Array &p_members, bool p_use_xxh128) const;
+	Dictionary generate_indexed_normals(const PackedVector3Array &p_positions, const PackedInt32Array &p_clockwise_indices) const;
 	Dictionary serialize_binary_static_mesh(const Array &p_surfaces, const String &p_path, int64_t p_maximum_bytes) const;
 	Dictionary serialize_binary_static_model(const Array &p_meshes, const Dictionary &p_manifest,
 			const String &p_path, int64_t p_maximum_bytes) const;
+	Dictionary serialize_binary_model(const Array &p_meshes, const Dictionary &p_manifest,
+			const String &p_path, int64_t p_maximum_bytes) const;
+	Dictionary capture_binary_model_save_view(const Ref<Resource> &p_graph) const;
+	Dictionary serialize_binary_model_save_view(const Ref<RefCounted> &p_view, const String &p_path, int64_t p_maximum_bytes) const;
 	int64_t register_marker(const String &p_name, const String &p_source_file = "", int64_t p_line = 0);
 	int64_t begin_zone(int64_t p_marker_id);
 	bool end_zone(int64_t p_token);

@@ -34,12 +34,13 @@
 #include "core/io/file_access.h"
 #include "core/io/file_access_encrypted.h"
 #include "core/io/file_access_pack.h" // PACK_HEADER_MAGIC, PACK_FORMAT_VERSION
+#include "core/io/marshalls.h"
 #include "core/object/class_db.h"
 #include "core/profiling/execution_detail_profile.h"
 #include "core/version.h"
 
-static int _get_pad(int p_alignment, int p_n) {
-	int rest = p_n % p_alignment;
+static int _get_pad(int p_alignment, uint64_t p_n) {
+	const int rest = int(p_n % p_alignment);
 	int pad = 0;
 	if (rest > 0) {
 		pad = p_alignment - rest;
@@ -47,6 +48,100 @@ static int _get_pad(int p_alignment, int p_n) {
 
 	return pad;
 }
+
+namespace {
+
+constexpr uint64_t PCK_HEADER_BYTES = 6 * sizeof(uint32_t) + 2 * sizeof(uint64_t) + 16 * sizeof(uint32_t);
+constexpr uint64_t PCK_DIRECTORY_FIELD_OFFSET = 6 * sizeof(uint32_t) + sizeof(uint64_t);
+constexpr uint32_t PCK_PLANNED_WRITE_BUFFER_BYTES = 16 * 1024;
+constexpr uint32_t PCK_PLANNED_DIRECT_WRITE_BYTES = 4 * 1024;
+
+} // namespace
+
+// A preplanned, unencrypted pack writes its final byte sequence once.
+// Ordinary and encrypted pack writes use the same field encoding without hashing the stream.
+struct PCKPacker::PackOutput {
+	FileAccess &file;
+	PCKPacker &packer;
+
+	uint64_t get_position() const {
+		return packer.artifact_hash.is_valid() ? packer.planned_position : file.get_position();
+	}
+
+	bool store_hashed(const uint8_t *p_bytes, uint64_t p_size) const {
+		if (!file.store_buffer(p_bytes, p_size) || packer.artifact_hash->update_bytes(p_bytes, size_t(p_size)) != OK) {
+			packer.planned_write_failed = true;
+			return false;
+		}
+		return true;
+	}
+
+	bool flush_pending() const {
+		if (packer.planned_write_failed) {
+			return false;
+		}
+		if (packer.planned_pending_bytes == 0) {
+			return true;
+		}
+		if (!store_hashed(packer.planned_buffer.ptr(), packer.planned_pending_bytes)) {
+			return false;
+		}
+		packer.planned_pending_bytes = 0;
+		return true;
+	}
+
+	bool store(const uint8_t *p_bytes, uint64_t p_size) const {
+		if (p_size == 0) {
+			return true;
+		}
+		if (packer.artifact_hash.is_null()) {
+			return file.store_buffer(p_bytes, p_size);
+		}
+		if (packer.planned_write_failed || p_size > SIZE_MAX || p_size > UINT64_MAX - packer.planned_position) {
+			return false;
+		}
+
+		// Keep the large image spans borrowed. Coalesce only short resource
+		// envelopes, alignment bytes and directory fields before writing and hashing.
+		if (p_size >= PCK_PLANNED_DIRECT_WRITE_BYTES) {
+			if (!flush_pending() || !store_hashed(p_bytes, p_size)) {
+				return false;
+			}
+		} else {
+			if (p_size > PCK_PLANNED_WRITE_BUFFER_BYTES - packer.planned_pending_bytes && !flush_pending()) {
+				return false;
+			}
+			memcpy(packer.planned_buffer.ptrw() + packer.planned_pending_bytes, p_bytes, size_t(p_size));
+			packer.planned_pending_bytes += uint32_t(p_size);
+		}
+		packer.planned_position += p_size;
+		return true;
+	}
+
+	bool store_32(uint32_t p_value) const {
+		uint8_t bytes[sizeof(p_value)];
+		encode_uint32(p_value, bytes);
+		return store(bytes, sizeof(bytes));
+	}
+
+	bool store_64(uint64_t p_value) const {
+		uint8_t bytes[sizeof(p_value)];
+		encode_uint64(p_value, bytes);
+		return store(bytes, sizeof(bytes));
+	}
+
+	bool pad(int p_size) const {
+		static constexpr uint8_t zeros[32] = {};
+		for (int written = 0; written < p_size;) {
+			const int chunk = MIN(int(sizeof(zeros)), p_size - written);
+			if (!store(zeros, chunk)) {
+				return false;
+			}
+			written += chunk;
+		}
+		return true;
+	}
+};
 
 void PCKPacker::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("pck_start", "pck_path", "alignment", "key", "encrypt_directory"), &PCKPacker::pck_start, DEFVAL(32), DEFVAL("0000000000000000000000000000000000000000000000000000000000000000"), DEFVAL(false));
@@ -105,44 +200,56 @@ Error PCKPacker::pck_start(const String &p_pck_path, int p_alignment, const Stri
 	ERR_FAIL_COND_V_MSG(file.is_null(), ERR_CANT_CREATE, vformat("Can't open file to write: '%s'.", String(p_pck_path)));
 
 	alignment = p_alignment;
+	_reset_artifact_digest();
+	return _write_header();
+}
 
-	file->store_32(PACK_HEADER_MAGIC);
+Error PCKPacker::pck_start_preplanned(const String &p_pck_path, uint64_t p_aligned_payload_bytes, int p_alignment) {
+	GodotProfileExecutionZone("godot_resources", "PCKPacker::start_preplanned");
+	ERR_FAIL_COND_V(p_alignment <= 0 || p_aligned_payload_bytes % p_alignment != 0, ERR_INVALID_PARAMETER);
+
+	alignment = p_alignment;
+	enc_dir = false;
+	_reset_artifact_digest();
+	const uint64_t base = PCK_HEADER_BYTES + _get_pad(alignment, PCK_HEADER_BYTES);
+	ERR_FAIL_COND_V(p_aligned_payload_bytes > UINT64_MAX - base, ERR_PARAMETER_RANGE_ERROR);
+	planned_directory = base + p_aligned_payload_bytes;
+	RETURN_IF_ERROR(planned_buffer.resize_uninitialized(PCK_PLANNED_WRITE_BUFFER_BYTES));
+	artifact_hash.instantiate();
+	RETURN_IF_ERROR(artifact_hash->start(HashingContext::HASH_XXH128));
+
+	file = FileAccess::open(p_pck_path, FileAccess::WRITE);
+	ERR_FAIL_COND_V(file.is_null(), ERR_CANT_CREATE);
+	return _write_header();
+}
+
+Error PCKPacker::_write_header() {
 	const uint32_t version = hash_algorithm == HashingContext::HASH_MD5 ? PACK_FORMAT_VERSION_V4 : PACK_FORMAT_VERSION_V5;
-	file->store_32(version);
-	file->store_32(GODOT_VERSION_MAJOR);
-	file->store_32(GODOT_VERSION_MINOR);
-	file->store_32(GODOT_VERSION_PATCH);
-
 	uint32_t pack_flags = PACK_REL_FILEBASE;
 	if (enc_dir) {
 		pack_flags |= PACK_DIR_ENCRYPTED;
 	}
-	file->store_32(pack_flags); // flags
-
-	file_base_ofs = file->get_position();
-	file->store_64(0); // Files base.
-
-	dir_base_ofs = file->get_position();
-	file->store_64(0); // Directory offset.
-
+	const int padding = _get_pad(alignment, PCK_HEADER_BYTES);
+	file_base = PCK_HEADER_BYTES + padding;
+	uint8_t header[PCK_HEADER_BYTES] = {};
+	uint8_t *cursor = header;
+	cursor += encode_uint32(PACK_HEADER_MAGIC, cursor);
+	cursor += encode_uint32(version, cursor);
+	cursor += encode_uint32(GODOT_VERSION_MAJOR, cursor);
+	cursor += encode_uint32(GODOT_VERSION_MINOR, cursor);
+	cursor += encode_uint32(GODOT_VERSION_PATCH, cursor);
+	cursor += encode_uint32(pack_flags, cursor);
+	cursor += encode_uint64(file_base, cursor);
+	cursor += encode_uint64(planned_directory, cursor);
 	for (int i = 0; i < 16; i++) {
 		// V5 uses the first word after the sparse bundle salt for its hash ID.
-		file->store_32(version == PACK_FORMAT_VERSION_V5 && i == 8 ? ContentHash::to_format_id(hash_algorithm) : 0);
+		cursor += encode_uint32(version == PACK_FORMAT_VERSION_V5 && i == 8 ? ContentHash::to_format_id(hash_algorithm) : 0, cursor);
 	}
-
-	// Align for first file.
-	int pad = _get_pad(alignment, file->get_position());
-	for (int i = 0; i < pad; i++) {
-		file->store_8(0);
+	const PackOutput output{ *file.ptr(), *this };
+	if (!output.store(header, sizeof(header)) || !output.pad(padding)) {
+		return ERR_FILE_CANT_WRITE;
 	}
-
-	file_base = file->get_position();
-	file->seek(file_base_ofs);
-	file->store_64(file_base); // Update files base.
-	file->seek(file_base);
-
 	files.clear();
-
 	return OK;
 }
 
@@ -152,7 +259,7 @@ Error PCKPacker::add_file_removal(const String &p_target_path) {
 	File pf;
 	// Normalize the target path the same way as the packed file index.
 	pf.path = p_target_path.simplify_path().trim_prefix("res://");
-	pf.ofs = file->get_position();
+	pf.ofs = PackOutput{ *file.ptr(), *this }.get_position();
 	pf.size = 0;
 	pf.removal = true;
 
@@ -188,15 +295,47 @@ Error PCKPacker::add_file_from_buffer(const String &p_target_path, const Vector<
 	return _add_file(p_target_path, "<PackedByteArray>", p_data, p_encrypt);
 }
 
+Error PCKPacker::add_file_from_spans(const String &p_target_path, Span<Span<uint8_t>> p_chunks) {
+	GodotProfileExecutionZone("godot_resources", "PCKPacker::write_segmented_entry");
+	ERR_FAIL_COND_V(file.is_null(), ERR_INVALID_PARAMETER);
+
+	File entry;
+	entry.path = p_target_path.simplify_path().trim_prefix("res://");
+	entry.src_path = "<spans>";
+	const PackOutput output{ *file.ptr(), *this };
+	entry.ofs = output.get_position();
+
+	HashingContext hash;
+	RETURN_IF_ERROR(hash.start(hash_algorithm));
+	for (const Span<uint8_t> &chunk : p_chunks) {
+		if (chunk.is_empty()) {
+			continue;
+		}
+		ERR_FAIL_COND_V(chunk.size() > SIZE_MAX || chunk.size() > UINT64_MAX - entry.size, ERR_PARAMETER_RANGE_ERROR);
+		RETURN_IF_ERROR(hash.update_bytes(chunk.ptr(), size_t(chunk.size())));
+		if (!output.store(chunk.ptr(), chunk.size())) {
+			return ERR_FILE_CANT_WRITE;
+		}
+		entry.size += chunk.size();
+	}
+	entry.digest = hash.finish();
+	ERR_FAIL_COND_V(entry.digest.size() != ContentHash::get_digest_size(hash_algorithm), ERR_CANT_CREATE);
+	RETURN_IF_ERROR(_align_payload());
+	files.push_back(entry);
+	return OK;
+}
+
 Error PCKPacker::_add_file(const String &p_target_path, const String &p_source_path, const Vector<uint8_t> &p_data, bool p_encrypt) {
 	GodotProfileExecutionBytes("godot_resources", "PCKPacker::write_entry", p_data.size());
 	ERR_FAIL_COND_V_MSG(file.is_null(), ERR_INVALID_PARAMETER, "File must be opened before use.");
+	ERR_FAIL_COND_V(p_encrypt && artifact_hash.is_valid(), ERR_INVALID_PARAMETER);
 
 	File pf;
 	// Normalize the target path the same way as the packed file index.
 	pf.path = p_target_path.simplify_path().trim_prefix("res://");
 	pf.src_path = p_source_path;
-	pf.ofs = file->get_position();
+	const PackOutput output{ *file.ptr(), *this };
+	pf.ofs = output.get_position();
 	pf.size = p_data.size();
 	pf.encrypted = p_encrypt;
 
@@ -217,20 +356,20 @@ Error PCKPacker::_add_file(const String &p_target_path, const String &p_source_p
 		RETURN_IF_ERROR(FileAccessEncrypted::store_encrypted(*file.ptr(), p_data, key, md5, false));
 	} else {
 		GodotProfileExecutionZone("godot_resources", "PCKPacker::write_payload");
-		ERR_FAIL_COND_V(!file->store_buffer(p_data), ERR_FILE_CANT_WRITE);
+		ERR_FAIL_COND_V(!output.store(p_data.ptr(), p_data.size()), ERR_FILE_CANT_WRITE);
 	}
 
-	int pad = _get_pad(alignment, file->get_position());
-	{
-		GodotProfileExecutionZone("godot_resources", "PCKPacker::align_payload");
-		for (int j = 0; j < pad; j++) {
-			ERR_FAIL_COND_V(!file->store_8(0), ERR_FILE_CANT_WRITE);
-		}
-	}
-
+	RETURN_IF_ERROR(_align_payload());
 	files.push_back(pf);
 
 	return OK;
+}
+
+Error PCKPacker::_align_payload() {
+	GodotProfileExecutionZone("godot_resources", "PCKPacker::align_payload");
+	const PackOutput output{ *file.ptr(), *this };
+	const int padding = _get_pad(alignment, output.get_position());
+	return output.pad(padding) ? OK : ERR_FILE_CANT_WRITE;
 }
 
 Error PCKPacker::flush(bool p_verbose) {
@@ -244,18 +383,24 @@ Error PCKPacker::flush(bool p_verbose) {
 	Ref<FileAccess> fhead;
 	{
 		GodotProfileExecutionZone("godot_resources", "PCKPacker::prepare_directory");
-		int dir_padding = _get_pad(alignment, file->get_position());
-		for (int i = 0; i < dir_padding; i++) {
-			file->store_8(0);
-		}
+		RETURN_IF_ERROR(_align_payload());
 
 		// Write directory.
-		uint64_t dir_offset = file->get_position();
-		file->seek(dir_base_ofs);
-		file->store_64(dir_offset);
-		file->seek(dir_offset);
+		const PackOutput output{ *file.ptr(), *this };
+		const uint64_t dir_offset = output.get_position();
+		if (planned_directory == 0) {
+			file->seek(PCK_DIRECTORY_FIELD_OFFSET);
+			if (!file->store_64(dir_offset)) {
+				return ERR_FILE_CANT_WRITE;
+			}
+			file->seek(dir_offset);
+		} else if (dir_offset != planned_directory) {
+			return ERR_INVALID_DATA;
+		}
 
-		file->store_32(uint32_t(files.size()));
+		if (!output.store_32(uint32_t(files.size()))) {
+			return ERR_FILE_CANT_WRITE;
+		}
 
 		fhead = file;
 
@@ -272,21 +417,22 @@ Error PCKPacker::flush(bool p_verbose) {
 
 	{
 		GodotProfileExecutionZone("godot_resources", "PCKPacker::write_directory_entries");
+		const PackOutput output{ *fhead.ptr(), *this };
 		const int file_num = files.size();
 		for (int i = 0; i < file_num; i++) {
 			CharString utf8_string = files[i].path.utf8();
 			int string_len = utf8_string.length();
 			int pad = _get_pad(4, string_len);
 
-			fhead->store_32(uint32_t(string_len + pad));
-			fhead->store_buffer((const uint8_t *)utf8_string.get_data(), string_len);
-			for (int j = 0; j < pad; j++) {
-				fhead->store_8(0);
+			if (!output.store_32(uint32_t(string_len + pad)) ||
+					!output.store((const uint8_t *)utf8_string.get_data(), string_len) || !output.pad(pad)) {
+				return ERR_FILE_CANT_WRITE;
 			}
 
-			fhead->store_64(files[i].ofs - file_base);
-			fhead->store_64(files[i].size);
-			fhead->store_buffer(files[i].digest);
+			if (!output.store_64(files[i].ofs - file_base) || !output.store_64(files[i].size) ||
+					!output.store(files[i].digest.ptr(), files[i].digest.size())) {
+				return ERR_FILE_CANT_WRITE;
+			}
 
 			uint32_t flags = 0;
 			if (files[i].encrypted) {
@@ -295,7 +441,9 @@ Error PCKPacker::flush(bool p_verbose) {
 			if (files[i].removal) {
 				flags |= PACK_FILE_REMOVAL;
 			}
-			fhead->store_32(flags);
+			if (!output.store_32(flags)) {
+				return ERR_FILE_CANT_WRITE;
+			}
 
 			if (p_verbose) {
 				print_line(vformat("[%d/%d - %d%%] PCKPacker flush: %s -> %s", i + 1, file_num, float(i + 1) / file_num * 100, files[i].src_path, files[i].path));
@@ -311,10 +459,61 @@ Error PCKPacker::flush(bool p_verbose) {
 
 	{
 		GodotProfileExecutionZone("godot_resources", "PCKPacker::close_output");
+		const PackOutput output{ *file.ptr(), *this };
+		if (!output.flush_pending()) {
+			return ERR_FILE_CANT_WRITE;
+		}
+		file->flush();
+		const Error error = file->get_error();
+		if (error == OK && artifact_hash.is_valid()) {
+			artifact_size = file->get_position();
+			artifact_digest = artifact_hash->finish();
+		}
+		artifact_hash.unref();
+		planned_buffer.clear();
 		file.unref();
 		fhead.unref();
+		if (error == OK && planned_directory != 0 && artifact_digest.size() != 16) {
+			return ERR_CANT_CREATE;
+		}
+		return error;
 	}
-	return OK;
+}
+
+bool PCKPacker::get_last_written_member(uint64_t &r_size, Vector<uint8_t> &r_digest) const {
+	if (files.is_empty() || files[files.size() - 1].removal) {
+		return false;
+	}
+	const File &member = files[files.size() - 1];
+	r_size = member.size;
+	r_digest = member.digest;
+	return true;
+}
+
+bool PCKPacker::get_written_digest(uint64_t &r_size, PackedByteArray &r_digest) const {
+	if (artifact_digest.is_empty()) {
+		return false;
+	}
+	r_size = artifact_size;
+	r_digest = artifact_digest;
+	return true;
+}
+
+void PCKPacker::_reset_artifact_digest() {
+	planned_directory = 0;
+	planned_buffer.clear();
+	planned_position = 0;
+	planned_pending_bytes = 0;
+	planned_write_failed = false;
+	artifact_hash.unref();
+	artifact_digest.clear();
+	artifact_size = 0;
+}
+
+void PCKPacker::abort() {
+	file.unref();
+	files.clear();
+	_reset_artifact_digest();
 }
 
 PCKPacker::~PCKPacker() {
