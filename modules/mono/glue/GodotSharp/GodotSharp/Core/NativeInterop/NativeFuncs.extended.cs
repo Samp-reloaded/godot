@@ -44,6 +44,28 @@ namespace Godot.NativeInterop
             return written;
         }
 
+        internal static unsafe int GetContactSamplesCompactInto(GodotObject state, scoped Span<byte> destination)
+        {
+            int count;
+            fixed (byte* output = destination)
+            {
+                count = godotsharp_physics_get_contact_samples_compact_into(state.NativeInstance, output, destination.Length);
+            }
+            GC.KeepAlive(state);
+            return count;
+        }
+
+        internal static unsafe bool ApplyForcesBatchFromSpan(GodotObject state, scoped ReadOnlySpan<Vector3> forcePositionPairs, int count)
+        {
+            int accepted;
+            fixed (Vector3* pairs = forcePositionPairs)
+            {
+                accepted = godotsharp_physics_apply_forces_batch_from_span(state.NativeInstance, pairs, forcePositionPairs.Length, count);
+            }
+            GC.KeepAlive(state);
+            return accepted != 0;
+        }
+
         internal static unsafe int UpdateSphereChildPositionsInto(GodotObject owner, scoped ReadOnlySpan<ulong> childInstanceIds,
             scoped ReadOnlySpan<Vector3> localPositions, scoped Span<Basis> worldBases, scoped Span<float> sphereRadii)
         {

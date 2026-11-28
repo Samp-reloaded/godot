@@ -71,6 +71,19 @@ void PhysicsDirectBodyState3D::apply_forces_batch(const PackedVector3Array &p_fo
 	}
 }
 
+bool PhysicsDirectBodyState3D::apply_forces_batch_from_span(const Vector3 *p_force_position_pairs, int p_vector_count, int p_count) {
+	if (p_count < 0 || int64_t(p_count) * 2 != p_vector_count) {
+		return false;
+	}
+	if (p_count > 0) {
+		if (p_force_position_pairs == nullptr || reinterpret_cast<uintptr_t>(p_force_position_pairs) % alignof(Vector3) != 0) {
+			return false;
+		}
+		_apply_forces_batch(p_force_position_pairs, p_count);
+	}
+	return true;
+}
+
 void PhysicsDirectBodyState3D::_apply_forces_batch(const Vector3 *p_force_position_pairs, int p_count) {
 	for (int index = 0; index < p_count; ++index, p_force_position_pairs += 2) {
 		apply_force(p_force_position_pairs[0], p_force_position_pairs[1]);
@@ -86,15 +99,28 @@ void PhysicsDirectBodyState3D::_write_compact_contact_sample(uint8_t *p_output, 
 	memcpy(p_output + sizeof(collider_id) + sizeof(Vector3), &p_impulse, sizeof(Vector3));
 }
 
+void PhysicsDirectBodyState3D::_write_compact_contact_samples(uint8_t *r_output, int p_count) const {
+	for (int index = 0; index < p_count; ++index, r_output += COMPACT_CONTACT_SAMPLE_BYTES) {
+		_write_compact_contact_sample(r_output, get_contact_collider_id(index), get_contact_local_normal(index), get_contact_impulse(index));
+	}
+}
+
 PackedByteArray PhysicsDirectBodyState3D::get_contact_samples_compact() const {
 	const int count = get_contact_count();
 	PackedByteArray bytes;
 	ERR_FAIL_COND_V(bytes.resize_uninitialized(int64_t(count) * COMPACT_CONTACT_SAMPLE_BYTES) != OK, PackedByteArray());
-	uint8_t *output = bytes.ptrw();
-	for (int index = 0; index < count; ++index, output += COMPACT_CONTACT_SAMPLE_BYTES) {
-		_write_compact_contact_sample(output, get_contact_collider_id(index), get_contact_local_normal(index), get_contact_impulse(index));
-	}
+	_write_compact_contact_samples(bytes.ptrw(), count);
 	return bytes;
+}
+
+int PhysicsDirectBodyState3D::get_contact_samples_compact_into(uint8_t *r_output, int p_output_capacity) const {
+	const int count = get_contact_count();
+	const int64_t required_bytes = int64_t(count) * int64_t(COMPACT_CONTACT_SAMPLE_BYTES);
+	if (count < 0 || required_bytes > p_output_capacity || (count > 0 && r_output == nullptr)) {
+		return -1;
+	}
+	_write_compact_contact_samples(r_output, count);
+	return count;
 }
 
 void PhysicsDirectBodyState3D::_bind_methods() {

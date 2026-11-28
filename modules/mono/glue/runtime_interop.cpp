@@ -55,6 +55,7 @@
 #include "scene/3d/physics/collision_object_3d.h"
 #include "scene/3d/physics/collision_shape_3d.h"
 #include "scene/resources/3d/sphere_shape_3d.h"
+#include "servers/physics_3d/direct_states/physics_direct_body_state_3d.h"
 #include "servers/physics_3d/direct_states/physics_direct_space_state_3d.h"
 #endif
 
@@ -83,6 +84,26 @@ int32_t godotsharp_physics_intersect_ray_batch_compact_into(Object *p_state, Obj
 #else
 	return 0;
 #endif
+}
+
+int32_t godotsharp_physics_get_contact_samples_compact_into(Object *p_state, uint8_t *r_output, int32_t p_output_capacity) {
+#ifndef PHYSICS_3D_DISABLED
+	const auto *state = Object::cast_to<PhysicsDirectBodyState3D>(p_state);
+	if (state != nullptr) {
+		return state->get_contact_samples_compact_into(r_output, p_output_capacity);
+	}
+#endif
+	return -1;
+}
+
+int32_t godotsharp_physics_apply_forces_batch_from_span(Object *p_state, const Vector3 *p_force_position_pairs, int32_t p_vector_count, int32_t p_count) {
+#ifndef PHYSICS_3D_DISABLED
+	auto *state = Object::cast_to<PhysicsDirectBodyState3D>(p_state);
+	if (state != nullptr && state->apply_forces_batch_from_span(p_force_position_pairs, p_vector_count, p_count)) {
+		return 1;
+	}
+#endif
+	return 0;
 }
 
 int32_t godotsharp_collision_object_update_sphere_children_into(Object *p_owner, const uint64_t *p_children, const Vector3 *p_positions, Basis *r_bases, float *r_radii, int32_t p_count) {
@@ -1886,6 +1907,8 @@ static const void *unmanaged_callbacks[]{
 	(void *)godotsharp_object_to_string,
 	(void *)godotsharp_physics_intersect_ray_batch_compact_into,
 	(void *)godotsharp_collision_object_update_sphere_children_into,
+	(void *)godotsharp_physics_get_contact_samples_compact_into,
+	(void *)godotsharp_physics_apply_forces_batch_from_span,
 };
 
 const void **godotsharp::get_runtime_interop_funcs(int32_t &r_size) {

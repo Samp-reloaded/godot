@@ -40,6 +40,7 @@ class JoltPhysicsDirectBodyState3D final : public PhysicsDirectBodyState3D {
 	JoltBody3D *body = nullptr;
 
 	static void _bind_methods() {}
+	virtual void _write_compact_contact_samples(uint8_t *r_output, int p_count) const override;
 
 public:
 	JoltPhysicsDirectBodyState3D() = default;
@@ -98,7 +99,6 @@ public:
 	virtual uint32_t get_collision_mask() const override;
 
 	virtual int get_contact_count() const override;
-	virtual PackedByteArray get_contact_samples_compact() const override;
 
 	virtual Vector3 get_contact_local_position(int p_contact_idx) const override;
 	virtual Vector3 get_contact_local_normal(int p_contact_idx) const override;

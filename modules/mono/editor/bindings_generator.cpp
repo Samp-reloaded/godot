@@ -2395,6 +2395,18 @@ Error BindingsGenerator::_generate_cs_type(const TypeInterface &itype, const Str
 			   << INDENT1 "public int IntersectRayBatchCompactInto(PhysicsRayQueryParameters3D parameters, scoped ReadOnlySpan<Vector3> endpoints, int rayCount, scoped Span<byte> destination)\n"
 			   << INDENT2 "=> NativeFuncs.IntersectRayBatchCompactInto(this, parameters, endpoints, rayCount, destination);\n";
 	}
+	if (itype.cname == SNAME("PhysicsDirectBodyState3D")) {
+		output << MEMBER_BEGIN "/// <summary>Copies the current physics contacts into the caller's buffer.</summary>\n"
+			   << INDENT1 "/// <returns>The number of complete records, or -1 if the state is invalid or the buffer is too small. A failure leaves the buffer unchanged.</returns>\n"
+			   << INDENT1 "/// <remarks>Use during physics integration. Each record contains a UInt64 collider ID, a local normal Vector3, and an impulse Vector3 in the engine's native precision.</remarks>\n"
+			   << INDENT1 "public int GetContactSamplesCompactInto(scoped Span<byte> destination)\n"
+			   << INDENT2 "=> NativeFuncs.GetContactSamplesCompactInto(this, destination);\n";
+		output << MEMBER_BEGIN "/// <summary>Submits force and position pairs directly from a caller-owned span.</summary>\n"
+			   << INDENT1 "/// <returns>Whether the state accepted the batch. Invalid batches are rejected before applying any forces.</returns>\n"
+			   << INDENT1 "/// <remarks>Use during physics integration with exactly two vectors per pair, in force then position order.</remarks>\n"
+			   << INDENT1 "public bool ApplyForcesBatchFromSpan(scoped ReadOnlySpan<Vector3> forcePositionPairs, int count)\n"
+			   << INDENT2 "=> NativeFuncs.ApplyForcesBatchFromSpan(this, forcePositionPairs, count);\n";
+	}
 	if (itype.cname == SNAME("CollisionObject3D")) {
 		output << MEMBER_BEGIN "/// <summary>Updates direct sphere collision shape children and reports their current world bases and sphere radii.</summary>\n"
 			   << INDENT1 "/// <returns>The number of position updates, or -1 if the batch is invalid or a transform notification invalidates a child.</returns>\n"

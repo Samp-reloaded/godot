@@ -40,6 +40,7 @@ protected:
 	static void _bind_methods();
 	static constexpr size_t COMPACT_CONTACT_SAMPLE_BYTES = sizeof(uint64_t) + 2 * sizeof(Vector3);
 	static void _write_compact_contact_sample(uint8_t *p_output, ObjectID p_collider, const Vector3 &p_normal, const Vector3 &p_impulse);
+	virtual void _write_compact_contact_samples(uint8_t *r_output, int p_count) const;
 	virtual void _apply_forces_batch(const Vector3 *p_force_position_pairs, int p_count);
 
 public:
@@ -72,6 +73,7 @@ public:
 	virtual void apply_central_force(const Vector3 &p_force) = 0;
 	virtual void apply_force(const Vector3 &p_force, const Vector3 &p_position = Vector3()) = 0;
 	void apply_forces_batch(const PackedVector3Array &p_force_position_pairs, int p_count);
+	bool apply_forces_batch_from_span(const Vector3 *p_force_position_pairs, int p_vector_count, int p_count);
 	virtual void apply_torque(const Vector3 &p_torque) = 0;
 
 	virtual void add_constant_central_force(const Vector3 &p_force) = 0;
@@ -95,6 +97,7 @@ public:
 
 	virtual int get_contact_count() const = 0;
 	virtual PackedByteArray get_contact_samples_compact() const;
+	int get_contact_samples_compact_into(uint8_t *r_output, int p_output_capacity) const;
 
 	virtual Vector3 get_contact_local_position(int p_contact_idx) const = 0;
 	virtual Vector3 get_contact_local_normal(int p_contact_idx) const = 0;

@@ -186,16 +186,11 @@ int JoltPhysicsDirectBodyState3D::get_contact_count() const {
 	return body->get_contact_count();
 }
 
-PackedByteArray JoltPhysicsDirectBodyState3D::get_contact_samples_compact() const {
-	const int count = body->get_contact_count();
-	PackedByteArray bytes;
-	ERR_FAIL_COND_V(bytes.resize_uninitialized(int64_t(count) * COMPACT_CONTACT_SAMPLE_BYTES) != OK, PackedByteArray());
-	uint8_t *output = bytes.ptrw();
-	for (int index = 0; index < count; ++index, output += COMPACT_CONTACT_SAMPLE_BYTES) {
+void JoltPhysicsDirectBodyState3D::_write_compact_contact_samples(uint8_t *r_output, int p_count) const {
+	for (int index = 0; index < p_count; ++index, r_output += COMPACT_CONTACT_SAMPLE_BYTES) {
 		const auto &contact = body->get_contact(index);
-		_write_compact_contact_sample(output, contact.collider_id, contact.normal, contact.impulse);
+		_write_compact_contact_sample(r_output, contact.collider_id, contact.normal, contact.impulse);
 	}
-	return bytes;
 }
 
 Vector3 JoltPhysicsDirectBodyState3D::get_contact_local_position(int p_contact_idx) const {

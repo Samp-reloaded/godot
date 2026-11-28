@@ -616,5 +616,11 @@ namespace Godot.NativeInterop
 
         internal static partial int godotsharp_collision_object_update_sphere_children_into(IntPtr p_owner,
             ulong* p_children, Vector3* p_positions, Basis* r_bases, float* r_radii, int p_count);
+
+        internal static partial int godotsharp_physics_get_contact_samples_compact_into(IntPtr p_state,
+            byte* r_output, int p_output_capacity);
+
+        internal static partial int godotsharp_physics_apply_forces_batch_from_span(IntPtr p_state,
+            Vector3* p_force_position_pairs, int p_vector_count, int p_count);
     }
 }
