@@ -49,6 +49,11 @@ class JoltQueryFilter3D final
 		  public JPH::BodyFilter {
 	const JoltSpace3D &space;
 	const HashSet<RID> &excluded;
+	const RID single_exclusion;
+	// Jolt invokes a query's filters synchronously. A ray batch keeps the same space and options.
+	mutable JPH::BodyID excluded_body_id;
+	mutable JPH::ObjectLayer last_object_layer = JPH::cObjectLayerInvalid;
+	mutable bool last_object_layer_matches = false;
 	uint32_t collision_mask = 0;
 	bool collide_with_bodies = false;
 	bool collide_with_areas = false;

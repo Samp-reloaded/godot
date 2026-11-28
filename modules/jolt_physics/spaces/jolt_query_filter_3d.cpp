@@ -39,6 +39,7 @@
 JoltQueryFilter3D::JoltQueryFilter3D(const JoltPhysicsDirectSpaceState3D &p_space_state, uint32_t p_collision_mask, bool p_collide_with_bodies, bool p_collide_with_areas, const HashSet<RID> &p_excluded, bool p_picking) :
 		space(p_space_state.get_space()),
 		excluded(p_excluded),
+		single_exclusion(p_excluded.size() == 1 ? *p_excluded.begin() : RID()),
 		collision_mask(p_collision_mask),
 		collide_with_bodies(p_collide_with_bodies),
 		collide_with_areas(p_collide_with_areas),
@@ -68,17 +69,23 @@ bool JoltQueryFilter3D::ShouldCollide(JPH::BroadPhaseLayer p_broad_phase_layer) 
 
 bool JoltQueryFilter3D::ShouldCollide(JPH::ObjectLayer p_object_layer) const {
 	GodotProfileExecutionDetail(GodotExecutionDetailKind::QUERY, "JoltQueryFilter3D::ObjectLayer", CharString());
+	if (p_object_layer == last_object_layer) {
+		return last_object_layer_matches;
+	}
+
 	JPH::BroadPhaseLayer object_broad_phase_layer = JoltBroadPhaseLayer::BODY_STATIC;
 	uint32_t object_collision_layer = 0;
 	uint32_t object_collision_mask = 0;
 
 	space.map_from_object_layer(p_object_layer, object_broad_phase_layer, object_collision_layer, object_collision_mask);
 
-	return (collision_mask & object_collision_layer) != 0;
+	last_object_layer = p_object_layer;
+	last_object_layer_matches = (collision_mask & object_collision_layer) != 0;
+	return last_object_layer_matches;
 }
 
 bool JoltQueryFilter3D::ShouldCollide(const JPH::BodyID &p_body_id) const {
-	return true;
+	return p_body_id != excluded_body_id;
 }
 
 bool JoltQueryFilter3D::ShouldCollideLocked(const JPH::Body &p_body) const {
@@ -88,5 +95,15 @@ bool JoltQueryFilter3D::ShouldCollideLocked(const JPH::Body &p_body) const {
 	}
 
 	const JoltObject3D *object = reinterpret_cast<const JoltObject3D *>(p_body.GetUserData());
-	return (!picking || object->is_pickable()) && !excluded.has(object->get_rid());
+	if (picking && !object->is_pickable()) {
+		return false;
+	}
+	if (single_exclusion.is_valid()) {
+		if (object->get_rid() == single_exclusion) {
+			excluded_body_id = p_body.GetID();
+			return false;
+		}
+		return true;
+	}
+	return !excluded.has(object->get_rid());
 }

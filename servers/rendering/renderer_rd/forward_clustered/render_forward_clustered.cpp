@@ -31,6 +31,7 @@
 #include "render_forward_clustered.h"
 
 #include "core/config/project_settings.h"
+#include "core/profiling/execution_detail_profile.h"
 #include "servers/rendering/renderer_rd/environment/fog.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
@@ -309,6 +310,86 @@ void RenderForwardClustered::update() {
 
 /// RENDERING ///
 
+#ifdef GODOT_USE_PERFETTO
+struct RenderForwardClustered::AlphaPassProfile {
+	struct Material {
+		const SceneShaderForwardClustered::ShaderData *shader;
+		uint64_t sample_base_rid;
+		uint32_t id;
+		uint32_t shader_id;
+		uint32_t sample_surface;
+		uint32_t draws;
+		uint64_t direct_instances;
+	};
+
+	static constexpr uint32_t MAX_MATERIALS = 24;
+	Material materials[MAX_MATERIALS];
+	uint32_t material_count = 0;
+	uint32_t unattributed_draws = 0;
+	uint64_t unattributed_direct_instances = 0;
+	uint64_t direct_instances = 0;
+	uint32_t drawn_elements = 0;
+	uint32_t draws = 0;
+	uint32_t indirect_draws = 0;
+	uint32_t pipeline_binds = 0;
+	uint32_t ubershader_draws = 0;
+	uint32_t forced_alpha_draws = 0;
+	uint32_t particle_draws = 0;
+	uint32_t multimesh_draws = 0;
+	uint32_t static_vertex_lookups = 0;
+	uint32_t static_vertex_reuses = 0;
+
+	void record(const GeometryInstanceSurfaceDataCache &p_surface, const SceneShaderForwardClustered::ShaderData *p_shader, uint32_t p_repeat, uint32_t p_instances, bool p_indirect, bool p_pipeline_bind, bool p_ubershader) {
+		draws++;
+		drawn_elements += p_repeat;
+		indirect_draws += p_indirect;
+		const uint32_t instance_count = p_indirect ? 0 : p_instances;
+		direct_instances += instance_count;
+		pipeline_binds += p_pipeline_bind;
+		ubershader_draws += p_ubershader;
+		forced_alpha_draws += !(p_surface.flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA);
+		particle_draws += bool(p_surface.owner->base_flags & INSTANCE_DATA_FLAG_PARTICLES);
+		multimesh_draws += bool(p_surface.owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH);
+
+		const uint32_t material_id = (uint32_t(p_surface.sort.material_id_hi) << 24) | uint32_t(p_surface.sort.material_id_lo);
+		for (uint32_t i = 0; i < material_count; ++i) {
+			Material &material = materials[i];
+			if (material.id == material_id && material.shader == p_shader) {
+				material.draws++;
+				material.direct_instances += instance_count;
+				return;
+			}
+		}
+		if (material_count < MAX_MATERIALS) {
+			materials[material_count++] = { p_shader, p_surface.owner->data->base.get_id(), material_id, uint32_t(p_surface.sort.shader_id), p_surface.surface_index, 1, instance_count };
+		} else {
+			unattributed_draws++;
+			unattributed_direct_instances += instance_count;
+		}
+	}
+
+	void publish(uint64_t p_submission, RID p_target, RID p_probe, int p_probe_pass, int p_element_count) const {
+		TRACE_EVENT_INSTANT("godot_gpu_passes", "ForwardClustered alpha list", "render_submission_id", p_submission,
+				"render_target_rid", p_target.get_id(), "probe_rid", p_probe.get_id(), "reflection_probe_pass", p_probe_pass,
+				"elements", p_element_count, "drawn_elements", drawn_elements, "draw_requests", draws,
+				"direct_instances", direct_instances, "indirect_draws", indirect_draws,
+				"pipeline_bind_requests", pipeline_binds, "ubershader_draws", ubershader_draws,
+				"forced_alpha_draws", forced_alpha_draws, "particle_draws", particle_draws, "multimesh_draws", multimesh_draws,
+				"static_vertex_lookups", static_vertex_lookups, "static_vertex_reuses", static_vertex_reuses,
+				"material_rows", material_count, "unattributed_draws", unattributed_draws, "unattributed_direct_instances", unattributed_direct_instances);
+		for (uint32_t i = 0; i < material_count; ++i) {
+			const Material &material = materials[i];
+			const CharString shader_path = material.shader->path.utf8();
+			TRACE_EVENT_INSTANT("godot_gpu_passes", "ForwardClustered alpha material", "render_submission_id", p_submission,
+					"render_target_rid", p_target.get_id(), "probe_rid", p_probe.get_id(), "reflection_probe_pass", p_probe_pass,
+					"material_id", material.id, "shader_sort_id", material.shader_id, "shader_path", shader_path.get_data(),
+					"sample_base_rid", material.sample_base_rid, "sample_surface", material.sample_surface,
+					"draw_requests", material.draws, "direct_instances", material.direct_instances);
+		}
+	}
+};
+#endif
+
 template <RenderForwardClustered::PassMode p_pass_mode, uint32_t p_color_pass_flags>
 void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p_draw_list, RenderingDevice::FramebufferFormatID p_framebuffer_Format, RenderListParameters *p_params, uint32_t p_from_element, uint32_t p_to_element) {
 	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
@@ -326,6 +407,21 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 	RID prev_vertex_array_rd;
 	RID prev_index_array_rd;
 	RID prev_xforms_uniform_set;
+	struct StaticVertexArray {
+		void *surface = nullptr;
+		uint64_t input_mask = 0;
+		bool motion_vectors = false;
+		bool point_size_emulated = false;
+		RID array;
+		RD::VertexFormatID format = -1;
+	} static_vertex_array;
+
+#ifdef GODOT_USE_PERFETTO
+	AlphaPassProfile *alpha_profile = nullptr;
+	if constexpr (p_pass_mode == PASS_MODE_COLOR && (p_color_pass_flags & COLOR_PASS_FLAG_TRANSPARENT)) {
+		alpha_profile = p_params->alpha_profile;
+	}
+#endif
 
 	SceneShaderForwardClustered::ShaderData *shader = nullptr;
 	SceneShaderForwardClustered::ShaderData *prev_shader = nullptr;
@@ -512,8 +608,25 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 			uint64_t input_mask = shader->get_vertex_input_mask(pipeline_key.version, pipeline_key.color_pass_flags, pipeline_key.ubershader);
 			if (surf->owner->mesh_instance.is_valid()) {
 				mesh_storage->mesh_instance_surface_get_vertex_arrays_and_format(surf->owner->mesh_instance, surf->surface_index, input_mask, pipeline_motion_vectors, emulate_point_size, vertex_array_rd, vertex_format);
+			} else if (static_vertex_array.surface == mesh_surface && static_vertex_array.input_mask == input_mask && static_vertex_array.motion_vectors == pipeline_motion_vectors && static_vertex_array.point_size_emulated == emulate_point_size) {
+				vertex_array_rd = static_vertex_array.array;
+				vertex_format = static_vertex_array.format;
+#ifdef GODOT_USE_PERFETTO
+				if (alpha_profile) {
+					alpha_profile->static_vertex_reuses++;
+				}
+#endif
 			} else {
+#ifdef GODOT_USE_PERFETTO
+				if (alpha_profile) {
+					alpha_profile->static_vertex_lookups++;
+				}
+#endif
 				mesh_storage->mesh_surface_get_vertex_arrays_and_format(mesh_surface, input_mask, pipeline_motion_vectors, emulate_point_size, vertex_array_rd, vertex_format);
+				if (vertex_array_rd.is_valid()) {
+					// Mesh versions remain valid within this list. Mesh instances can switch their current buffer.
+					static_vertex_array = { mesh_surface, input_mask, pipeline_motion_vectors, emulate_point_size, vertex_array_rd, vertex_format };
+				}
 			}
 
 			pipeline_key.vertex_format_id = vertex_format;
@@ -612,6 +725,11 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 
 			bool indirect = bool(surf->owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_INDIRECT);
 
+#ifdef GODOT_USE_PERFETTO
+			if (alpha_profile) {
+				alpha_profile->record(*surf, shader, element_info.repeat, emulate_point_size ? instance_count * 6 : instance_count, indirect && !emulate_point_size, pipeline_rd.is_valid(), pipeline_key.ubershader);
+			}
+#endif
 			if (emulate_point_size) {
 				if (indirect) {
 					WARN_PRINT("Indirect draws are not supported when emulating point size.");
@@ -2524,7 +2642,23 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 		RID alpha_framebuffer = rb_data.is_valid() ? rb_data->get_color_pass_fb(transparent_color_pass_flags) : color_only_framebuffer;
 		RenderListParameters render_list_params(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), render_list[RENDER_LIST_ALPHA].elements.size(), reverse_cull, PASS_MODE_COLOR, transparent_color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe);
-		_render_list_with_draw_list(&render_list_params, alpha_framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0u, p_render_data->render_region);
+#ifdef GODOT_USE_PERFETTO
+		AlphaPassProfile alpha_profile;
+		const uint64_t submission = godot_profile_render_submission();
+		if (submission > 0 && TRACE_EVENT_CATEGORY_ENABLED("godot_gpu_passes")) {
+			render_list_params.alpha_profile = &alpha_profile;
+		}
+#endif
+		{
+			GodotProfileExecutionZone("godot_render", "ForwardClustered::render_alpha_list");
+			_render_list_with_draw_list(&render_list_params, alpha_framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0u, p_render_data->render_region);
+		}
+#ifdef GODOT_USE_PERFETTO
+		if (render_list_params.alpha_profile) {
+			alpha_profile.publish(submission, rb.is_valid() ? rb->get_render_target() : RID(), p_render_data->reflection_probe,
+					p_render_data->reflection_probe_pass, render_list_params.element_count);
+		}
+#endif
 	}
 
 	RD::get_singleton()->draw_command_end_label();
