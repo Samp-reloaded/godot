@@ -71,6 +71,14 @@ struct GodotFrameSample {
 	uint64_t physics_steps_requested = 0;
 	uint64_t physics_steps_executed = 0;
 	uint64_t render_submission_id = 0;
+
+	// Inclusive main-thread elapsed time in selected phases. These do not
+	// cover the full iteration and can include waits or time off CPU.
+	uint64_t physics_ns = 0;
+	uint64_t process_ns = 0;
+	uint64_t render_sync_ns = 0;
+	uint64_t frame_delay_ns = 0;
+	bool phase_timings_captured = false;
 };
 
 GodotFrameSample godot_profile_get_frame_sample();

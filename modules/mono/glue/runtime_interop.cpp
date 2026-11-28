@@ -51,6 +51,10 @@
 #include "core/variant/variant_parser.h"
 
 #ifndef PHYSICS_3D_DISABLED
+#include "core/os/thread.h"
+#include "scene/3d/physics/collision_object_3d.h"
+#include "scene/3d/physics/collision_shape_3d.h"
+#include "scene/resources/3d/sphere_shape_3d.h"
 #include "servers/physics_3d/direct_states/physics_direct_space_state_3d.h"
 #endif
 
@@ -78,6 +82,62 @@ int32_t godotsharp_physics_intersect_ray_batch_compact_into(Object *p_state, Obj
 	return state->intersect_ray_batch_compact_into(*parameters, p_endpoints, p_endpoint_count, p_ray_count, r_output, p_output_capacity);
 #else
 	return 0;
+#endif
+}
+
+int32_t godotsharp_collision_object_update_sphere_children_into(Object *p_owner, const uint64_t *p_children, const Vector3 *p_positions, Basis *r_bases, float *r_radii, int32_t p_count) {
+#ifndef PHYSICS_3D_DISABLED
+	if (!Thread::is_main_thread() || reinterpret_cast<uintptr_t>(p_children) % alignof(uint64_t) != 0 ||
+			reinterpret_cast<uintptr_t>(p_positions) % alignof(Vector3) != 0 ||
+			reinterpret_cast<uintptr_t>(r_bases) % alignof(Basis) != 0 ||
+			reinterpret_cast<uintptr_t>(r_radii) % alignof(float) != 0) {
+		return -1;
+	}
+	const auto *owner = Object::cast_to<CollisionObject3D>(p_owner);
+	if (owner == nullptr || !owner->is_inside_tree()) {
+		return -1;
+	}
+	const ObjectID owner_id = owner->get_instance_id();
+	auto find_child = [owner_id](ObjectID p_child_id) -> CollisionShape3D * {
+		auto *child = ObjectDB::get_instance<CollisionShape3D>(p_child_id);
+		if (child == nullptr || !child->is_inside_tree() || child->get_parent() == nullptr ||
+				child->get_parent()->get_instance_id() != owner_id) {
+			return nullptr;
+		}
+		return child;
+	};
+
+	for (int32_t i = 0; i < p_count; ++i) {
+		const auto *child = find_child(ObjectID(p_children[i]));
+		if (child == nullptr || !p_positions[i].is_finite() || Object::cast_to<SphereShape3D>(*child->get_shape()) == nullptr) {
+			return -1;
+		}
+	}
+
+	int32_t changed = 0;
+	for (int32_t i = 0; i < p_count; ++i) {
+		const ObjectID child_id(p_children[i]);
+		auto *child = find_child(child_id);
+		Ref<SphereShape3D> sphere = child == nullptr ? Ref<Shape3D>() : child->get_shape();
+		if (sphere.is_null()) {
+			return -1;
+		}
+		if (child->get_position() != p_positions[i]) {
+			child->set_position(p_positions[i]);
+			++changed;
+			// Local transform notifications can change scene ownership or replace the shape.
+			child = find_child(child_id);
+			sphere = child == nullptr ? Ref<Shape3D>() : child->get_shape();
+			if (sphere.is_null()) {
+				return -1;
+			}
+		}
+		r_bases[i] = child->get_global_basis();
+		r_radii[i] = sphere->get_radius();
+	}
+	return changed;
+#else
+	return -1;
 #endif
 }
 
@@ -1825,6 +1885,7 @@ static const void *unmanaged_callbacks[]{
 	(void *)godotsharp_err_print_error,
 	(void *)godotsharp_object_to_string,
 	(void *)godotsharp_physics_intersect_ray_batch_compact_into,
+	(void *)godotsharp_collision_object_update_sphere_children_into,
 };
 
 const void **godotsharp::get_runtime_interop_funcs(int32_t &r_size) {

@@ -5020,20 +5020,27 @@ bool Main::iteration() {
 	// Nested editor progress loops remain inside their enclosing frame.
 	static GodotFrameSample previous_profiled_frame;
 	static uint64_t previous_profiled_start = 0;
+	static uint64_t previous_phase_generation = 0;
 	const bool profile_outer_frame = iterating == 1;
+	const bool profile_frame_phases = profile_outer_frame && TRACE_EVENT_CATEGORY_ENABLED("godot_frames");
+	const uint64_t phase_generation = profile_frame_phases ? godot_perfetto_capture_generation() : 0;
 	GodotFrameSample profiled_frame;
 	if (profile_outer_frame) {
 		if (previous_profiled_frame.iteration_id != 0) {
 			previous_profiled_frame.interval_ns = (ticks - previous_profiled_start) * 1000;
+			previous_profiled_frame.phase_timings_captured = previous_profiled_frame.phase_timings_captured &&
+					profile_frame_phases && previous_phase_generation == phase_generation;
 			godot_profile_publish_frame_sample(previous_profiled_frame);
 		}
 		profiled_frame.iteration_id = Engine::get_singleton()->get_process_frames() + 1;
+		profiled_frame.phase_timings_captured = profile_frame_phases;
 	}
 	auto finish_frame_sample = [&]() {
 		if (profile_outer_frame) {
 			profiled_frame.iteration_ns = (OS::get_singleton()->get_ticks_usec() - ticks) * 1000;
 			previous_profiled_frame = profiled_frame;
 			previous_profiled_start = ticks;
+			previous_phase_generation = phase_generation;
 		}
 	};
 #endif
@@ -5078,6 +5085,10 @@ bool Main::iteration() {
 #endif // XR_DISABLED
 
 	GodotProfileZoneGrouped(_profile_zone, "physics");
+#ifdef GODOT_USE_PERFETTO
+	const bool profile_physics_loop = profile_frame_phases && advance.physics_steps > 0;
+	const uint64_t physics_loop_begin = profile_physics_loop ? OS::get_singleton()->get_ticks_usec() : 0;
+#endif
 	for (int iters = 0; iters < advance.physics_steps; ++iters) {
 		GodotProfileZone("Physics Step");
 		GodotProfileZoneGroupedFirst(_physics_zone, "setup");
@@ -5171,6 +5182,11 @@ bool Main::iteration() {
 
 		Engine::get_singleton()->_in_physics = false;
 	}
+#ifdef GODOT_USE_PERFETTO
+	if (profile_physics_loop) {
+		profiled_frame.physics_ns = (OS::get_singleton()->get_ticks_usec() - physics_loop_begin) * 1000;
+	}
+#endif
 
 	if (Input::get_singleton()->is_agile_input_event_flushing()) {
 		Input::get_singleton()->flush_buffered_events();
@@ -5183,6 +5199,11 @@ bool Main::iteration() {
 		exit = true;
 	}
 	message_queue->flush();
+#ifdef GODOT_USE_PERFETTO
+	if (profile_frame_phases) {
+		profiled_frame.process_ns = (OS::get_singleton()->get_ticks_usec() - process_begin) * 1000;
+	}
+#endif
 
 #ifndef NAVIGATION_2D_DISABLED
 	GodotProfileZoneGrouped(_profile_zone, "process 2D navigation");
@@ -5194,7 +5215,15 @@ bool Main::iteration() {
 #endif // NAVIGATION_3D_DISABLED
 
 	GodotProfileZoneGrouped(_profile_zone, "RenderingServer::sync");
+#ifdef GODOT_USE_PERFETTO
+	const uint64_t render_sync_begin = profile_frame_phases ? OS::get_singleton()->get_ticks_usec() : 0;
+#endif
 	RenderingServer::get_singleton()->sync(); //sync if still drawing from previous frames.
+#ifdef GODOT_USE_PERFETTO
+	if (profile_frame_phases) {
+		profiled_frame.render_sync_ns = (OS::get_singleton()->get_ticks_usec() - render_sync_begin) * 1000;
+	}
+#endif
 
 	GodotProfileZoneGrouped(_profile_zone, "RenderingServer::draw");
 #ifdef RD_ENABLED
@@ -5308,7 +5337,15 @@ bool Main::iteration() {
 	bool wake_for_events = scene_tree && scene_tree->is_accessibility_enabled();
 
 	GodotProfileZoneGrouped(_profile_zone, "OS::add_frame_delay");
+#ifdef GODOT_USE_PERFETTO
+	const uint64_t frame_delay_begin = profile_frame_phases ? OS::get_singleton()->get_ticks_usec() : 0;
+#endif
 	OS::get_singleton()->add_frame_delay(DisplayServer::get_singleton()->window_can_draw(), wake_for_events);
+#ifdef GODOT_USE_PERFETTO
+	if (profile_frame_phases) {
+		profiled_frame.frame_delay_ns = (OS::get_singleton()->get_ticks_usec() - frame_delay_begin) * 1000;
+	}
+#endif
 
 #ifdef TOOLS_ENABLED
 	if (auto_build_solutions) {

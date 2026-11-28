@@ -2395,6 +2395,13 @@ Error BindingsGenerator::_generate_cs_type(const TypeInterface &itype, const Str
 			   << INDENT1 "public int IntersectRayBatchCompactInto(PhysicsRayQueryParameters3D parameters, scoped ReadOnlySpan<Vector3> endpoints, int rayCount, scoped Span<byte> destination)\n"
 			   << INDENT2 "=> NativeFuncs.IntersectRayBatchCompactInto(this, parameters, endpoints, rayCount, destination);\n";
 	}
+	if (itype.cname == SNAME("CollisionObject3D")) {
+		output << MEMBER_BEGIN "/// <summary>Updates direct sphere collision shape children and reports their current world bases and sphere radii.</summary>\n"
+			   << INDENT1 "/// <returns>The number of position updates, or -1 if the batch is invalid or a transform notification invalidates a child.</returns>\n"
+			   << INDENT1 "/// <remarks>Call on the main thread with equal-length spans. Output spans must not overlap other spans.</remarks>\n"
+			   << INDENT1 "public int UpdateSphereChildPositionsInto(scoped ReadOnlySpan<ulong> childInstanceIds, scoped ReadOnlySpan<Vector3> localPositions, scoped Span<Basis> worldBases, scoped Span<float> sphereRadii)\n"
+			   << INDENT2 "=> NativeFuncs.UpdateSphereChildPositionsInto(this, childInstanceIds, localPositions, worldBases, sphereRadii);\n";
+	}
 
 	int method_bind_count = 0;
 	for (const MethodInterface &imethod : itype.methods) {

@@ -44,6 +44,37 @@ namespace Godot.NativeInterop
             return written;
         }
 
+        internal static unsafe int UpdateSphereChildPositionsInto(GodotObject owner, scoped ReadOnlySpan<ulong> childInstanceIds,
+            scoped ReadOnlySpan<Vector3> localPositions, scoped Span<Basis> worldBases, scoped Span<float> sphereRadii)
+        {
+            int count = childInstanceIds.Length;
+            if (localPositions.Length != count || worldBases.Length != count || sphereRadii.Length != count)
+                return -1;
+            if (count == 0)
+                return 0;
+
+            var childrenBytes = MemoryMarshal.AsBytes(childInstanceIds);
+            var positionBytes = MemoryMarshal.AsBytes(localPositions);
+            var basisBytes = MemoryMarshal.AsBytes(worldBases);
+            var radiusBytes = MemoryMarshal.AsBytes(sphereRadii);
+            if (childrenBytes.Overlaps(basisBytes) || childrenBytes.Overlaps(radiusBytes)
+                || positionBytes.Overlaps(basisBytes) || positionBytes.Overlaps(radiusBytes)
+                || basisBytes.Overlaps(radiusBytes))
+                return -1;
+
+            IntPtr ownerPtr = GodotObject.GetPtr(owner);
+            int changed;
+            fixed (ulong* children = childInstanceIds)
+            fixed (Vector3* positions = localPositions)
+            fixed (Basis* bases = worldBases)
+            fixed (float* radii = sphereRadii)
+            {
+                changed = godotsharp_collision_object_update_sphere_children_into(ownerPtr, children, positions, bases, radii, count);
+            }
+            GC.KeepAlive(owner);
+            return changed;
+        }
+
         public static godot_variant godotsharp_variant_new_copy(scoped in godot_variant src)
         {
             switch (src.Type)

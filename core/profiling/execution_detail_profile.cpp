@@ -165,7 +165,10 @@ void godot_profile_publish_frame_sample(const GodotFrameSample &p_sample) {
 			"interval_ns", p_sample.interval_ns, "iteration_ns", p_sample.iteration_ns,
 			"physics_steps_requested", p_sample.physics_steps_requested,
 			"physics_steps_executed", p_sample.physics_steps_executed,
-			"render_submission_id", p_sample.render_submission_id);
+			"render_submission_id", p_sample.render_submission_id,
+			"physics_ns", p_sample.physics_ns, "process_ns", p_sample.process_ns,
+			"render_sync_ns", p_sample.render_sync_ns, "frame_delay_ns", p_sample.frame_delay_ns,
+			"phase_timings_captured", p_sample.phase_timings_captured);
 }
 
 uint64_t godot_profile_next_operation_id() {
