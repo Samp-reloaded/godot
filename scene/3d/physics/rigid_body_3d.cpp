@@ -148,10 +148,10 @@ struct _RigidBodyInOut {
 	int local_shape = 0;
 };
 
-void RigidBody3D::_sync_body_state(PhysicsDirectBodyState3D *p_state) {
+void RigidBody3D::_sync_body_state(PhysicsDirectBodyState3D *p_state, const Transform3D *p_current_transform) {
 	GodotProfileExecutionZone("godot_jolt_queries", "RigidBody3D::sync_physics_state");
 	Transform3D new_transform = p_state->get_transform();
-	if (likely(new_transform != get_global_transform())) {
+	if (likely(new_transform != (p_current_transform ? *p_current_transform : get_global_transform()))) {
 		set_ignore_transform_notification(true);
 		set_global_transform(new_transform);
 		set_ignore_transform_notification(false);
@@ -164,8 +164,9 @@ void RigidBody3D::_sync_body_state(PhysicsDirectBodyState3D *p_state) {
 
 	contact_count = p_state->get_contact_count();
 
-	if (sleeping != p_state->is_sleeping()) {
-		sleeping = p_state->is_sleeping();
+	const bool new_sleeping = p_state->is_sleeping();
+	if (sleeping != new_sleeping) {
+		sleeping = new_sleeping;
 		emit_signal(SceneStringName(sleeping_state_changed));
 	}
 }
@@ -187,10 +188,14 @@ void RigidBody3D::_body_state_changed(PhysicsDirectBodyState3D *p_state) {
 		if (new_transform != old_transform) {
 			// Update the physics server with the new transform, to prevent it from being overwritten at the sync below.
 			PhysicsServer3D::get_singleton()->body_set_state(get_rid(), PS3DE::BODY_STATE_TRANSFORM, new_transform);
+			_sync_body_state(p_state);
+		} else {
+			_sync_body_state(p_state, &new_transform);
 		}
+	} else {
+		_sync_body_state(p_state);
 	}
 
-	_sync_body_state(p_state);
 	_on_transform_changed();
 
 	if (contact_monitor) {

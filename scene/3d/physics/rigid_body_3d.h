@@ -130,7 +130,7 @@ private:
 	void _body_inout(int p_status, const RID &p_body, ObjectID p_instance, int p_body_shape, int p_local_shape);
 	static void _body_state_changed_callback(void *p_instance, PhysicsDirectBodyState3D *p_state);
 
-	void _sync_body_state(PhysicsDirectBodyState3D *p_state);
+	void _sync_body_state(PhysicsDirectBodyState3D *p_state, const Transform3D *p_current_transform = nullptr);
 
 protected:
 	void _notification(int p_what);

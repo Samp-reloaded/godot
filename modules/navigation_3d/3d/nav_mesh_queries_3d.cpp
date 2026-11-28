@@ -264,7 +264,7 @@ void NavMeshQueries3D::_query_task_find_start_end_positions(NavMeshPathQueryTask
 	find_endpoint(p_query_task.target_position, p_query_task.end_polygon, p_query_task.end_position);
 }
 
-void NavMeshQueries3D::_query_task_search_polygon_connections(const NavMeshPathQueryTask3D &p_query_task, const NavMapIteration3D &p_map_iteration, const Connection &p_connection, uint32_t p_least_cost_id, const NavigationPoly &p_least_cost_poly, real_t p_poly_enter_cost, const Vector3 &p_end_point) {
+void NavMeshQueries3D::_query_task_search_polygon_connections(const NavMeshPathQueryTask3D &p_query_task, const NavMapIteration3D &p_map_iteration, const Connection &p_connection, uint32_t p_region_polygon_offset, uint32_t p_least_cost_id, const NavigationPoly &p_least_cost_poly, real_t p_poly_enter_cost, const Vector3 &p_end_point) {
 	const NavBaseIteration3D *connection_owner = p_connection.polygon->owner;
 	ERR_FAIL_NULL(connection_owner);
 	const bool owner_is_usable = _query_task_is_connection_owner_usable(p_query_task, connection_owner);
@@ -280,7 +280,10 @@ void NavMeshQueries3D::_query_task_search_polygon_connections(const NavMeshPathQ
 	real_t new_traveled_distance = p_least_cost_poly.entry.distance_to(new_entry) * poly_travel_cost + p_poly_enter_cost + p_least_cost_poly.traveled_distance;
 
 	// Check if the neighbor polygon has already been processed.
-	const uint32_t neighbor_id = p_map_iteration.polygon_ids[p_connection.polygon];
+	const uint32_t neighbor_id = p_region_polygon_offset == UINT32_MAX
+			? p_map_iteration.polygon_ids[p_connection.polygon]
+			: p_region_polygon_offset + p_connection.polygon->id;
+	DEV_ASSERT(p_region_polygon_offset == UINT32_MAX || neighbor_id == p_map_iteration.polygon_ids[p_connection.polygon]);
 	NavigationPoly &neighbor_poly = slot.path_corridor[neighbor_id];
 	if (new_traveled_distance < neighbor_poly.traveled_distance) {
 		if (neighbor_poly.poly == nullptr) {
@@ -372,16 +375,19 @@ void NavMeshQueries3D::_query_task_build_path_corridor(NavMeshPathQueryTask3D &p
 		const LocalVector<LocalVector<Connection>> &navbase_polygons_to_connections = least_cost_poly.poly->owner->get_internal_connections();
 
 		if (navbase_polygons_to_connections.size() > 0) {
+			// Map building assigns consecutive IDs to a region's polygons in local ID order.
+			// Its internal connections always stay within that region.
+			const uint32_t region_polygon_offset = least_cost_id - navbase_local_polygon_id;
 			const LocalVector<Connection> &polygon_connections = navbase_polygons_to_connections[navbase_local_polygon_id];
 
 			for (const Connection &connection : polygon_connections) {
-				_query_task_search_polygon_connections(p_query_task, p_map_iteration, connection, least_cost_id, least_cost_poly, poly_enter_cost, end_point);
+				_query_task_search_polygon_connections(p_query_task, p_map_iteration, connection, region_polygon_offset, least_cost_id, least_cost_poly, poly_enter_cost, end_point);
 			}
 		}
 
 		// Search region external navmesh polygon connections, aka connections to other regions created by outline edge merge or links.
 		for (const Connection &connection : navbases_polygons_external_connections[least_cost_navbase][navbase_local_polygon_id]) {
-			_query_task_search_polygon_connections(p_query_task, p_map_iteration, connection, least_cost_id, least_cost_poly, poly_enter_cost, end_point);
+			_query_task_search_polygon_connections(p_query_task, p_map_iteration, connection, UINT32_MAX, least_cost_id, least_cost_poly, poly_enter_cost, end_point);
 		}
 
 		if (has_path_search_max && !path_search_max_reached) {
@@ -462,7 +468,10 @@ void NavMeshQueries3D::_query_task_build_path_corridor(NavMeshPathQueryTask3D &p
 			reachable_end = nullptr;
 		} else {
 			// Pop the polygon with the lowest travel cost from the heap of traversable polygons.
-			least_cost_id = p_map_iteration.polygon_ids[traversable_polys.pop()->poly];
+			// The heap stores pointers into this slot's fixed corridor array.
+			const NavigationPoly *next_poly = traversable_polys.pop();
+			least_cost_id = uint32_t(next_poly - navigation_polys.ptr());
+			DEV_ASSERT(least_cost_id == p_map_iteration.polygon_ids[next_poly->poly]);
 
 			// Store the farthest reachable end polygon in case our goal is not reachable.
 			if (is_reachable) {
