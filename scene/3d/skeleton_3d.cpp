@@ -268,6 +268,7 @@ void Skeleton3D::_update_process_order() const {
 			// Validate this just in case.
 			ERR_PRINT("Bone " + itos(i) + " has invalid parent: " + itos(bonesptr[i].parent));
 			bonesptr[i].parent = -1;
+			bone_parent_version++;
 		}
 
 		if (bonesptr[i].parent != -1) {
@@ -658,6 +659,11 @@ uint64_t Skeleton3D::get_version() const {
 	return version;
 }
 
+uint64_t Skeleton3D::get_bone_topology_version() const {
+	// Keep parent mutations separate from the skin binding version.
+	return version + bone_parent_version;
+}
+
 int Skeleton3D::add_bone(const String &p_name) {
 	ERR_FAIL_COND_V_MSG(p_name.is_empty() || p_name.contains_char(':') || p_name.contains_char('/'), -1, vformat("Bone name cannot be empty or contain ':' or '/'.", p_name));
 	ERR_FAIL_COND_V_MSG(name_to_bone_index.has(p_name), -1, vformat("Skeleton3D \"%s\" already has a bone with name \"%s\".", to_string(), p_name));
@@ -779,6 +785,7 @@ void Skeleton3D::set_bone_parent(int p_bone, int p_parent) {
 	ERR_FAIL_COND(p_bone == p_parent);
 
 	bones[p_bone].parent = p_parent;
+	bone_parent_version++;
 	process_order_dirty = true;
 	rest_dirty = true;
 	_make_dirty();
@@ -797,6 +804,7 @@ void Skeleton3D::unparent_bone_and_rest(int p_bone) {
 	}
 
 	bones[p_bone].parent = -1;
+	bone_parent_version++;
 	process_order_dirty = true;
 
 	rest_dirty = true;
@@ -1400,6 +1408,7 @@ void Skeleton3D::_bind_methods() {
 
 	ClassDB::bind_method(D_METHOD("get_bone_count"), &Skeleton3D::get_bone_count);
 	ClassDB::bind_method(D_METHOD("get_version"), &Skeleton3D::get_version);
+	ClassDB::bind_method(D_METHOD("get_bone_topology_version"), &Skeleton3D::get_bone_topology_version);
 
 	ClassDB::bind_method(D_METHOD("unparent_bone_and_rest", "bone_idx"), &Skeleton3D::unparent_bone_and_rest);
 

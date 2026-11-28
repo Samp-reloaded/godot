@@ -30,6 +30,8 @@
 
 #include "rendering_device_graph.h"
 
+#include "core/profiling/execution_detail_profile.h"
+
 #define PRINT_RENDER_GRAPH 0
 #define FORCE_FULL_ACCESS_BITS 0
 #define PRINT_RESOURCE_TRACKER_TOTAL 0
@@ -1112,6 +1114,7 @@ void RenderingDeviceGraph::_wait_for_secondary_command_buffer_tasks() {
 }
 
 void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedCommandSort *p_sorted_commands, uint32_t p_sorted_commands_count, RDD::CommandBufferID &r_command_buffer, CommandBufferPool &r_command_buffer_pool, int32_t &r_current_label_index, int32_t &r_current_label_level) {
+	GodotProfileExecutionZone("godot_render", "RenderingDeviceGraph::emit_commands");
 	driver->command_group_begin(r_command_buffer);
 	for (uint32_t i = 0; i < p_sorted_commands_count; i++) {
 		const uint32_t command_index = p_sorted_commands[i].index;
@@ -1368,6 +1371,49 @@ void RenderingDeviceGraph::_run_label_command_change(RDD::CommandBufferID p_comm
 	}
 }
 
+RenderingDeviceGraph::RecordedCommandSort *RenderingDeviceGraph::_sort_render_commands(LocalVector<RecordedCommandSort> &r_commands, uint32_t p_max_level) {
+	const uint32_t count = r_commands.size();
+	const uint64_t bucket_count = (uint64_t(p_max_level) + 1) * RENDER_COMMAND_PRIORITY_COUNT;
+	// Keep scratch storage bounded and its zeroing and prefix scan smaller than the input scan.
+	if (count < 256 || count > 65536 || bucket_count > count / 2) {
+#ifdef GODOT_USE_PERFETTO
+		TRACE_EVENT("godot_render", "RenderingDeviceGraph::sort_commands_comparison", "command_count", count, "max_level", p_max_level);
+#endif
+		r_commands.sort();
+		return r_commands.ptr();
+	}
+
+#ifdef GODOT_USE_PERFETTO
+	TRACE_EVENT("godot_render", "RenderingDeviceGraph::sort_commands_distribution", "command_count", count, "max_level", p_max_level);
+#endif
+	thread_local LocalVector<uint32_t> bucket_positions;
+	thread_local LocalVector<RecordedCommandSort> sorted_commands;
+	bucket_positions.resize_uninitialized(uint32_t(bucket_count));
+	memset(bucket_positions.ptr(), 0, bucket_count * sizeof(uint32_t));
+	sorted_commands.resize_uninitialized(count);
+
+	for (const RecordedCommandSort &command : r_commands) {
+		++bucket_positions[command.level * RENDER_COMMAND_PRIORITY_COUNT + command.priority];
+	}
+	uint32_t start = 0;
+	for (uint32_t &position : bucket_positions) {
+		const uint32_t size = position;
+		position = start;
+		start += size;
+	}
+	// Input order is recording index order, the final comparison key within each bucket.
+	for (const RecordedCommandSort &command : r_commands) {
+		uint32_t &position = bucket_positions[command.level * RENDER_COMMAND_PRIORITY_COUNT + command.priority];
+		sorted_commands[position++] = command;
+	}
+#ifdef DEV_ENABLED
+	for (uint32_t i = 1; i < count; ++i) {
+		DEV_ASSERT(sorted_commands[i - 1] < sorted_commands[i]);
+	}
+#endif
+	return sorted_commands.ptr();
+}
+
 void RenderingDeviceGraph::_boost_priority_for_render_commands(RecordedCommandSort *p_sorted_commands, uint32_t p_sorted_commands_count, uint32_t &r_boosted_priority) {
 	if (p_sorted_commands_count == 0) {
 		return;
@@ -1384,6 +1430,7 @@ void RenderingDeviceGraph::_boost_priority_for_render_commands(RecordedCommandSo
 		}
 
 		if (perform_sort) {
+			GodotProfileExecutionZone("godot_render", "RenderingDeviceGraph::sort_boosted_commands");
 			SortArray<RecordedCommandSort> command_sorter;
 			command_sorter.sort(p_sorted_commands, p_sorted_commands_count);
 		}
@@ -1399,6 +1446,7 @@ void RenderingDeviceGraph::_group_barriers_for_render_commands(RDD::CommandBuffe
 		return;
 	}
 
+	GodotProfileExecutionZone("godot_render", "RenderingDeviceGraph::group_barriers");
 	barrier_group.clear();
 	barrier_group.src_stages = RDD::PIPELINE_STAGE_TOP_OF_PIPE_BIT;
 	barrier_group.dst_stages = RDD::PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
@@ -2638,9 +2686,11 @@ void RenderingDeviceGraph::end(bool p_reorder_commands, bool p_full_barriers, RD
 	}
 
 	thread_local LocalVector<RecordedCommandSort> commands_sorted;
+	uint32_t max_command_level = 0;
 	if (p_reorder_commands) {
+		GodotProfileExecutionZone("godot_render", "RenderingDeviceGraph::build_command_levels");
 		// Batch buffer, texture, draw lists and compute operations together.
-		const uint32_t PriorityTable[] = {
+		static constexpr uint32_t PriorityTable[] = {
 			0, // TYPE_NONE
 			6, // TYPE_BOTTOM_LEVEL_ACCELERATION_STRUCTURE_BUILD
 			6, // TYPE_TOP_LEVEL_ACCELERATION_STRUCTURE_BUILD
@@ -2661,6 +2711,14 @@ void RenderingDeviceGraph::end(bool p_reorder_commands, bool p_full_barriers, RD
 			5, // TYPE_DRIVER_CALLBACK
 		};
 		static_assert(std_size(PriorityTable) == RecordedCommand::TYPE_MAX, "PriorityTable must have one entry per RecordedCommand::Type");
+		static_assert([] {
+			for (uint32_t priority : PriorityTable) {
+				if (priority >= RENDER_COMMAND_PRIORITY_COUNT) {
+					return false;
+				}
+			}
+			return true;
+		}(), "PriorityTable entries must fit the render command sort key");
 
 		commands_sorted.clear();
 		commands_sorted.resize(command_count);
@@ -2669,7 +2727,9 @@ void RenderingDeviceGraph::end(bool p_reorder_commands, bool p_full_barriers, RD
 		// Each command's level is final when reached in recording order.
 		for (uint32_t i = 0; i < command_count; i++) {
 			const RecordedCommand &recorded_command = *reinterpret_cast<const RecordedCommand *>(&command_data[command_data_offsets[i]]);
-			const uint32_t next_command_level = commands_sorted[i].level + 1;
+			const uint32_t command_level = commands_sorted[i].level;
+			max_command_level = MAX(max_command_level, command_level);
+			const uint32_t next_command_level = command_level + 1;
 			int32_t adjacency_list_index = recorded_command.adjacent_command_list_index;
 			while (adjacency_list_index >= 0) {
 				const RecordedCommandListNode &command_list_node = command_list_nodes[adjacency_list_index];
@@ -2694,7 +2754,10 @@ void RenderingDeviceGraph::end(bool p_reorder_commands, bool p_full_barriers, RD
 		}
 	}
 
-	_wait_for_secondary_command_buffer_tasks();
+	{
+		GodotProfileExecutionZone("godot_render", "RenderingDeviceGraph::wait_secondary_commands");
+		_wait_for_secondary_command_buffer_tasks();
+	}
 
 	if (command_count > 0) {
 		int32_t current_label_index = -1;
@@ -2716,11 +2779,11 @@ void RenderingDeviceGraph::end(bool p_reorder_commands, bool p_full_barriers, RD
 			_print_render_commands(commands_sorted.ptr(), command_count);
 #endif
 
-			commands_sorted.sort();
+			RecordedCommandSort *ordered_commands = _sort_render_commands(commands_sorted, max_command_level);
 
 #if PRINT_RENDER_GRAPH
 			print_line("AFTER SORT");
-			_print_render_commands(commands_sorted.ptr(), command_count);
+			_print_render_commands(ordered_commands, command_count);
 #endif
 
 #if PRINT_COMMAND_RECORDING
@@ -2728,21 +2791,21 @@ void RenderingDeviceGraph::end(bool p_reorder_commands, bool p_full_barriers, RD
 #endif
 
 			uint32_t boosted_priority = 0;
-			uint32_t current_level = commands_sorted[0].level;
+			uint32_t current_level = ordered_commands[0].level;
 			uint32_t current_level_start = 0;
 			for (uint32_t i = 0; i < command_count; i++) {
-				if (current_level != commands_sorted[i].level) {
-					RecordedCommandSort *level_command_ptr = &commands_sorted[current_level_start];
+				if (current_level != ordered_commands[i].level) {
+					RecordedCommandSort *level_command_ptr = &ordered_commands[current_level_start];
 					uint32_t level_command_count = i - current_level_start;
 					_boost_priority_for_render_commands(level_command_ptr, level_command_count, boosted_priority);
 					_group_barriers_for_render_commands(r_command_buffer, level_command_ptr, level_command_count, p_full_barriers);
 					_run_render_commands(current_level, level_command_ptr, level_command_count, r_command_buffer, r_command_buffer_pool, current_label_index, current_label_level);
-					current_level = commands_sorted[i].level;
+					current_level = ordered_commands[i].level;
 					current_level_start = i;
 				}
 			}
 
-			RecordedCommandSort *level_command_ptr = &commands_sorted[current_level_start];
+			RecordedCommandSort *level_command_ptr = &ordered_commands[current_level_start];
 			uint32_t level_command_count = command_count - current_level_start;
 			_boost_priority_for_render_commands(level_command_ptr, level_command_count, boosted_priority);
 			_group_barriers_for_render_commands(r_command_buffer, level_command_ptr, level_command_count, p_full_barriers);
