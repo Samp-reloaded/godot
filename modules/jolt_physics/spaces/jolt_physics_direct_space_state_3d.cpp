@@ -560,6 +560,8 @@ struct JoltPhysicsDirectSpaceState3D::RayHitIdentity {
 	const JPH::Body *body = nullptr;
 	JPH::BodyID body_id;
 	JPH::SubShapeID sub_shape_id;
+	JPH::BodyID normal_body_id;
+	JPH::RMat44 inverse_center_of_mass;
 	RID rid;
 	ObjectID collider_id;
 	int shape = 0;
@@ -612,7 +614,18 @@ bool JoltPhysicsDirectSpaceState3D::_cast_ray(const Vector3 &p_from, const Vecto
 	JPH::Vec3 normal = JPH::Vec3::sZero();
 
 	if (!p_settings.mTreatConvexAsSolid || hit.mFraction > 0.0f) {
-		normal = body->GetWorldSpaceSurfaceNormal(sub_shape_id, position);
+		if (p_previous_hit) {
+			// Match JPH::Body::GetWorldSpaceSurfaceNormal while sharing the transform within the batch.
+			JPH::RMat44 &inverse = p_previous_hit->inverse_center_of_mass;
+			if (p_previous_hit->normal_body_id != body_id) {
+				inverse = body->GetInverseCenterOfMassTransform();
+				p_previous_hit->normal_body_id = body_id;
+			}
+			const JPH::Vec3 local_normal = body->GetShape()->GetSurfaceNormal(sub_shape_id, JPH::Vec3(inverse * position));
+			normal = inverse.Multiply3x3Transposed(local_normal).Normalized();
+		} else {
+			normal = body->GetWorldSpaceSurfaceNormal(sub_shape_id, position);
+		}
 
 		// If we got a back-face normal we need to flip it.
 		if (normal.Dot(vector) > 0) {
