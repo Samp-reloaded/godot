@@ -56,8 +56,93 @@
 #include <Jolt/Physics/Collision/CollidePointResult.h>
 #include <Jolt/Physics/Collision/NarrowPhaseQuery.h>
 #include <Jolt/Physics/Collision/RayCast.h>
+#include <Jolt/Physics/Collision/Shape/BoxShape.h>
+#include <Jolt/Physics/Collision/Shape/CylinderShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
+#include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/PhysicsSystem.h>
+
+namespace {
+
+// Exact overlap tests remain responsible for the shell around either primitive.
+class RoundQueryBoxTest {
+	static constexpr float BOUNDARY_MARGIN = 0.125f;
+	static constexpr float MAX_EXTENT = 32768.0f;
+	float outer_radius_squared = 0.0f;
+	float inner_radius_squared = 0.0f;
+	float outer_half_height = 0.0f;
+	float inner_half_height = 0.0f;
+	bool cylinder = false;
+
+	float _distance_squared(JPH::Vec3Arg p_distance) const {
+		return cylinder ? p_distance.GetX() * p_distance.GetX() + p_distance.GetZ() * p_distance.GetZ() : p_distance.LengthSq();
+	}
+
+public:
+	enum Result { EXACT, MISS, HIT };
+
+	RoundQueryBoxTest() = default;
+
+	explicit RoundQueryBoxTest(const JPH::Shape &p_shape) {
+		float radius;
+		float padding = BOUNDARY_MARGIN;
+		if (p_shape.GetSubType() == JPH::EShapeSubType::Sphere) {
+			radius = static_cast<const JPH::SphereShape &>(p_shape).GetRadius();
+		} else if (p_shape.GetSubType() == JPH::EShapeSubType::Cylinder) {
+			const JPH::CylinderShape &shape = static_cast<const JPH::CylinderShape &>(p_shape);
+			radius = shape.GetRadius();
+			padding += shape.GetConvexRadius();
+			const float half_height = shape.GetHalfHeight();
+			if (!(half_height > padding && half_height <= MAX_EXTENT)) {
+				return;
+			}
+			cylinder = true;
+			outer_half_height = half_height + BOUNDARY_MARGIN;
+			inner_half_height = half_height - padding;
+		} else {
+			return;
+		}
+		if (!(radius > padding && radius <= MAX_EXTENT)) {
+			return;
+		}
+		outer_radius_squared = (radius + BOUNDARY_MARGIN) * (radius + BOUNDARY_MARGIN);
+		inner_radius_squared = (radius - padding) * (radius - padding);
+	}
+
+	bool is_enabled() const { return outer_radius_squared > 0.0f; }
+
+	Result classify(const JPH::TransformedShape &p_leaf, JPH::RVec3Arg p_origin) const {
+		if (!is_enabled() || p_leaf.mShape->GetSubType() != JoltCustomShapeSubType::INSTANCE_OVERRIDES ||
+				p_leaf.GetShapeScale() != JPH::Vec3::sOne() || p_leaf.mShapeRotation != JPH::Quat::sIdentity()) {
+			return EXACT;
+		}
+		const JPH::Shape *shape = static_cast<const JoltCustomInstanceOverridesShape *>(p_leaf.mShape.GetPtr())->GetInnerShape();
+		if (shape->GetSubType() != JPH::EShapeSubType::Box) {
+			return EXACT;
+		}
+		const JPH::Vec3 half_extent = static_cast<const JPH::BoxShape *>(shape)->GetHalfExtent();
+		// Metadata boxes are at least one metre across each axis. Leave thin or degenerate boxes to Jolt.
+		if (!JPH::Vec3::sGreaterOrEqual(half_extent, JPH::Vec3::sReplicate(0.5f)).TestAllXYZTrue()) {
+			return EXACT;
+		}
+		const JPH::Vec3 center_delta = JPH::Vec3(p_leaf.mShapePositionCOM - p_origin).Abs();
+		const JPH::Vec3 farthest = center_delta + half_extent;
+		if (!JPH::Vec3::sLessOrEqual(farthest, JPH::Vec3::sReplicate(MAX_EXTENT)).TestAllXYZTrue()) {
+			return EXACT;
+		}
+		const JPH::Vec3 closest = JPH::Vec3::sMax(center_delta - half_extent, JPH::Vec3::sZero());
+		if ((cylinder && closest.GetY() > outer_half_height) || _distance_squared(closest) > outer_radius_squared) {
+			return MISS;
+		}
+		// The whole leaf AABB lies inside the sphere or the cylinder's unrounded core.
+		if ((!cylinder || farthest.GetY() < inner_half_height) && _distance_squared(farthest) < inner_radius_squared) {
+			return HIT;
+		}
+		return EXACT;
+	}
+};
+
+} // namespace
 
 bool JoltPhysicsDirectSpaceState3D::_cast_motion_impl(const JPH::Shape &p_jolt_shape, const Transform3D &p_transform_com, const Vector3 &p_scale, const Vector3 &p_motion, bool p_use_edge_removal, bool p_ignore_overlaps, const JPH::CollideShapeSettings &p_settings, const JPH::BroadPhaseLayerFilter &p_broad_phase_layer_filter, const JPH::ObjectLayerFilter &p_object_layer_filter, const JPH::BodyFilter &p_body_filter, const JPH::ShapeFilter &p_shape_filter, real_t &r_closest_safe, real_t &r_closest_unsafe) const {
 	GodotProfileZone("Jolt/_cast_motion_impl");
@@ -655,11 +740,37 @@ int JoltPhysicsDirectSpaceState3D::intersect_shape(const PS3DT::ShapeParameters 
 	int hit_count = 0;
 	Failure failure = Failure::NONE;
 	const JPH::RVec3 base_offset = jolt_transform_com.GetTranslation();
+	const bool inactive_area_query = !space->is_active() && p_parameters.collide_with_areas && !p_parameters.collide_with_bodies;
+	const RoundQueryBoxTest round_box_test = inactive_area_query && settings.mMaxSeparationDistance == 0.0f && p_parameters.transform.basis == Basis()
+			? RoundQueryBoxTest(*jolt_shape)
+			: RoundQueryBoxTest();
+#ifdef GODOT_USE_PERFETTO
+	const bool profile_round_box = round_box_test.is_enabled() && TRACE_EVENT_CATEGORY_ENABLED("godot_jolt_queries");
+	uint32_t exact_tests = 0;
+	uint32_t definite_hits = 0;
+	uint32_t definite_misses = 0;
+#endif
 	const auto test_leaf = [&](const JPH::TransformedShape &p_transformed_shape) {
-		JoltQueryCollectorAny<JPH::CollideShapeCollector> leaf_collector;
-		p_transformed_shape.CollideShape(jolt_shape, jolt_scale, jolt_transform_com, settings, base_offset, leaf_collector);
-		if (!leaf_collector.had_hit()) {
+		const RoundQueryBoxTest::Result classification = round_box_test.classify(p_transformed_shape, base_offset);
+#ifdef GODOT_USE_PERFETTO
+		if (profile_round_box) {
+			exact_tests += classification == RoundQueryBoxTest::EXACT;
+			definite_hits += classification == RoundQueryBoxTest::HIT;
+			definite_misses += classification == RoundQueryBoxTest::MISS;
+		}
+#endif
+		if (classification == RoundQueryBoxTest::MISS) {
 			return false;
+		}
+		// A decorated convex leaf adds no sub-shape bits when collision dispatch unwraps it.
+		JPH::SubShapeID sub_shape_id = p_transformed_shape.mSubShapeIDCreator.GetID();
+		if (classification == RoundQueryBoxTest::EXACT) {
+			JoltQueryCollectorAny<JPH::CollideShapeCollector> leaf_collector;
+			p_transformed_shape.CollideShape(jolt_shape, jolt_scale, jolt_transform_com, settings, base_offset, leaf_collector);
+			if (!leaf_collector.had_hit()) {
+				return false;
+			}
+			sub_shape_id = leaf_collector.get_hit().mSubShapeID2;
 		}
 
 		// Jolt releases the body lock before forwarding a transformed leaf to AddHit.
@@ -672,7 +783,7 @@ int JoltPhysicsDirectSpaceState3D::intersect_shape(const PS3DT::ShapeParameters 
 		PS3DT::ShapeResult &result = r_results[hit_count];
 		result.shape = 0;
 		if (const JoltShapedObject3D *shaped_object = object->as_shaped()) {
-			const int shape_index = shaped_object->find_shape_index(leaf_collector.get_hit().mSubShapeID2);
+			const int shape_index = shaped_object->find_shape_index(sub_shape_id);
 			if (unlikely(shape_index == -1)) {
 				failure = Failure::MISSING_SHAPE;
 				return true;
@@ -692,6 +803,17 @@ int JoltPhysicsDirectSpaceState3D::intersect_shape(const PS3DT::ShapeParameters 
 		explicit IntersectionCollector(decltype(test_leaf) &p_test) :
 				test(p_test) {}
 
+#ifdef GODOT_USE_PERFETTO
+		bool count_bodies = false;
+		uint32_t candidate_bodies = 0;
+
+		virtual void OnBody(const JPH::Body &) override {
+			if (count_bodies) {
+				++candidate_bodies;
+			}
+		}
+#endif
+
 		virtual void AddHit(const JPH::TransformedShape &p_hit) override {
 			if (!ShouldEarlyOut() && test(p_hit)) {
 				ForceEarlyOut();
@@ -699,9 +821,20 @@ int JoltPhysicsDirectSpaceState3D::intersect_shape(const PS3DT::ShapeParameters 
 		}
 	} collector(test_leaf);
 
+#ifdef GODOT_USE_PERFETTO
+	collector.count_bodies = profile_round_box;
+#endif
 	{
 		GodotProfileExecutionZone("godot_jolt_queries", "Jolt narrowphase/CollectExactShapeOverlaps");
 		space->get_narrow_phase_query().CollectTransformedShapes(jolt_bounds, collector, query_filter, query_filter, query_filter);
+#ifdef GODOT_USE_PERFETTO
+		if (profile_round_box) {
+			TRACE_EVENT_INSTANT("godot_jolt_queries", "Jolt inactive area round-box tests",
+					"candidate_bodies", collector.candidate_bodies,
+					"exact_tests", exact_tests, "definite_hits", definite_hits, "definite_misses", definite_misses,
+					"results", hit_count, "capacity", p_result_max);
+		}
+#endif
 	}
 
 	// Report errors after the broadphase traversal releases its shared lock.

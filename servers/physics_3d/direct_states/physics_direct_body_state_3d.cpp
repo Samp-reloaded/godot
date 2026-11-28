@@ -64,6 +64,19 @@ Object *PhysicsDirectBodyState3D::get_contact_collider_object(int p_contact_idx)
 	return obj;
 }
 
+void PhysicsDirectBodyState3D::apply_forces_batch(const PackedVector3Array &p_force_position_pairs, int p_count) {
+	ERR_FAIL_COND(p_count < 0 || int64_t(p_count) * 2 != p_force_position_pairs.size());
+	if (p_count > 0) {
+		_apply_forces_batch(p_force_position_pairs.ptr(), p_count);
+	}
+}
+
+void PhysicsDirectBodyState3D::_apply_forces_batch(const Vector3 *p_force_position_pairs, int p_count) {
+	for (int index = 0; index < p_count; ++index, p_force_position_pairs += 2) {
+		apply_force(p_force_position_pairs[0], p_force_position_pairs[1]);
+	}
+}
+
 void PhysicsDirectBodyState3D::_write_compact_contact_sample(uint8_t *p_output, ObjectID p_collider, const Vector3 &p_normal, const Vector3 &p_impulse) {
 	// Same-process layout shared with the managed contact reader.
 	static_assert(sizeof(Vector3) == 3 * sizeof(real_t));
@@ -114,6 +127,7 @@ void PhysicsDirectBodyState3D::_bind_methods() {
 
 	ClassDB::bind_method(D_METHOD("apply_central_force", "force"), &PhysicsDirectBodyState3D::apply_central_force, Vector3());
 	ClassDB::bind_method(D_METHOD("apply_force", "force", "position"), &PhysicsDirectBodyState3D::apply_force, Vector3());
+	ClassDB::bind_method(D_METHOD("apply_forces_batch", "force_position_pairs", "count"), &PhysicsDirectBodyState3D::apply_forces_batch);
 	ClassDB::bind_method(D_METHOD("apply_torque", "torque"), &PhysicsDirectBodyState3D::apply_torque);
 
 	ClassDB::bind_method(D_METHOD("add_constant_central_force", "force"), &PhysicsDirectBodyState3D::add_constant_central_force, Vector3());

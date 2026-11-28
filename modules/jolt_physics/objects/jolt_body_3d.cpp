@@ -897,6 +897,29 @@ void JoltBody3D::apply_force(const Vector3 &p_force, const Vector3 &p_position) 
 	_motion_changed();
 }
 
+void JoltBody3D::apply_forces_batch(const Vector3 *p_force_position_pairs, int p_count) {
+	ERR_FAIL_COND_MSG(!in_space(), vformat("Failed to apply force to '%s'. Doing so without a physics space is not supported when using Jolt Physics. If this relates to a node, try adding the node to a scene tree first.", to_string()));
+	if (unlikely(!is_rigid()) || custom_integrator) {
+		return;
+	}
+
+	const JPH::RVec3 body_position = jolt_body->GetPosition();
+	bool applied_force = false;
+	for (int index = 0; index < p_count; ++index, p_force_position_pairs += 2) {
+		const Vector3 &force = p_force_position_pairs[0];
+		if (force == Vector3()) {
+			continue;
+		}
+		jolt_body->AddForce(to_jolt(force), body_position + to_jolt(p_force_position_pairs[1]));
+		if (!applied_force) {
+			// Wake at the first accepted force. Later forces in this batch do not move the
+			// body or advance simulation, so the same sleep timer is already reset.
+			_motion_changed();
+			applied_force = true;
+		}
+	}
+}
+
 void JoltBody3D::apply_central_force(const Vector3 &p_force) {
 	ERR_FAIL_COND_MSG(!in_space(), vformat("Failed to apply central force to '%s'. Doing so without a physics space is not supported when using Jolt Physics. If this relates to a node, try adding the node to a scene tree first.", to_string()));
 

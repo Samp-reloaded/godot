@@ -122,6 +122,10 @@ void JoltPhysicsDirectBodyState3D::apply_force(const Vector3 &p_force, const Vec
 	return body->apply_force(p_force, p_position);
 }
 
+void JoltPhysicsDirectBodyState3D::_apply_forces_batch(const Vector3 *p_force_position_pairs, int p_count) {
+	body->apply_forces_batch(p_force_position_pairs, p_count);
+}
+
 void JoltPhysicsDirectBodyState3D::apply_torque(const Vector3 &p_torque) {
 	return body->apply_torque(p_torque);
 }

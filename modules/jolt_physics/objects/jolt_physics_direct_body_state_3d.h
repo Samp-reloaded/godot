@@ -75,6 +75,7 @@ public:
 
 	virtual void apply_central_force(const Vector3 &p_force) override;
 	virtual void apply_force(const Vector3 &p_force, const Vector3 &p_position) override;
+	virtual void _apply_forces_batch(const Vector3 *p_force_position_pairs, int p_count) override;
 	virtual void apply_torque(const Vector3 &p_torque) override;
 
 	virtual void add_constant_central_force(const Vector3 &p_force) override;

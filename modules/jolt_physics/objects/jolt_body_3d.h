@@ -215,6 +215,7 @@ public:
 	void reset_mass_properties();
 
 	void apply_force(const Vector3 &p_force, const Vector3 &p_position);
+	void apply_forces_batch(const Vector3 *p_force_position_pairs, int p_count);
 	void apply_central_force(const Vector3 &p_force);
 	void apply_impulse(const Vector3 &p_impulse, const Vector3 &p_position);
 
