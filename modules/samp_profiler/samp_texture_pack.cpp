@@ -31,7 +31,6 @@
 #include "samp_profiler.h"
 
 #include "core/config/engine.h"
-#include "core/io/content_hash.h"
 #include "core/io/file_access.h"
 #include "core/io/image.h"
 #include "core/io/missing_resource.h"
@@ -265,15 +264,6 @@ Dictionary SampProfiler::write_binary_texture_pack(const String &p_staging_path,
 Dictionary SampProfiler::write_binary_texture_pack_members(const String &p_staging_path, const Array &p_members, bool p_use_xxh128) const {
 	GodotProfileExecutionZone("godot_resources", "BinaryResource::write_texture_pack_members");
 	return _write_binary_texture_pack(p_staging_path, p_members, p_use_xxh128, nullptr);
-}
-
-Dictionary SampProfiler::inspect_binary_pack_payload(const PackedByteArray &p_bytes) const {
-	GodotProfileExecutionBytes("godot_resources", "PCKPacker::inspect_payload", p_bytes.size());
-	ContentHash::Result hash;
-	if (ContentHash::hash_buffer(p_bytes, HashingContext::HASH_XXH128, hash) != OK) {
-		return {};
-	}
-	return Dictionary{ { "size", int64_t(p_bytes.size()) }, { "xxh128", ContentHash::hex(hash.digest) }, { "bytes", p_bytes } };
 }
 
 Dictionary SampProfiler::_write_binary_texture_pack(const String &p_staging_path, const Array &p_members, bool p_use_xxh128,
