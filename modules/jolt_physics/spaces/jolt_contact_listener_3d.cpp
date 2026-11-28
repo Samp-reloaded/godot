@@ -37,30 +37,32 @@
 #include "../objects/jolt_soft_body_3d.h"
 #include "jolt_space_3d.h"
 
+#include "core/profiling/execution_detail_profile.h"
 #include "core/templates/a_hash_map.h"
 
 #include <Jolt/Physics/Collision/EstimateCollisionResponse.h>
 #include <Jolt/Physics/SoftBody/SoftBodyManifold.h>
 
 void JoltContactListener3D::OnContactAdded(const JPH::Body &p_body1, const JPH::Body &p_body2, const JPH::ContactManifold &p_manifold, JPH::ContactSettings &p_settings) {
-	_try_override_collision_response(p_body1, p_body2, p_settings);
-	_try_apply_surface_velocities(p_body1, p_body2, p_settings);
-	_try_add_contacts(p_body1, p_body2, p_manifold, p_settings);
-	_try_evaluate_area_overlap(p_body1, p_body2, p_manifold.mSubShapeID1, p_manifold.mSubShapeID2);
-
-#ifdef DEBUG_ENABLED
-	_try_add_debug_contacts(p_body1, p_body2, p_manifold);
-#endif
+	_record_rigid_contact(p_body1, p_body2, p_manifold, p_settings);
 }
 
 void JoltContactListener3D::OnContactPersisted(const JPH::Body &p_body1, const JPH::Body &p_body2, const JPH::ContactManifold &p_manifold, JPH::ContactSettings &p_settings) {
+	_record_rigid_contact(p_body1, p_body2, p_manifold, p_settings);
+}
+
+void JoltContactListener3D::_record_rigid_contact(const JPH::Body &p_body1, const JPH::Body &p_body2, const JPH::ContactManifold &p_manifold, JPH::ContactSettings &p_settings) {
+	if (p_body1.IsSensor() || p_body2.IsSensor()) {
+		_try_evaluate_area_overlap(p_body1, p_body2, p_manifold.mSubShapeID1, p_manifold.mSubShapeID2);
+		return;
+	}
+
 	_try_override_collision_response(p_body1, p_body2, p_settings);
 	_try_apply_surface_velocities(p_body1, p_body2, p_settings);
 	_try_add_contacts(p_body1, p_body2, p_manifold, p_settings);
-	_try_evaluate_area_overlap(p_body1, p_body2, p_manifold.mSubShapeID1, p_manifold.mSubShapeID2);
 
 #ifdef DEBUG_ENABLED
-	_try_add_debug_contacts(p_body1, p_body2, p_manifold);
+	_try_add_debug_contacts(p_manifold);
 #endif
 }
 
@@ -86,10 +88,6 @@ void JoltContactListener3D::OnSoftBodyContactAdded(const JPH::Body &p_soft_body,
 }
 
 bool JoltContactListener3D::_try_override_collision_response(const JPH::Body &p_jolt_body1, const JPH::Body &p_jolt_body2, JPH::ContactSettings &p_settings) {
-	if (p_jolt_body1.IsSensor() || p_jolt_body2.IsSensor()) {
-		return false;
-	}
-
 	if (!p_jolt_body1.IsDynamic() && !p_jolt_body2.IsDynamic()) {
 		return false;
 	}
@@ -133,10 +131,6 @@ bool JoltContactListener3D::_try_override_collision_response(const JPH::Body &p_
 }
 
 bool JoltContactListener3D::_try_apply_surface_velocities(const JPH::Body &p_jolt_body1, const JPH::Body &p_jolt_body2, JPH::ContactSettings &p_settings) {
-	if (p_jolt_body1.IsSensor() || p_jolt_body2.IsSensor()) {
-		return false;
-	}
-
 	const bool supports_surface_velocity1 = !p_jolt_body1.IsDynamic();
 	const bool supports_surface_velocity2 = !p_jolt_body2.IsDynamic();
 
@@ -174,10 +168,6 @@ bool JoltContactListener3D::_try_apply_surface_velocities(const JPH::Body &p_jol
 }
 
 bool JoltContactListener3D::_try_add_contacts(const JPH::Body &p_jolt_body1, const JPH::Body &p_jolt_body2, const JPH::ContactManifold &p_manifold, JPH::ContactSettings &p_settings) {
-	if (p_jolt_body1.IsSensor() || p_jolt_body2.IsSensor()) {
-		return false;
-	}
-
 	const JoltBody3D *body1 = reinterpret_cast<JoltBody3D *>(p_jolt_body1.GetUserData());
 	const JoltBody3D *body2 = reinterpret_cast<JoltBody3D *>(p_jolt_body2.GetUserData());
 
@@ -185,13 +175,18 @@ bool JoltContactListener3D::_try_add_contacts(const JPH::Body &p_jolt_body1, con
 		return false;
 	}
 
-	LocalVector<Manifold> &manifolds = _get_thread_locals().manifolds;
+	ThreadLocals &tl = _get_thread_locals();
+	LocalVector<Manifold> &manifolds = tl.manifolds;
 	manifolds.resize(manifolds.size() + 1);
 	Manifold &manifold = manifolds[manifolds.size() - 1];
 
 	const JPH::uint contact_count = p_manifold.mRelativeContactPointsOn1.size();
+	const uint32_t contact_offset = tl.contacts.size();
 
 	manifold.shape_pair = JPH::SubShapeIDPair(p_jolt_body1.GetID(), p_manifold.mSubShapeID1, p_jolt_body2.GetID(), p_manifold.mSubShapeID2);
+	manifold.owner = &tl;
+	manifold.contact_offset = contact_offset;
+	manifold.contact_count = contact_count;
 	manifold.normal1 = to_godot(-p_manifold.mWorldSpaceNormal);
 	manifold.depth = p_manifold.mPenetrationDepth;
 
@@ -201,7 +196,7 @@ bool JoltContactListener3D::_try_add_contacts(const JPH::Body &p_jolt_body1, con
 	const JPH::Vec3 friction_impulse1 = contact_count > 0 ? (collision.mTangent1 * collision.mFrictionImpulse1) / contact_count : JPH::Vec3::sZero();
 	const JPH::Vec3 friction_impulse2 = contact_count > 0 ? (collision.mTangent2 * collision.mFrictionImpulse2) / contact_count : JPH::Vec3::sZero();
 
-	manifold.contacts.resize(contact_count);
+	tl.contacts.resize(contact_offset + contact_count);
 
 	for (JPH::uint i = 0; i < contact_count; ++i) {
 		const JPH::RVec3 relative_point1 = JPH::RVec3(p_manifold.mRelativeContactPointsOn1[i]);
@@ -216,7 +211,7 @@ bool JoltContactListener3D::_try_add_contacts(const JPH::Body &p_jolt_body1, con
 		const JPH::Vec3 contact_impulse = p_manifold.mWorldSpaceNormal * collision.mContactImpulse[i];
 		const JPH::Vec3 combined_impulse = contact_impulse + friction_impulse1 + friction_impulse2;
 
-		Contact &contact = manifold.contacts[i];
+		Contact &contact = tl.contacts[contact_offset + i];
 		contact.point1 = to_godot(world_point1);
 		contact.point2 = to_godot(world_point2);
 		contact.velocity1 = to_godot(velocity1);
@@ -277,11 +272,7 @@ void JoltContactListener3D::_try_remove_area_overlap(const JPH::SubShapeIDPair &
 
 #ifdef DEBUG_ENABLED
 
-bool JoltContactListener3D::_try_add_debug_contacts(const JPH::Body &p_body1, const JPH::Body &p_body2, const JPH::ContactManifold &p_manifold) {
-	if (p_body1.IsSensor() || p_body2.IsSensor()) {
-		return false;
-	}
-
+bool JoltContactListener3D::_try_add_debug_contacts(const JPH::ContactManifold &p_manifold) {
 	const int64_t max_count = debug_contacts.size();
 
 	if (max_count == 0) {
@@ -434,9 +425,17 @@ void JoltContactListener3D::_flush_contacts() {
 		const int shape_index1 = body1->find_shape_index(shape_pair.GetSubShapeID1());
 		const int shape_index2 = body2->find_shape_index(shape_pair.GetSubShapeID2());
 
-		for (const Contact &contact : manifold.contacts) {
-			body1->add_contact(body2, manifold.depth, shape_index1, shape_index2, manifold.normal1, contact.point1, contact.point2, contact.velocity1, contact.velocity2, contact.impulse1);
-			body2->add_contact(body1, manifold.depth, shape_index2, shape_index1, -manifold.normal1, contact.point2, contact.point1, contact.velocity2, contact.velocity1, -contact.impulse1);
+		const bool reports1 = body1->reports_contacts();
+		const bool reports2 = body2->reports_contacts();
+		const Contact *contacts = manifold.owner->contacts.ptr();
+		for (uint32_t i = 0; i < manifold.contact_count; ++i) {
+			const Contact &contact = contacts[manifold.contact_offset + i];
+			if (reports1) {
+				body1->add_contact(body2, manifold.depth, shape_index1, shape_index2, manifold.normal1, contact.point1, contact.point2, contact.velocity1, contact.velocity2, contact.impulse1);
+			}
+			if (reports2) {
+				body2->add_contact(body1, manifold.depth, shape_index2, shape_index1, -manifold.normal1, contact.point2, contact.point1, contact.velocity2, contact.velocity1, -contact.impulse1);
+			}
 		}
 	}
 
@@ -444,6 +443,7 @@ void JoltContactListener3D::_flush_contacts() {
 
 	for (ThreadLocals &tl : ThreadLocals::instances) {
 		tl.manifolds.clear();
+		tl.contacts.clear();
 	}
 }
 
@@ -581,7 +581,16 @@ void JoltContactListener3D::pre_step() {
 void JoltContactListener3D::post_step() {
 	const MutexLock lock(ThreadLocals::instances_mutex);
 
-	_flush_contacts();
-	_flush_area_soft_body_events();
-	_flush_area_body_events();
+	{
+		GodotProfileExecutionZone("godot_jolt_queries", "Jolt contact listener/flush contacts");
+		_flush_contacts();
+	}
+	{
+		GodotProfileExecutionZone("godot_jolt_queries", "Jolt contact listener/flush soft body overlaps");
+		_flush_area_soft_body_events();
+	}
+	{
+		GodotProfileExecutionZone("godot_jolt_queries", "Jolt contact listener/flush area overlaps");
+		_flush_area_body_events();
+	}
 }

@@ -32,6 +32,7 @@
 
 #include "core/config/project_settings.h"
 #include "core/profiling/execution_detail_profile.h"
+#include "core/templates/hashfuncs.h"
 #include "servers/rendering/renderer_rd/environment/fog.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
@@ -47,6 +48,10 @@
 
 #ifdef MODULE_TEXTURE_STREAMING_ENABLED
 #include "modules/texture_streaming/texture_streaming.h"
+#endif
+
+#ifdef GODOT_USE_PERFETTO
+#include <optional>
 #endif
 
 using namespace RendererSceneRenderImplementation;
@@ -322,9 +327,27 @@ struct RenderForwardClustered::AlphaPassProfile {
 		uint64_t direct_instances;
 	};
 
+	struct Shader {
+		const SceneShaderForwardClustered::ShaderData *data = nullptr;
+		uint32_t sample_sort_id = 0;
+		uint32_t draws = 0;
+		uint32_t elements = 0;
+		uint64_t direct_instances = 0;
+		uint32_t indirect_draws = 0;
+		uint32_t pipeline_binds = 0;
+		uint32_t ubershader_draws = 0;
+		uint32_t forced_alpha_draws = 0;
+	};
+
 	static constexpr uint32_t MAX_MATERIALS = 24;
+	static constexpr uint32_t MAX_SHADERS = 64;
+	static constexpr uint32_t SHADER_BUCKET_COUNT = MAX_SHADERS * 2;
 	Material materials[MAX_MATERIALS];
+	Shader shaders[MAX_SHADERS];
+	uint8_t shader_buckets[SHADER_BUCKET_COUNT] = {};
+	Shader shader_overflow;
 	uint32_t material_count = 0;
+	uint32_t shader_count = 0;
 	uint32_t unattributed_draws = 0;
 	uint64_t unattributed_direct_instances = 0;
 	uint64_t direct_instances = 0;
@@ -339,6 +362,26 @@ struct RenderForwardClustered::AlphaPassProfile {
 	uint32_t static_vertex_lookups = 0;
 	uint32_t static_vertex_reuses = 0;
 
+	Shader &get_shader(const SceneShaderForwardClustered::ShaderData *p_shader, uint32_t p_sort_id) {
+		const uint32_t bucket_mask = SHADER_BUCKET_COUNT - 1;
+		uint32_t bucket = HashMapHasherDefault::hash(p_shader) & bucket_mask;
+		while (shader_buckets[bucket] != 0) {
+			Shader &shader = shaders[shader_buckets[bucket] - 1];
+			if (shader.data == p_shader) {
+				return shader;
+			}
+			bucket = (bucket + 1) & bucket_mask;
+		}
+		if (shader_count == MAX_SHADERS) {
+			return shader_overflow;
+		}
+		Shader &shader = shaders[shader_count++];
+		shader_buckets[bucket] = uint8_t(shader_count);
+		shader.data = p_shader;
+		shader.sample_sort_id = p_sort_id;
+		return shader;
+	}
+
 	void record(const GeometryInstanceSurfaceDataCache &p_surface, const SceneShaderForwardClustered::ShaderData *p_shader, uint32_t p_repeat, uint32_t p_instances, bool p_indirect, bool p_pipeline_bind, bool p_ubershader) {
 		draws++;
 		drawn_elements += p_repeat;
@@ -347,9 +390,19 @@ struct RenderForwardClustered::AlphaPassProfile {
 		direct_instances += instance_count;
 		pipeline_binds += p_pipeline_bind;
 		ubershader_draws += p_ubershader;
-		forced_alpha_draws += !(p_surface.flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA);
+		const bool forced_alpha = !(p_surface.flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA);
+		forced_alpha_draws += forced_alpha;
 		particle_draws += bool(p_surface.owner->base_flags & INSTANCE_DATA_FLAG_PARTICLES);
 		multimesh_draws += bool(p_surface.owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH);
+
+		Shader &shader = get_shader(p_shader, uint32_t(p_surface.sort.shader_id));
+		shader.draws++;
+		shader.elements += p_repeat;
+		shader.direct_instances += instance_count;
+		shader.indirect_draws += p_indirect;
+		shader.pipeline_binds += p_pipeline_bind;
+		shader.ubershader_draws += p_ubershader;
+		shader.forced_alpha_draws += forced_alpha;
 
 		const uint32_t material_id = (uint32_t(p_surface.sort.material_id_hi) << 24) | uint32_t(p_surface.sort.material_id_lo);
 		for (uint32_t i = 0; i < material_count; ++i) {
@@ -376,7 +429,25 @@ struct RenderForwardClustered::AlphaPassProfile {
 				"pipeline_bind_requests", pipeline_binds, "ubershader_draws", ubershader_draws,
 				"forced_alpha_draws", forced_alpha_draws, "particle_draws", particle_draws, "multimesh_draws", multimesh_draws,
 				"static_vertex_lookups", static_vertex_lookups, "static_vertex_reuses", static_vertex_reuses,
-				"material_rows", material_count, "unattributed_draws", unattributed_draws, "unattributed_direct_instances", unattributed_direct_instances);
+				"material_rows", material_count, "unattributed_draws", unattributed_draws, "unattributed_direct_instances", unattributed_direct_instances,
+				"shader_rows", shader_count, "shader_overflow_draws", shader_overflow.draws, "shader_overflow_direct_instances", shader_overflow.direct_instances);
+		for (uint32_t i = 0; i < shader_count; ++i) {
+			const Shader &shader = shaders[i];
+			const CharString shader_path = shader.data->path.utf8();
+			TRACE_EVENT_INSTANT("godot_gpu_passes", "ForwardClustered alpha shader", "render_submission_id", p_submission,
+					"render_target_rid", p_target.get_id(), "probe_rid", p_probe.get_id(), "reflection_probe_pass", p_probe_pass,
+					"sample_shader_sort_id", shader.sample_sort_id, "shader_path", shader_path.get_data(),
+					"draw_requests", shader.draws, "drawn_elements", shader.elements, "direct_instances", shader.direct_instances,
+					"indirect_draws", shader.indirect_draws, "pipeline_bind_requests", shader.pipeline_binds,
+					"ubershader_draws", shader.ubershader_draws, "forced_alpha_draws", shader.forced_alpha_draws);
+		}
+		if (shader_overflow.draws != 0) {
+			TRACE_EVENT_INSTANT("godot_gpu_passes", "ForwardClustered alpha shader overflow", "render_submission_id", p_submission,
+					"render_target_rid", p_target.get_id(), "probe_rid", p_probe.get_id(), "reflection_probe_pass", p_probe_pass,
+					"draw_requests", shader_overflow.draws, "drawn_elements", shader_overflow.elements, "direct_instances", shader_overflow.direct_instances,
+					"indirect_draws", shader_overflow.indirect_draws, "pipeline_bind_requests", shader_overflow.pipeline_binds,
+					"ubershader_draws", shader_overflow.ubershader_draws, "forced_alpha_draws", shader_overflow.forced_alpha_draws);
+		}
 		for (uint32_t i = 0; i < material_count; ++i) {
 			const Material &material = materials[i];
 			const CharString shader_path = material.shader->path.utf8();
@@ -933,6 +1004,7 @@ void RenderForwardClustered::SceneState::grow_instance_buffer(RenderListType p_r
 }
 
 void RenderForwardClustered::_fill_instance_data(RenderListType p_render_list, int *p_render_info, uint32_t p_offset, int32_t p_max_elements, bool p_update_buffer) {
+	GodotProfileExecutionZone("godot_render", "ForwardClustered::fill_instance_data");
 	RenderList *rl = &render_list[p_render_list];
 	uint32_t element_total = p_max_elements >= 0 ? uint32_t(p_max_elements) : rl->elements.size();
 
@@ -954,48 +1026,56 @@ void RenderForwardClustered::_fill_instance_data(RenderListType p_render_list, i
 
 	uint32_t repeats = 0;
 	GeometryInstanceSurfaceDataCache *prev_surface = nullptr;
+	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
+	// Owner and surface fields are independent. Repack only the part that changed between adjacent elements.
+	const GeometryInstanceForwardClustered *packed_owner = nullptr;
+	const void *packed_surface = nullptr;
+	SceneState::InstanceData instance_data = {};
 	for (uint32_t i = 0; i < element_total; i++) {
 		GeometryInstanceSurfaceDataCache *surface = rl->elements[i + p_offset];
 		GeometryInstanceForwardClustered *inst = surface->owner;
 
-		SceneState::InstanceData instance_data;
-
-		if (likely(inst->store_transform_cache)) {
-			RendererRD::MaterialStorage::store_transform_transposed_3x4(inst->transform, instance_data.transform);
-			RendererRD::MaterialStorage::store_transform_transposed_3x4(inst->prev_transform, instance_data.prev_transform);
+		if (inst != packed_owner) {
+			packed_owner = inst;
+			if (likely(inst->store_transform_cache)) {
+				RendererRD::MaterialStorage::store_transform_transposed_3x4(inst->transform, instance_data.transform);
+				RendererRD::MaterialStorage::store_transform_transposed_3x4(inst->prev_transform, instance_data.prev_transform);
 
 #ifdef REAL_T_IS_DOUBLE
-			// Split the origin into two components, the float approximation and the missing precision.
-			// In the shader we will combine these back together to restore the lost precision.
-			RendererRD::MaterialStorage::split_double(inst->transform.origin.x, &instance_data.transform[3], &instance_data.model_precision[0]);
-			RendererRD::MaterialStorage::split_double(inst->transform.origin.y, &instance_data.transform[7], &instance_data.model_precision[1]);
-			RendererRD::MaterialStorage::split_double(inst->transform.origin.z, &instance_data.transform[11], &instance_data.model_precision[2]);
-			RendererRD::MaterialStorage::split_double(inst->prev_transform.origin.x, &instance_data.prev_transform[3], &instance_data.prev_model_precision[0]);
-			RendererRD::MaterialStorage::split_double(inst->prev_transform.origin.y, &instance_data.prev_transform[7], &instance_data.prev_model_precision[1]);
-			RendererRD::MaterialStorage::split_double(inst->prev_transform.origin.z, &instance_data.prev_transform[11], &instance_data.prev_model_precision[2]);
+				// Split the origin into two components, the float approximation and the missing precision.
+				// In the shader we will combine these back together to restore the lost precision.
+				RendererRD::MaterialStorage::split_double(inst->transform.origin.x, &instance_data.transform[3], &instance_data.model_precision[0]);
+				RendererRD::MaterialStorage::split_double(inst->transform.origin.y, &instance_data.transform[7], &instance_data.model_precision[1]);
+				RendererRD::MaterialStorage::split_double(inst->transform.origin.z, &instance_data.transform[11], &instance_data.model_precision[2]);
+				RendererRD::MaterialStorage::split_double(inst->prev_transform.origin.x, &instance_data.prev_transform[3], &instance_data.prev_model_precision[0]);
+				RendererRD::MaterialStorage::split_double(inst->prev_transform.origin.y, &instance_data.prev_transform[7], &instance_data.prev_model_precision[1]);
+				RendererRD::MaterialStorage::split_double(inst->prev_transform.origin.z, &instance_data.prev_transform[11], &instance_data.prev_model_precision[2]);
 #endif
-		} else {
-			RendererRD::MaterialStorage::store_transform_transposed_3x4(Transform3D(), instance_data.transform);
-			RendererRD::MaterialStorage::store_transform_transposed_3x4(Transform3D(), instance_data.prev_transform);
+			} else {
+				RendererRD::MaterialStorage::store_transform_transposed_3x4(Transform3D(), instance_data.transform);
+				RendererRD::MaterialStorage::store_transform_transposed_3x4(Transform3D(), instance_data.prev_transform);
 #ifdef REAL_T_IS_DOUBLE
-			memset(instance_data.model_precision, 0, sizeof(instance_data.model_precision));
-			memset(instance_data.prev_model_precision, 0, sizeof(instance_data.prev_model_precision));
+				memset(instance_data.model_precision, 0, sizeof(instance_data.model_precision));
+				memset(instance_data.prev_model_precision, 0, sizeof(instance_data.prev_model_precision));
 #endif
+			}
+			instance_data.flags = inst->flags_cache;
+			instance_data.gi_offset = inst->gi_offset_cache;
+			instance_data.layer_mask = inst->layer_mask;
+			instance_data.instance_uniforms_ofs = uint32_t(inst->shader_uniforms_offset);
+			instance_data.set_lightmap_uv_scale(inst->lightmap_uv_scale);
 		}
 
-		instance_data.flags = inst->flags_cache;
-		instance_data.gi_offset = inst->gi_offset_cache;
-		instance_data.layer_mask = inst->layer_mask;
-		instance_data.instance_uniforms_ofs = uint32_t(inst->shader_uniforms_offset);
-		instance_data.set_lightmap_uv_scale(inst->lightmap_uv_scale);
-
-		AABB surface_aabb = AABB(Vector3(0.0, 0.0, 0.0), Vector3(1.0, 1.0, 1.0));
-		uint64_t format = RendererRD::MeshStorage::get_singleton()->mesh_surface_get_format(surface->surface);
-		Vector4 uv_scale = Vector4(0.0, 0.0, 0.0, 0.0);
-
-		if (format & RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES) {
-			surface_aabb = RendererRD::MeshStorage::get_singleton()->mesh_surface_get_aabb(surface->surface);
-			uv_scale = RendererRD::MeshStorage::get_singleton()->mesh_surface_get_uv_scale(surface->surface);
+		if (surface->surface != packed_surface) {
+			packed_surface = surface->surface;
+			AABB surface_aabb = AABB(Vector3(0.0, 0.0, 0.0), Vector3(1.0, 1.0, 1.0));
+			Vector4 uv_scale;
+			if (mesh_storage->mesh_surface_get_format(surface->surface) & RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES) {
+				surface_aabb = mesh_storage->mesh_surface_get_aabb(surface->surface);
+				uv_scale = mesh_storage->mesh_surface_get_uv_scale(surface->surface);
+			}
+			instance_data.set_compressed_aabb(surface_aabb);
+			instance_data.set_uv_scale(uv_scale);
 		}
 
 		uint32_t material_feedback_index = UINT32_MAX;
@@ -1005,9 +1085,7 @@ void RenderForwardClustered::_fill_instance_data(RenderListType p_render_list, i
 		}
 #endif
 
-		instance_data.set_compressed_aabb(surface_aabb);
 		instance_data.material_feedback_index = material_feedback_index;
-		instance_data.set_uv_scale(uv_scale);
 
 		scene_state.curr_gpu_ptr[p_render_list][i + p_offset] = instance_data;
 
@@ -2643,10 +2721,10 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		RID alpha_framebuffer = rb_data.is_valid() ? rb_data->get_color_pass_fb(transparent_color_pass_flags) : color_only_framebuffer;
 		RenderListParameters render_list_params(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), render_list[RENDER_LIST_ALPHA].elements.size(), reverse_cull, PASS_MODE_COLOR, transparent_color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe);
 #ifdef GODOT_USE_PERFETTO
-		AlphaPassProfile alpha_profile;
+		std::optional<AlphaPassProfile> alpha_profile;
 		const uint64_t submission = godot_profile_render_submission();
 		if (submission > 0 && TRACE_EVENT_CATEGORY_ENABLED("godot_gpu_passes")) {
-			render_list_params.alpha_profile = &alpha_profile;
+			render_list_params.alpha_profile = &alpha_profile.emplace();
 		}
 #endif
 		{
@@ -2655,7 +2733,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		}
 #ifdef GODOT_USE_PERFETTO
 		if (render_list_params.alpha_profile) {
-			alpha_profile.publish(submission, rb.is_valid() ? rb->get_render_target() : RID(), p_render_data->reflection_probe,
+			alpha_profile->publish(submission, rb.is_valid() ? rb->get_render_target() : RID(), p_render_data->reflection_probe,
 					p_render_data->reflection_probe_pass, render_list_params.element_count);
 		}
 #endif

@@ -74,9 +74,13 @@ class JoltContactListener3D final
 		Vector3 impulse1;
 	};
 
+	struct ThreadLocals;
+
 	struct Manifold {
 		JPH::SubShapeIDPair shape_pair;
-		TightLocalVector<Contact> contacts;
+		const ThreadLocals *owner = nullptr;
+		uint32_t contact_offset = 0;
+		uint32_t contact_count = 0;
 		Vector3 normal1;
 		float depth = 0.0f;
 	};
@@ -85,6 +89,7 @@ class JoltContactListener3D final
 		SelfList<ThreadLocals> instances_element;
 
 		LocalVector<Manifold> manifolds;
+		LocalVector<Contact> contacts;
 		LocalVector<JPH::SubShapeIDPair> area_enters;
 		LocalVector<JPH::SubShapeIDPair> area_exits;
 		LocalVector<JPH::SubShapeIDPair> area_soft_body_overlaps;
@@ -125,6 +130,7 @@ class JoltContactListener3D final
 	virtual JPH::SoftBodyValidateResult OnSoftBodyContactValidate(const JPH::Body &p_soft_body, const JPH::Body &p_other_body, JPH::SoftBodyContactSettings &p_settings) override;
 	virtual void OnSoftBodyContactAdded(const JPH::Body &p_soft_body, const JPH::SoftBodyManifold &p_manifold) override;
 
+	void _record_rigid_contact(const JPH::Body &p_body1, const JPH::Body &p_body2, const JPH::ContactManifold &p_manifold, JPH::ContactSettings &p_settings);
 	bool _try_override_collision_response(const JPH::Body &p_jolt_body1, const JPH::Body &p_jolt_body2, JPH::ContactSettings &p_settings);
 	bool _try_override_collision_response(const JPH::Body &p_jolt_soft_body, const JPH::Body &p_jolt_other_body, JPH::SoftBodyContactSettings &p_settings);
 	bool _try_apply_surface_velocities(const JPH::Body &p_jolt_body1, const JPH::Body &p_jolt_body2, JPH::ContactSettings &p_settings);
@@ -133,7 +139,7 @@ class JoltContactListener3D final
 	void _try_remove_area_overlap(const JPH::SubShapeIDPair &p_shape_pair);
 
 #ifdef DEBUG_ENABLED
-	bool _try_add_debug_contacts(const JPH::Body &p_body1, const JPH::Body &p_body2, const JPH::ContactManifold &p_manifold);
+	bool _try_add_debug_contacts(const JPH::ContactManifold &p_manifold);
 	bool _try_add_debug_contacts(const JPH::Body &p_soft_body, const JPH::SoftBodyManifold &p_manifold);
 #endif
 
