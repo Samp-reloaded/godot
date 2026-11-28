@@ -250,6 +250,19 @@ bool PhysicsDirectSpaceState3D::_intersect_shape_into(RequiredParam<PhysicsShape
 	return result->intersection_count > 0;
 }
 
+int PhysicsDirectSpaceState3D::_intersect_shape_areas_distinct(const PS3DT::ShapeParameters &, PS3DT::ShapeResult *, int) {
+	return -1;
+}
+
+bool PhysicsDirectSpaceState3D::_intersect_shape_areas_distinct_into(RequiredParam<PhysicsShapeQueryParameters3D> p_shape_query, RequiredParam<PhysicsIntersectShapeResult3D> p_result) {
+	EXTRACT_PARAM_OR_FAIL_V(shape_query, p_shape_query, false);
+	EXTRACT_PARAM_OR_FAIL_V(result, p_result, false);
+
+	const int count = _intersect_shape_areas_distinct(shape_query->get_parameters(), result->result.ptr(), result->get_max_intersections());
+	result->intersection_count = MAX(count, 0);
+	return count >= 0;
+}
+
 bool PhysicsDirectSpaceState3D::_cast_motion_into(RequiredParam<PhysicsShapeQueryParameters3D> p_shape_query, RequiredParam<PhysicsCastMotionResult3D> p_result) {
 	EXTRACT_PARAM_OR_FAIL_V(shape_query, p_shape_query, false);
 	EXTRACT_PARAM_OR_FAIL_V(result, p_result, false);
@@ -289,6 +302,7 @@ void PhysicsDirectSpaceState3D::_bind_methods() {
 
 	ClassDB::bind_method(D_METHOD("intersect_ray_into", "parameters", "result"), &PhysicsDirectSpaceState3D::_intersect_ray_into);
 	ClassDB::bind_method(D_METHOD("intersect_point_into", "parameters", "result"), &PhysicsDirectSpaceState3D::_intersect_point_into);
+	ClassDB::bind_method(D_METHOD("intersect_shape_areas_distinct_into", "parameters", "result"), &PhysicsDirectSpaceState3D::_intersect_shape_areas_distinct_into);
 	ClassDB::bind_method(D_METHOD("intersect_shape_into", "parameters", "result"), &PhysicsDirectSpaceState3D::_intersect_shape_into);
 	ClassDB::bind_method(D_METHOD("cast_motion_into", "parameters", "result"), &PhysicsDirectSpaceState3D::_cast_motion_into);
 	ClassDB::bind_method(D_METHOD("collide_shape_into", "parameters", "result"), &PhysicsDirectSpaceState3D::_collide_shape_into);

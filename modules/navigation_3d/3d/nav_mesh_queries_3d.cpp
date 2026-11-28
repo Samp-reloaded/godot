@@ -261,6 +261,11 @@ void NavMeshQueries3D::_query_task_find_start_end_positions(NavMeshPathQueryTask
 		});
 	};
 	find_endpoint(p_query_task.start_position, p_query_task.begin_polygon, p_query_task.begin_position);
+	if (p_query_task.start_position == p_query_task.target_position) {
+		p_query_task.end_polygon = p_query_task.begin_polygon;
+		p_query_task.end_position = p_query_task.begin_position;
+		return;
+	}
 	find_endpoint(p_query_task.target_position, p_query_task.end_polygon, p_query_task.end_position);
 }
 
@@ -943,7 +948,7 @@ Vector3 NavMeshQueries3D::map_iteration_get_closest_point_to_segment(const NavMa
 }
 
 Vector3 NavMeshQueries3D::map_iteration_get_closest_point(const NavMapIteration3D &p_map_iteration, const Vector3 &p_point) {
-	ClosestPointQueryResult cp = map_iteration_get_closest_point_info(p_map_iteration, p_point);
+	ClosestPointQueryResult cp = map_iteration_get_closest_point_info(p_map_iteration, p_point, false);
 	return cp.point;
 }
 
@@ -953,7 +958,7 @@ Vector3 NavMeshQueries3D::map_iteration_get_closest_point_normal(const NavMapIte
 }
 
 RID NavMeshQueries3D::map_iteration_get_closest_point_owner(const NavMapIteration3D &p_map_iteration, const Vector3 &p_point) {
-	ClosestPointQueryResult cp = map_iteration_get_closest_point_info(p_map_iteration, p_point);
+	ClosestPointQueryResult cp = map_iteration_get_closest_point_info(p_map_iteration, p_point, false);
 	return cp.owner;
 }
 
@@ -964,6 +969,7 @@ struct MapClosestCandidate {
 	Vector3 point;
 	Vector3 normal;
 	real_t distance_squared = FLT_MAX;
+	bool inside = false;
 	bool ends_region = false;
 };
 
@@ -1003,17 +1009,18 @@ MapClosestCandidate _project_map_polygon(const NavPolygonSpatialIndex3D::Entry &
 		previous = polygon.vertices[point_id];
 	}
 
-	const Vector3 normal = plane_normal.normalized();
 	if (inside) {
+		const Vector3 normal = plane_normal.normalized();
 		const real_t distance = normal.dot(p_point - polygon.vertices[0]);
-		return { p_entry, p_point - normal * distance, normal, distance * distance, Math::is_zero_approx(distance) };
+		return { p_entry, p_point - normal * distance, normal, distance * distance, true, Math::is_zero_approx(distance) };
 	}
-	return { p_entry, closest_on_polygon, normal, closest_on_polygon.distance_squared_to(p_point), false };
+	// Distance to a polygon edge does not need a unit normal. Only normalize the winning edge's normal if requested.
+	return { p_entry, closest_on_polygon, plane_normal, closest_on_polygon.distance_squared_to(p_point), false, false };
 }
 
 } // namespace
 
-ClosestPointQueryResult NavMeshQueries3D::map_iteration_get_closest_point_info(const NavMapIteration3D &p_map_iteration, const Vector3 &p_point) {
+ClosestPointQueryResult NavMeshQueries3D::map_iteration_get_closest_point_info(const NavMapIteration3D &p_map_iteration, const Vector3 &p_point, bool p_include_normal) {
 	GodotProfileExecutionZone("godot_navigation", "NavMeshQueries3D::map_iteration_get_closest_point_info");
 	constexpr real_t near_distance_squared = real_t(CMP_EPSILON) * real_t(CMP_EPSILON);
 	real_t search_limit = FLT_MAX;
@@ -1068,7 +1075,11 @@ ClosestPointQueryResult NavMeshQueries3D::map_iteration_get_closest_point_info(c
 	if (!best.entry.polygon) {
 		return {};
 	}
-	return { best.point, best.normal, best.entry.polygon->owner->get_self() };
+	Vector3 normal;
+	if (p_include_normal) {
+		normal = best.inside ? best.normal : best.normal.normalized();
+	}
+	return { best.point, normal, best.entry.polygon->owner->get_self() };
 }
 
 Vector3 NavMeshQueries3D::map_iteration_get_random_point(const NavMapIteration3D &p_map_iteration, uint32_t p_navigation_layers, bool p_uniformly) {

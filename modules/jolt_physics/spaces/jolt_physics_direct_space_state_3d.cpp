@@ -696,8 +696,21 @@ int JoltPhysicsDirectSpaceState3D::intersect_point(const PS3DT::PointParameters 
 }
 
 int JoltPhysicsDirectSpaceState3D::intersect_shape(const PS3DT::ShapeParameters &p_parameters, PS3DT::ShapeResult *r_results, int p_result_max) {
+	return _intersect_shape_impl<false>(p_parameters, r_results, p_result_max);
+}
+
+int JoltPhysicsDirectSpaceState3D::_intersect_shape_areas_distinct(const PS3DT::ShapeParameters &p_parameters, PS3DT::ShapeResult *r_results, int p_result_max) {
+	if (space->is_active() || !p_parameters.collide_with_areas || p_parameters.collide_with_bodies || p_parameters.margin != 0) {
+		return -1;
+	}
+	return _intersect_shape_impl<true>(p_parameters, r_results, p_result_max);
+}
+
+template <bool p_distinct_areas>
+int JoltPhysicsDirectSpaceState3D::_intersect_shape_impl(const PS3DT::ShapeParameters &p_parameters, PS3DT::ShapeResult *r_results, int p_result_max) {
 	GodotProfileZone("Jolt/intersect_shape");
-	ERR_FAIL_COND_V_MSG(space->is_stepping(), false, "intersect_shape must not be called while the physics space is being stepped.");
+	constexpr int failed_result = p_distinct_areas ? -1 : 0;
+	ERR_FAIL_COND_V_MSG(space->is_stepping(), failed_result, "intersect_shape must not be called while the physics space is being stepped.");
 
 	if (p_result_max == 0) {
 		return 0;
@@ -706,10 +719,10 @@ int JoltPhysicsDirectSpaceState3D::intersect_shape(const PS3DT::ShapeParameters 
 	space->flush_pending_objects();
 
 	JoltShape3D *shape = JoltPhysicsServer3D::get_singleton()->get_shape(p_parameters.shape_rid);
-	ERR_FAIL_NULL_V(shape, 0);
+	ERR_FAIL_NULL_V(shape, failed_result);
 
 	const JPH::ShapeRefC jolt_shape = shape->try_build();
-	ERR_FAIL_NULL_V(jolt_shape, 0);
+	ERR_FAIL_NULL_V(jolt_shape, failed_result);
 
 	Transform3D transform = p_parameters.transform;
 	JOLT_ENSURE_SCALE_NOT_ZERO(transform, "intersect_shape was passed an invalid transform.");
@@ -737,6 +750,11 @@ int JoltPhysicsDirectSpaceState3D::intersect_shape(const PS3DT::ShapeParameters 
 		MISSING_OBJECT,
 		MISSING_SHAPE,
 	};
+	enum class LeafResult {
+		MISS,
+		HIT,
+		STOP,
+	};
 	int hit_count = 0;
 	Failure failure = Failure::NONE;
 	const JPH::RVec3 base_offset = jolt_transform_com.GetTranslation();
@@ -745,7 +763,7 @@ int JoltPhysicsDirectSpaceState3D::intersect_shape(const PS3DT::ShapeParameters 
 			? RoundQueryBoxTest(*jolt_shape)
 			: RoundQueryBoxTest();
 #ifdef GODOT_USE_PERFETTO
-	const bool profile_round_box = round_box_test.is_enabled() && TRACE_EVENT_CATEGORY_ENABLED("godot_jolt_queries");
+	const bool profile_overlap = (p_distinct_areas || round_box_test.is_enabled()) && TRACE_EVENT_CATEGORY_ENABLED("godot_jolt_queries");
 	uint32_t exact_tests = 0;
 	uint32_t definite_hits = 0;
 	uint32_t definite_misses = 0;
@@ -753,14 +771,14 @@ int JoltPhysicsDirectSpaceState3D::intersect_shape(const PS3DT::ShapeParameters 
 	const auto test_leaf = [&](const JPH::TransformedShape &p_transformed_shape) {
 		const RoundQueryBoxTest::Result classification = round_box_test.classify(p_transformed_shape, base_offset);
 #ifdef GODOT_USE_PERFETTO
-		if (profile_round_box) {
+		if (profile_overlap) {
 			exact_tests += classification == RoundQueryBoxTest::EXACT;
 			definite_hits += classification == RoundQueryBoxTest::HIT;
 			definite_misses += classification == RoundQueryBoxTest::MISS;
 		}
 #endif
 		if (classification == RoundQueryBoxTest::MISS) {
-			return false;
+			return LeafResult::MISS;
 		}
 		// A decorated convex leaf adds no sub-shape bits when collision dispatch unwraps it.
 		JPH::SubShapeID sub_shape_id = p_transformed_shape.mSubShapeIDCreator.GetID();
@@ -768,7 +786,7 @@ int JoltPhysicsDirectSpaceState3D::intersect_shape(const PS3DT::ShapeParameters 
 			JoltQueryCollectorAny<JPH::CollideShapeCollector> leaf_collector;
 			p_transformed_shape.CollideShape(jolt_shape, jolt_scale, jolt_transform_com, settings, base_offset, leaf_collector);
 			if (!leaf_collector.had_hit()) {
-				return false;
+				return LeafResult::MISS;
 			}
 			sub_shape_id = leaf_collector.get_hit().mSubShapeID2;
 		}
@@ -777,7 +795,7 @@ int JoltPhysicsDirectSpaceState3D::intersect_shape(const PS3DT::ShapeParameters 
 		const JoltObject3D *object = space->try_get_object(p_transformed_shape.mBodyID);
 		if (unlikely(object == nullptr)) {
 			failure = Failure::MISSING_OBJECT;
-			return true;
+			return LeafResult::STOP;
 		}
 
 		PS3DT::ShapeResult &result = r_results[hit_count];
@@ -786,18 +804,19 @@ int JoltPhysicsDirectSpaceState3D::intersect_shape(const PS3DT::ShapeParameters 
 			const int shape_index = shaped_object->find_shape_index(sub_shape_id);
 			if (unlikely(shape_index == -1)) {
 				failure = Failure::MISSING_SHAPE;
-				return true;
+				return LeafResult::STOP;
 			}
 			result.shape = shape_index;
 		}
 
 		result.rid = object->get_rid();
 		result.collider_id = object->get_instance_id();
-		return ++hit_count >= p_result_max;
+		return ++hit_count >= p_result_max ? LeafResult::STOP : LeafResult::HIT;
 	};
 
 	class IntersectionCollector final : public JPH::TransformedShapeCollector {
 		decltype(test_leaf) &test;
+		bool stop_current_body = false;
 
 	public:
 		explicit IntersectionCollector(decltype(test_leaf) &p_test) :
@@ -815,31 +834,51 @@ int JoltPhysicsDirectSpaceState3D::intersect_shape(const PS3DT::ShapeParameters 
 #endif
 
 		virtual void AddHit(const JPH::TransformedShape &p_hit) override {
-			if (!ShouldEarlyOut() && test(p_hit)) {
+			if (ShouldEarlyOut()) {
+				return;
+			}
+			const LeafResult leaf = test(p_hit);
+			if (leaf == LeafResult::STOP) {
 				ForceEarlyOut();
+			} else if constexpr (p_distinct_areas) {
+				if (leaf == LeafResult::HIT) {
+					stop_current_body = true;
+					ForceEarlyOut();
+				}
+			}
+		}
+
+		virtual void OnBodyEnd() override {
+			if constexpr (p_distinct_areas) {
+				if (stop_current_body) {
+					// Jolt forwards the collector's fraction to the broadphase after this callback.
+					ResetEarlyOutFraction();
+					stop_current_body = false;
+				}
 			}
 		}
 	} collector(test_leaf);
 
 #ifdef GODOT_USE_PERFETTO
-	collector.count_bodies = profile_round_box;
+	collector.count_bodies = profile_overlap;
 #endif
 	{
 		GodotProfileExecutionZone("godot_jolt_queries", "Jolt narrowphase/CollectExactShapeOverlaps");
 		space->get_narrow_phase_query().CollectTransformedShapes(jolt_bounds, collector, query_filter, query_filter, query_filter);
 #ifdef GODOT_USE_PERFETTO
-		if (profile_round_box) {
+		if (profile_overlap) {
 			TRACE_EVENT_INSTANT("godot_jolt_queries", "Jolt inactive area round-box tests",
 					"candidate_bodies", collector.candidate_bodies,
 					"exact_tests", exact_tests, "definite_hits", definite_hits, "definite_misses", definite_misses,
+					"leaf_tests", exact_tests + definite_hits + definite_misses, "distinct_areas", p_distinct_areas,
 					"results", hit_count, "capacity", p_result_max);
 		}
 #endif
 	}
 
 	// Report errors after the broadphase traversal releases its shared lock.
-	ERR_FAIL_COND_V_MSG(failure == Failure::MISSING_OBJECT, 0, "The Jolt query hit a body without a Godot object.");
-	ERR_FAIL_COND_V_MSG(failure == Failure::MISSING_SHAPE, 0, "The Jolt query hit a shape without a Godot shape index.");
+	ERR_FAIL_COND_V_MSG(failure == Failure::MISSING_OBJECT, failed_result, "The Jolt query hit a body without a Godot object.");
+	ERR_FAIL_COND_V_MSG(failure == Failure::MISSING_SHAPE, failed_result, "The Jolt query hit a shape without a Godot shape index.");
 	return hit_count;
 }
 

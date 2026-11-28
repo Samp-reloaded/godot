@@ -857,6 +857,10 @@ TEST_SUITE("[Navigation3D]") {
 		CHECK_EQ(navigation_server->map_get_closest_point_normal(map, start), Vector3(0, 1, 0));
 		CHECK_EQ(navigation_server->map_get_closest_point_owner(map, start), upper);
 		CHECK_EQ(navigation_server->map_get_closest_point_owner(map, Vector3(0, -0.5, 0)), lower);
+		const Vector3 outside(3, 0, 0);
+		CHECK_EQ(navigation_server->map_get_closest_point(map, outside), Vector3(2, 1, 0));
+		CHECK_EQ(navigation_server->map_get_closest_point_normal(map, outside), Vector3(0, 1, 0));
+		CHECK_EQ(navigation_server->map_get_closest_point_owner(map, outside), upper);
 		const Vector<Vector3> tied_path = navigation_server->map_get_path(map, start, target, true, 3);
 		CHECK_EQ(tied_path.size(), 2);
 		if (tied_path.size() == 2) {
@@ -882,6 +886,11 @@ TEST_SUITE("[Navigation3D]") {
 		result.instantiate();
 		navigation_server->query_path(parameters, result);
 		CHECK_EQ(result->get_path(), lower_path);
+
+		parameters->set_target_position(start);
+		navigation_server->query_path(parameters, result);
+		const Vector<Vector3> same_endpoint_path = { Vector3(0, -1, 0), Vector3(0, -1, 0) };
+		CHECK_EQ(result->get_path(), same_endpoint_path);
 
 		navigation_server->region_set_enabled(lower, false);
 		navigation_server->region_set_transform(upper, Transform3D(Basis(), Vector3(0, 5, 0)));
