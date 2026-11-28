@@ -556,7 +556,21 @@ JoltPhysicsDirectSpaceState3D::JoltPhysicsDirectSpaceState3D(JoltSpace3D *p_spac
 		space(p_space) {
 }
 
-bool JoltPhysicsDirectSpaceState3D::_cast_ray(const Vector3 &p_from, const Vector3 &p_to, const JPH::NarrowPhaseQuery &p_query, const JoltQueryFilter3D &p_filter, const JPH::RayCastSettings &p_settings, PS3DT::RayResult &r_result) {
+struct JoltPhysicsDirectSpaceState3D::RayHitIdentity {
+	const JPH::Body *body = nullptr;
+	JPH::BodyID body_id;
+	JPH::SubShapeID sub_shape_id;
+	RID rid;
+	ObjectID collider_id;
+	int shape = 0;
+	int face_index = -1;
+#ifdef GODOT_USE_PERFETTO
+	uint32_t reused_bodies = 0;
+	uint32_t reused_sub_shapes = 0;
+#endif
+};
+
+bool JoltPhysicsDirectSpaceState3D::_cast_ray(const Vector3 &p_from, const Vector3 &p_to, const JPH::NarrowPhaseQuery &p_query, const JoltQueryFilter3D &p_filter, const JPH::RayCastSettings &p_settings, PS3DT::RayResult &r_result, RayHitIdentity *p_previous_hit) {
 	const JPH::RVec3 from = to_jolt_r(p_from);
 	const JPH::RVec3 to = to_jolt_r(p_to);
 	const JPH::Vec3 vector = JPH::Vec3(to - from);
@@ -581,9 +595,17 @@ bool JoltPhysicsDirectSpaceState3D::_cast_ray(const Vector3 &p_from, const Vecto
 	const JPH::BodyID &body_id = hit.mBodyID;
 	const JPH::SubShapeID &sub_shape_id = hit.mSubShapeID2;
 
-	const JPH::Body *body = space->try_get_jolt_body(body_id);
+	const bool same_body = p_previous_hit && p_previous_hit->body && p_previous_hit->body_id == body_id;
+	const bool same_sub_shape = same_body && p_previous_hit->sub_shape_id == sub_shape_id;
+	const JPH::Body *body = same_body ? p_previous_hit->body : space->try_get_jolt_body(body_id);
 	const JoltObject3D *object = body != nullptr ? reinterpret_cast<const JoltObject3D *>(body->GetUserData()) : nullptr;
 	ERR_FAIL_NULL_V(object, false);
+#ifdef GODOT_USE_PERFETTO
+	if (same_body) {
+		++p_previous_hit->reused_bodies;
+		p_previous_hit->reused_sub_shapes += same_sub_shape;
+	}
+#endif
 
 	const JPH::RVec3 position = ray.GetPointOnRay(hit.mFraction);
 
@@ -600,6 +622,14 @@ bool JoltPhysicsDirectSpaceState3D::_cast_ray(const Vector3 &p_from, const Vecto
 
 	r_result.position = to_godot(position);
 	r_result.normal = to_godot(normal);
+	if (same_sub_shape) {
+		r_result.rid = p_previous_hit->rid;
+		r_result.collider_id = p_previous_hit->collider_id;
+		r_result.shape = p_previous_hit->shape;
+		r_result.face_index = p_previous_hit->face_index;
+		return true;
+	}
+
 	r_result.rid = object->get_rid();
 	r_result.collider_id = object->get_instance_id();
 	r_result.shape = 0;
@@ -609,6 +639,15 @@ bool JoltPhysicsDirectSpaceState3D::_cast_ray(const Vector3 &p_from, const Vecto
 		ERR_FAIL_COND_V(shape_index == -1, false);
 		r_result.shape = shape_index;
 		r_result.face_index = _try_get_face_index(*body, sub_shape_id);
+		if (p_previous_hit) {
+			p_previous_hit->body = body;
+			p_previous_hit->body_id = body_id;
+			p_previous_hit->sub_shape_id = sub_shape_id;
+			p_previous_hit->rid = r_result.rid;
+			p_previous_hit->collider_id = r_result.collider_id;
+			p_previous_hit->shape = r_result.shape;
+			p_previous_hit->face_index = r_result.face_index;
+		}
 	}
 
 	return true;
@@ -642,13 +681,21 @@ void JoltPhysicsDirectSpaceState3D::_intersect_ray_batch(PhysicsRayQueryParamete
 	const PS3DT::RayParameters &parameters = p_ray_query.get_parameters();
 	const JoltQueryFilter3D filter(*this, parameters.collision_mask, parameters.collide_with_bodies, parameters.collide_with_areas, parameters.exclude, parameters.pick_ray);
 	const JPH::RayCastSettings settings = get_ray_cast_settings(parameters);
+	// The synchronous batch does not mutate the space between rays.
+	RayHitIdentity previous_hit;
 	for (int i = 0; i < p_ray_count; ++i) {
 		GodotProfileZone("Jolt/intersect_ray");
 		PS3DT::RayResult hit;
-		if (_cast_ray(p_endpoints[i * 2], p_endpoints[i * 2 + 1], query, filter, settings, hit)) {
+		if (_cast_ray(p_endpoints[i * 2], p_endpoints[i * 2 + 1], query, filter, settings, hit, &previous_hit)) {
 			r_result.add_hit(i, hit);
 		}
 	}
+#ifdef GODOT_USE_PERFETTO
+	TRACE_EVENT_INSTANT("godot_jolt_queries", "Jolt ray batch hit identity",
+			"ray_count", p_ray_count, "hit_count", r_result.hit_count,
+			"reused_bodies", previous_hit.reused_bodies, "reused_sub_shapes", previous_hit.reused_sub_shapes,
+			"operation_id", godot_execution_context_get().operation_id);
+#endif
 	// Match the base implementation's final endpoints without rewriting a shared query for every ray.
 	p_ray_query.set_from(p_endpoints[(p_ray_count - 1) * 2]);
 	p_ray_query.set_to(p_endpoints[p_ray_count * 2 - 1]);

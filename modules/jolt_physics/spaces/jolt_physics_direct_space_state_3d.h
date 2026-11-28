@@ -59,7 +59,8 @@ class JoltPhysicsDirectSpaceState3D final : public PhysicsDirectSpaceState3D {
 
 	static void _bind_methods() {}
 
-	bool _cast_ray(const Vector3 &p_from, const Vector3 &p_to, const JPH::NarrowPhaseQuery &p_query, const JoltQueryFilter3D &p_filter, const JPH::RayCastSettings &p_settings, PS3DT::RayResult &r_result);
+	struct RayHitIdentity;
+	bool _cast_ray(const Vector3 &p_from, const Vector3 &p_to, const JPH::NarrowPhaseQuery &p_query, const JoltQueryFilter3D &p_filter, const JPH::RayCastSettings &p_settings, PS3DT::RayResult &r_result, RayHitIdentity *p_previous_hit = nullptr);
 	virtual void _intersect_ray_batch(PhysicsRayQueryParameters3D &p_ray_query, const Vector3 *p_endpoints, int p_ray_count, CompactRayBatchResult &r_result) override;
 	virtual int _intersect_shape_areas_distinct(const PS3DT::ShapeParameters &p_parameters, PS3DT::ShapeResult *r_results, int p_result_max) override;
 	template <bool p_distinct_areas>
