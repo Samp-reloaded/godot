@@ -51,6 +51,7 @@ public:
 	void set_max_intersections(int p_max_intersections);
 
 	int get_intersection_count() const;
+	PackedInt64Array get_collider_rid_ids() const;
 
 	RID get_collider_rid(int p_intersection_index) const;
 	ObjectID get_collider_id(int p_intersection_index) const;

@@ -51,6 +51,16 @@ int PhysicsIntersectShapeResult3D::get_intersection_count() const {
 	return intersection_count;
 }
 
+PackedInt64Array PhysicsIntersectShapeResult3D::get_collider_rid_ids() const {
+	PackedInt64Array ids;
+	ERR_FAIL_COND_V(ids.resize_uninitialized(intersection_count) != OK, PackedInt64Array());
+	int64_t *output = ids.ptrw();
+	for (int index = 0; index < intersection_count; ++index) {
+		output[index] = int64_t(result[index].rid.get_id());
+	}
+	return ids;
+}
+
 RID PhysicsIntersectShapeResult3D::get_collider_rid(int p_intersection_index) const {
 	ERR_FAIL_INDEX_V(p_intersection_index, intersection_count, RID());
 	return result[p_intersection_index].rid;
@@ -75,6 +85,7 @@ void PhysicsIntersectShapeResult3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_max_intersections"), &PhysicsIntersectShapeResult3D::get_max_intersections);
 	ClassDB::bind_method(D_METHOD("set_max_intersections", "max_intersections"), &PhysicsIntersectShapeResult3D::set_max_intersections);
 	ClassDB::bind_method(D_METHOD("get_intersection_count"), &PhysicsIntersectShapeResult3D::get_intersection_count);
+	ClassDB::bind_method(D_METHOD("get_collider_rid_ids"), &PhysicsIntersectShapeResult3D::get_collider_rid_ids);
 	ClassDB::bind_method(D_METHOD("get_collider_id", "intersection_index"), &PhysicsIntersectShapeResult3D::get_collider_id);
 	ClassDB::bind_method(D_METHOD("get_collider_rid", "intersection_index"), &PhysicsIntersectShapeResult3D::get_collider_rid);
 	ClassDB::bind_method(D_METHOD("get_collider", "intersection_index"), &PhysicsIntersectShapeResult3D::get_collider);

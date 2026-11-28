@@ -647,44 +647,66 @@ int JoltPhysicsDirectSpaceState3D::intersect_shape(const PS3DT::ShapeParameters 
 	JPH::AABox jolt_bounds = jolt_shape->GetWorldSpaceBounds(jolt_transform_com, jolt_scale);
 	jolt_bounds.ExpandBy(JPH::Vec3::sReplicate(settings.mMaxSeparationDistance));
 
-	// Collect all transformed shapes that intersect with the bounding box of the query shape
-	JoltQueryCollectorAll<JPH::TransformedShapeCollector, 32> ts_collector;
-	space->get_narrow_phase_query().CollectTransformedShapes(jolt_bounds, ts_collector, query_filter, query_filter, query_filter);
-
-	// Loop over all collected transformed shapes
+	enum class Failure {
+		NONE,
+		MISSING_OBJECT,
+		MISSING_SHAPE,
+	};
 	int hit_count = 0;
-	for (int ts = 0, nts = ts_collector.get_hit_count(); ts < nts; ts++) {
-		const JPH::TransformedShape &transformed_shape = ts_collector.get_hit(ts);
-
+	Failure failure = Failure::NONE;
+	const JPH::RVec3 base_offset = jolt_transform_com.GetTranslation();
+	const auto test_leaf = [&](const JPH::TransformedShape &p_transformed_shape) {
 		JoltQueryCollectorAny<JPH::CollideShapeCollector> leaf_collector;
-		transformed_shape.CollideShape(jolt_shape, jolt_scale, jolt_transform_com, settings, jolt_transform_com.GetTranslation(), leaf_collector);
+		p_transformed_shape.CollideShape(jolt_shape, jolt_scale, jolt_transform_com, settings, base_offset, leaf_collector);
+		if (!leaf_collector.had_hit()) {
+			return false;
+		}
 
-		if (leaf_collector.had_hit()) {
-			const JPH::CollideShapeResult &hit = leaf_collector.get_hit();
+		// Jolt releases the body lock before forwarding a transformed leaf to AddHit.
+		const JoltObject3D *object = space->try_get_object(p_transformed_shape.mBodyID);
+		if (unlikely(object == nullptr)) {
+			failure = Failure::MISSING_OBJECT;
+			return true;
+		}
 
-			const JoltObject3D *object = space->try_get_object(transformed_shape.mBodyID);
-			ERR_FAIL_NULL_V(object, 0);
-
-			PS3DT::ShapeResult &result = *r_results++;
-
-			result.shape = 0;
-
-			if (const JoltShapedObject3D *shaped_object = object->as_shaped()) {
-				const int shape_index = shaped_object->find_shape_index(hit.mSubShapeID2);
-				ERR_FAIL_COND_V(shape_index == -1, 0);
-				result.shape = shape_index;
+		PS3DT::ShapeResult &result = r_results[hit_count];
+		result.shape = 0;
+		if (const JoltShapedObject3D *shaped_object = object->as_shaped()) {
+			const int shape_index = shaped_object->find_shape_index(leaf_collector.get_hit().mSubShapeID2);
+			if (unlikely(shape_index == -1)) {
+				failure = Failure::MISSING_SHAPE;
+				return true;
 			}
+			result.shape = shape_index;
+		}
 
-			result.rid = object->get_rid();
-			result.collider_id = object->get_instance_id();
+		result.rid = object->get_rid();
+		result.collider_id = object->get_instance_id();
+		return ++hit_count >= p_result_max;
+	};
 
-			hit_count++;
-			if (hit_count >= p_result_max) {
-				// Early out if we reach the maximum number of results
-				return hit_count;
+	class IntersectionCollector final : public JPH::TransformedShapeCollector {
+		decltype(test_leaf) &test;
+
+	public:
+		explicit IntersectionCollector(decltype(test_leaf) &p_test) :
+				test(p_test) {}
+
+		virtual void AddHit(const JPH::TransformedShape &p_hit) override {
+			if (!ShouldEarlyOut() && test(p_hit)) {
+				ForceEarlyOut();
 			}
 		}
+	} collector(test_leaf);
+
+	{
+		GodotProfileExecutionZone("godot_jolt_queries", "Jolt narrowphase/CollectExactShapeOverlaps");
+		space->get_narrow_phase_query().CollectTransformedShapes(jolt_bounds, collector, query_filter, query_filter, query_filter);
 	}
+
+	// Report errors after the broadphase traversal releases its shared lock.
+	ERR_FAIL_COND_V_MSG(failure == Failure::MISSING_OBJECT, 0, "The Jolt query hit a body without a Godot object.");
+	ERR_FAIL_COND_V_MSG(failure == Failure::MISSING_SHAPE, 0, "The Jolt query hit a shape without a Godot shape index.");
 	return hit_count;
 }
 

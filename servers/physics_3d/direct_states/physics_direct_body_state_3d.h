@@ -38,6 +38,8 @@ class PhysicsDirectBodyState3D : public Object {
 
 protected:
 	static void _bind_methods();
+	static constexpr size_t COMPACT_CONTACT_SAMPLE_BYTES = sizeof(uint64_t) + 2 * sizeof(Vector3);
+	static void _write_compact_contact_sample(uint8_t *p_output, ObjectID p_collider, const Vector3 &p_normal, const Vector3 &p_impulse);
 
 public:
 	virtual Vector3 get_total_gravity() const = 0;
@@ -90,6 +92,7 @@ public:
 	virtual uint32_t get_collision_mask() const = 0;
 
 	virtual int get_contact_count() const = 0;
+	virtual PackedByteArray get_contact_samples_compact() const;
 
 	virtual Vector3 get_contact_local_position(int p_contact_idx) const = 0;
 	virtual Vector3 get_contact_local_normal(int p_contact_idx) const = 0;

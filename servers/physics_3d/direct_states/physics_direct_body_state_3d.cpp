@@ -64,6 +64,26 @@ Object *PhysicsDirectBodyState3D::get_contact_collider_object(int p_contact_idx)
 	return obj;
 }
 
+void PhysicsDirectBodyState3D::_write_compact_contact_sample(uint8_t *p_output, ObjectID p_collider, const Vector3 &p_normal, const Vector3 &p_impulse) {
+	// Same-process layout shared with the managed contact reader.
+	static_assert(sizeof(Vector3) == 3 * sizeof(real_t));
+	const uint64_t collider_id = uint64_t(p_collider);
+	memcpy(p_output, &collider_id, sizeof(collider_id));
+	memcpy(p_output + sizeof(collider_id), &p_normal, sizeof(Vector3));
+	memcpy(p_output + sizeof(collider_id) + sizeof(Vector3), &p_impulse, sizeof(Vector3));
+}
+
+PackedByteArray PhysicsDirectBodyState3D::get_contact_samples_compact() const {
+	const int count = get_contact_count();
+	PackedByteArray bytes;
+	ERR_FAIL_COND_V(bytes.resize_uninitialized(int64_t(count) * COMPACT_CONTACT_SAMPLE_BYTES) != OK, PackedByteArray());
+	uint8_t *output = bytes.ptrw();
+	for (int index = 0; index < count; ++index, output += COMPACT_CONTACT_SAMPLE_BYTES) {
+		_write_compact_contact_sample(output, get_contact_collider_id(index), get_contact_local_normal(index), get_contact_impulse(index));
+	}
+	return bytes;
+}
+
 void PhysicsDirectBodyState3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_total_gravity"), &PhysicsDirectBodyState3D::get_total_gravity);
 	ClassDB::bind_method(D_METHOD("get_total_linear_damp"), &PhysicsDirectBodyState3D::get_total_linear_damp);
@@ -116,6 +136,7 @@ void PhysicsDirectBodyState3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_collision_mask"), &PhysicsDirectBodyState3D::get_collision_mask);
 
 	ClassDB::bind_method(D_METHOD("get_contact_count"), &PhysicsDirectBodyState3D::get_contact_count);
+	ClassDB::bind_method(D_METHOD("get_contact_samples_compact"), &PhysicsDirectBodyState3D::get_contact_samples_compact);
 
 	ClassDB::bind_method(D_METHOD("get_contact_local_position", "contact_idx"), &PhysicsDirectBodyState3D::get_contact_local_position);
 	ClassDB::bind_method(D_METHOD("get_contact_local_normal", "contact_idx"), &PhysicsDirectBodyState3D::get_contact_local_normal);
