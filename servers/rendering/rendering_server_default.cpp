@@ -35,6 +35,7 @@
 #include "core/profiling/execution_detail_profile.h"
 #include "servers/display/display_server.h"
 #include "servers/rendering/renderer_canvas_cull.h"
+#include "servers/rendering/renderer_interpolation.h"
 #include "servers/rendering/renderer_scene_cull.h"
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server_globals.h"
@@ -77,10 +78,12 @@ void RenderingServerDefault::request_frame_drawn_callback(const Callable &p_call
 	frame_drawn_callbacks.push_back(p_callable);
 }
 
-void RenderingServerDefault::_draw(bool p_swap_buffers, double frame_step, uint64_t p_submission_id) {
+void RenderingServerDefault::_draw(bool p_swap_buffers, double frame_step, uint64_t p_submission_id, double p_interpolation_fraction) {
+	const RendererInterpolationFrame interpolation_frame(create_thread ? &p_interpolation_fraction : nullptr);
 #ifdef GODOT_USE_PERFETTO
 	GodotProfileRenderSubmission submission(p_submission_id);
-	TRACE_EVENT("godot_render", "RenderingServerDefault::draw", "render_submission_id", p_submission_id, "present_requested", p_swap_buffers);
+	TRACE_EVENT("godot_render", "RenderingServerDefault::draw", "render_submission_id", p_submission_id,
+			"present_requested", p_swap_buffers, "interpolation_fraction", RendererInterpolationFrame::get_fraction());
 	const bool capture_render_gpu = RD::get_singleton() != nullptr && TRACE_EVENT_CATEGORY_ENABLED("godot_gpu");
 #else
 	(void)p_submission_id;
@@ -450,9 +453,17 @@ void RenderingServerDefault::_thread_loop() {
 
 /* INTERPOLATION */
 
-void RenderingServerDefault::set_physics_interpolation_enabled(bool p_enabled) {
+void RenderingServerDefault::_set_physics_interpolation_enabled(bool p_enabled) {
 	RSG::canvas->set_physics_interpolation_enabled(p_enabled);
 	RSG::scene->set_physics_interpolation_enabled(p_enabled);
+}
+
+void RenderingServerDefault::set_physics_interpolation_enabled(bool p_enabled) {
+	if (create_thread) {
+		command_queue.push(this, &RenderingServerDefault::_set_physics_interpolation_enabled, p_enabled);
+	} else {
+		_set_physics_interpolation_enabled(p_enabled);
+	}
 }
 
 /* EVENT QUEUING */
@@ -479,19 +490,36 @@ void RenderingServerDefault::draw(bool p_present, double frame_step) {
 	const uint64_t submission_id = 0;
 #endif
 	if (create_thread) {
-		command_queue.push(this, &RenderingServerDefault::_draw, p_present, frame_step, submission_id);
+		command_queue.push(this, &RenderingServerDefault::_draw, p_present, frame_step, submission_id, Engine::get_singleton()->get_physics_interpolation_fraction());
 	} else {
-		_draw(p_present, frame_step, submission_id);
+		_draw(p_present, frame_step, submission_id, 0.0);
 	}
 }
 
-void RenderingServerDefault::tick() {
+void RenderingServerDefault::_tick() {
 	RSG::canvas->tick();
 	RSG::scene->tick();
 }
 
-void RenderingServerDefault::pre_draw(bool p_will_draw) {
+void RenderingServerDefault::tick() {
+	if (create_thread) {
+		command_queue.push(this, &RenderingServerDefault::_tick);
+	} else {
+		_tick();
+	}
+}
+
+void RenderingServerDefault::_pre_draw(bool p_will_draw, double p_interpolation_fraction) {
+	const RendererInterpolationFrame interpolation_frame(&p_interpolation_fraction);
 	RSG::scene->pre_draw(p_will_draw);
+}
+
+void RenderingServerDefault::pre_draw(bool p_will_draw) {
+	if (create_thread) {
+		command_queue.push(this, &RenderingServerDefault::_pre_draw, p_will_draw, Engine::get_singleton()->get_physics_interpolation_fraction());
+	} else {
+		RSG::scene->pre_draw(p_will_draw);
+	}
 }
 
 void RenderingServerDefault::_call_on_render_thread(const Callable &p_callable) {

@@ -30,13 +30,13 @@
 
 #include "renderer_canvas_render_rd.h"
 
-#include "core/config/engine.h"
 #include "core/config/project_settings.h"
 #include "core/math/geometry_2d.h"
 #include "core/math/math_defs.h"
 #include "core/math/math_funcs.h"
 #include "core/math/transform_interpolator.h"
 #include "core/templates/fixed_vector.h"
+#include "servers/rendering/renderer_interpolation.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_storage.h"
@@ -607,7 +607,7 @@ void RendererCanvasRenderRD::canvas_render_items(RID p_to_render_target, Item *p
 			if (!RSG::canvas->_interpolation_data.interpolation_enabled || !l->interpolated || !l->on_interpolate_transform_list) {
 				final_xform = l->xform_curr;
 			} else {
-				real_t f = Engine::get_singleton()->get_physics_interpolation_fraction();
+				real_t f = RendererInterpolationFrame::get_fraction();
 				TransformInterpolator::interpolate_transform_2d(l->xform_prev, l->xform_curr, final_xform, f);
 			}
 			// Convert light position to canvas coordinates, as all computation is done in canvas coordinates to avoid precision loss.

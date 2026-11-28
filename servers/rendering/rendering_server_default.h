@@ -88,7 +88,10 @@ class RenderingServerDefault : public RenderingServer {
 	void _thread_exit();
 	void _thread_loop();
 
-	void _draw(bool p_swap_buffers, double frame_step, uint64_t p_submission_id);
+	void _draw(bool p_swap_buffers, double frame_step, uint64_t p_submission_id, double p_interpolation_fraction);
+	void _set_physics_interpolation_enabled(bool p_enabled);
+	void _tick();
+	void _pre_draw(bool p_will_draw, double p_interpolation_fraction);
 	void _run_post_draw_steps();
 	void _init();
 	void _finish();
@@ -765,6 +768,7 @@ public:
 	FUNC2(viewport_set_anisotropic_filtering_level, RID, RSE::ViewportAnisotropicFiltering)
 
 	FUNC2(viewport_set_update_mode, RID, RSE::ViewportUpdateMode)
+	FUNC3(viewport_request_update_once, RID, int64_t, const Callable &)
 	FUNC1RC(RSE::ViewportUpdateMode, viewport_get_update_mode, RID)
 
 	FUNC1RC(RID, viewport_get_render_target, RID)

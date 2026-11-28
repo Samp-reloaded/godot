@@ -33,12 +33,14 @@
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
 #include "core/math/transform_interpolator.h"
+#include "core/object/message_queue.h"
 #include "core/object/worker_thread_pool.h"
 #include "core/os/os.h"
 #include "core/profiling/profiling.h"
 #include "servers/display/display_server.h"
 #include "servers/rendering/renderer_canvas_cull.h"
 #include "servers/rendering/renderer_compositor.h"
+#include "servers/rendering/renderer_interpolation.h"
 #include "servers/rendering/renderer_scene_occlusion_cull.h"
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_method.h"
@@ -453,7 +455,7 @@ void RendererViewport::_draw_viewport(Viewport *p_viewport) {
 					if (!RSG::canvas->_interpolation_data.interpolation_enabled || !F->interpolated) {
 						F->xform_cache = xf * F->xform_curr;
 					} else {
-						real_t f = Engine::get_singleton()->get_physics_interpolation_fraction();
+						real_t f = RendererInterpolationFrame::get_fraction();
 						TransformInterpolator::interpolate_transform_2d(F->xform_prev, F->xform_curr, F->xform_cache, f);
 						F->xform_cache = xf * F->xform_cache;
 					}
@@ -499,7 +501,7 @@ void RendererViewport::_draw_viewport(Viewport *p_viewport) {
 					if (!RSG::canvas->_interpolation_data.interpolation_enabled || !cl->interpolated) {
 						cl->xform_cache = xf * cl->xform_curr;
 					} else {
-						real_t f = Engine::get_singleton()->get_physics_interpolation_fraction();
+						real_t f = RendererInterpolationFrame::get_fraction();
 						TransformInterpolator::interpolate_transform_2d(cl->xform_prev, cl->xform_curr, cl->xform_cache, f);
 						cl->xform_cache = xf * cl->xform_cache;
 					}
@@ -535,7 +537,7 @@ void RendererViewport::_draw_viewport(Viewport *p_viewport) {
 					if (!RSG::canvas->_interpolation_data.interpolation_enabled || !cl->interpolated) {
 						cl->xform_cache = xf * cl->xform_curr;
 					} else {
-						real_t f = Engine::get_singleton()->get_physics_interpolation_fraction();
+						real_t f = RendererInterpolationFrame::get_fraction();
 						TransformInterpolator::interpolate_transform_2d(cl->xform_prev, cl->xform_curr, cl->xform_cache, f);
 						cl->xform_cache = xf * cl->xform_cache;
 					}
@@ -576,7 +578,7 @@ void RendererViewport::_draw_viewport(Viewport *p_viewport) {
 					if (!RSG::canvas->_interpolation_data.interpolation_enabled || !F->interpolated) {
 						F->xform_cache = xf * F->xform_curr;
 					} else {
-						real_t f = Engine::get_singleton()->get_physics_interpolation_fraction();
+						real_t f = RendererInterpolationFrame::get_fraction();
 						TransformInterpolator::interpolate_transform_2d(F->xform_prev, F->xform_curr, F->xform_cache, f);
 						F->xform_cache = xf * F->xform_cache;
 					}
@@ -662,7 +664,7 @@ void RendererViewport::_draw_viewport(Viewport *p_viewport) {
 						if (!RSG::canvas->_interpolation_data.interpolation_enabled || !F->interpolated) {
 							F->xform_cache = xf * F->xform_curr;
 						} else {
-							real_t f = Engine::get_singleton()->get_physics_interpolation_fraction();
+							real_t f = RendererInterpolationFrame::get_fraction();
 							TransformInterpolator::interpolate_transform_2d(F->xform_prev, F->xform_curr, F->xform_cache, f);
 							F->xform_cache = xf * F->xform_cache;
 						}
@@ -777,6 +779,14 @@ void RendererViewport::_draw_viewport(Viewport *p_viewport) {
 		String rt_id = "vp_end_" + itos(p_viewport->self.get_id());
 		RSG::utilities->capture_timestamp(rt_id);
 		timestamp_vp_map[rt_id] = p_viewport->self;
+	}
+
+	if (!p_viewport->tracked_update_once.completion.is_null()) {
+		p_viewport->update_mode = RSE::VIEWPORT_UPDATE_DISABLED;
+		const int *visible_info = p_viewport->render_info.info[RSE::VIEWPORT_RENDER_INFO_TYPE_VISIBLE];
+		MessageQueue::get_main_singleton()->push_callable(p_viewport->tracked_update_once.completion, p_viewport->self, p_viewport->tracked_update_once.token, int64_t(draw_viewports_pass),
+				visible_info[RSE::VIEWPORT_RENDER_INFO_DRAW_CALLS_IN_FRAME], visible_info[RSE::VIEWPORT_RENDER_INFO_OBJECTS_IN_FRAME]);
+		p_viewport->tracked_update_once = {};
 	}
 }
 
@@ -982,7 +992,8 @@ void RendererViewport::draw_viewports(bool p_swap_buffers) {
 			}
 		}
 
-		if (vp->update_mode == RSE::VIEWPORT_UPDATE_ONCE) {
+		// An XR interface can skip a visible viewport. A tracked request waits for an actual draw.
+		if (vp->update_mode == RSE::VIEWPORT_UPDATE_ONCE && vp->tracked_update_once.completion.is_null()) {
 			vp->update_mode = RSE::VIEWPORT_UPDATE_DISABLED;
 		}
 
@@ -1164,6 +1175,10 @@ void RendererViewport::viewport_set_active(RID p_viewport, bool p_active) {
 		active_viewports.push_back(viewport);
 	} else {
 		active_viewports.erase(viewport);
+		if (!viewport->tracked_update_once.completion.is_null()) {
+			viewport->tracked_update_once = {};
+			viewport->update_mode = RSE::VIEWPORT_UPDATE_DISABLED;
+		}
 	}
 
 	sorted_active_viewports_dirty = true;
@@ -1237,7 +1252,17 @@ void RendererViewport::viewport_set_update_mode(RID p_viewport, RSE::ViewportUpd
 	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
 	ERR_FAIL_NULL(viewport);
 
+	viewport->tracked_update_once = {};
 	viewport->update_mode = p_mode;
+}
+
+void RendererViewport::viewport_request_update_once(RID p_viewport, int64_t p_request_token, const Callable &p_completion) {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL(viewport);
+	ERR_FAIL_COND_MSG(p_completion.is_null(), "A tracked viewport update requires a completion callback.");
+
+	viewport->tracked_update_once = { p_request_token, p_completion };
+	viewport->update_mode = RSE::VIEWPORT_UPDATE_ONCE;
 }
 
 RSE::ViewportUpdateMode RendererViewport::viewport_get_update_mode(RID p_viewport) const {

@@ -4230,6 +4230,16 @@
 				Detaches a viewport from a canvas.
 			</description>
 		</method>
+		<method name="viewport_request_update_once">
+			<return type="void" />
+			<param index="0" name="viewport" type="RID" />
+			<param index="1" name="request_token" type="int" />
+			<param index="2" name="completion" type="Callable" />
+			<description>
+				Schedules one update of an active [param viewport] and then disables updates. On completion of the viewport draw, the rendering server defers [param completion] to the main thread. The callback receives the viewport RID, [param request_token], the render pass number, and the visible draw-call and object counts from that pass. The draw can still be in flight on the GPU.
+				A new request replaces a pending request for the same viewport. Setting its update mode explicitly or deactivating it cancels a pending request before the draw. Callers can use [param request_token] to discard a callback that was already queued before cancellation.
+			</description>
+		</method>
 		<method name="viewport_set_active">
 			<return type="void" />
 			<param index="0" name="viewport" type="RID" />
