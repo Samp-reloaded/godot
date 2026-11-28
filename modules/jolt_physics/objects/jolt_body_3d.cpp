@@ -132,8 +132,6 @@ void JoltBody3D::_add_to_space() {
 }
 
 void JoltBody3D::_enqueue_call_queries() {
-	// This method will be called from the body activation listener on multiple threads during the simulation step.
-
 	if (space != nullptr) {
 		space->enqueue_call_queries(&call_queries_element);
 	}
@@ -271,8 +269,8 @@ JPH::MassProperties JoltBody3D::_calculate_mass_properties() const {
 void JoltBody3D::_on_wake_up() {
 	// This method will be called from the body activation listener on multiple threads during the simulation step.
 
-	if (_should_call_queries()) {
-		_enqueue_call_queries();
+	if (space != nullptr && _should_call_queries()) {
+		space->enqueue_call_queries_from_activation(&call_queries_element);
 	}
 }
 
@@ -695,7 +693,7 @@ void JoltBody3D::set_is_sleeping(bool p_enabled) {
 	if (!in_space()) {
 		sleep_initially = p_enabled;
 	} else {
-		space->set_is_object_sleeping(jolt_body->GetID(), p_enabled);
+		space->set_is_object_sleeping(*jolt_body, p_enabled);
 	}
 }
 

@@ -6180,70 +6180,52 @@ void RenderingDevice::draw_list_draw(DrawListID p_list, bool p_use_indices, uint
 		}
 	}
 #endif
-	thread_local LocalVector<RDD::UniformSetID> valid_descriptor_ids;
-	valid_descriptor_ids.clear();
-	valid_descriptor_ids.resize(draw_list.state.set_count);
+	thread_local RDD::UniformSetID valid_descriptor_ids[MAX_UNIFORM_SETS];
 	uint32_t valid_set_count = 0;
 	uint32_t first_set_index = 0;
-	uint32_t last_set_index = 0;
-	bool found_first_set = false;
 
-	for (uint32_t i = 0; i < draw_list.state.set_count; i++) {
-		if (draw_list.state.sets[i].pipeline_expected_format == 0) {
-			continue; // Nothing expected by this pipeline.
-		}
-
-		if (!draw_list.state.sets[i].bound && !found_first_set) {
-			first_set_index = i;
-			found_first_set = true;
-		}
-		// Prepare descriptor sets if the API doesn't use pipeline barriers.
-		if (!driver->api_trait_get(RDD::API_TRAIT_HONORS_PIPELINE_BARRIERS)) {
-			draw_graph.add_draw_list_uniform_set_prepare_for_use(draw_list.state.pipeline_shader_driver_id, draw_list.state.sets[i].uniform_set_driver_id, i);
-		}
-	}
-
-	// Bind descriptor sets.
-	for (uint32_t i = first_set_index; i < draw_list.state.set_count; i++) {
-		if (draw_list.state.sets[i].pipeline_expected_format == 0) {
-			continue; // Nothing expected by this pipeline.
-		}
-
-		if (!draw_list.state.sets[i].bound) {
-			// Batch contiguous descriptor sets in a single call.
-			if (descriptor_set_batching) {
-				// All good, see if this requires re-binding.
-				if (i - last_set_index > 1) {
-					// If the descriptor sets are not contiguous, bind the previous ones and start a new batch.
-					draw_graph.add_draw_list_bind_uniform_sets(draw_list.state.pipeline_shader_driver_id, valid_descriptor_ids, first_set_index, valid_set_count);
-
-					first_set_index = i;
-					valid_set_count = 1;
-					valid_descriptor_ids[0] = draw_list.state.sets[i].uniform_set_driver_id;
-				} else {
-					// Otherwise, keep storing in the current batch.
-					valid_descriptor_ids[valid_set_count] = draw_list.state.sets[i].uniform_set_driver_id;
-					valid_set_count++;
-				}
-
-				UniformSet *uniform_set = uniform_set_owner.get_or_null(draw_list.state.sets[i].uniform_set);
-				ERR_FAIL_NULL(uniform_set);
-				_uniform_set_update_shared(uniform_set);
-				_uniform_set_update_clears(uniform_set);
-
-				draw_graph.add_draw_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
-				draw_list.state.sets[i].bound = true;
-
-				last_set_index = i;
-			} else {
-				draw_graph.add_draw_list_bind_uniform_set(draw_list.state.pipeline_shader_driver_id, draw_list.state.sets[i].uniform_set_driver_id, i);
+	// Prepare all required sets before binding when the API doesn't use pipeline barriers.
+	if (!driver->api_trait_get(RDD::API_TRAIT_HONORS_PIPELINE_BARRIERS)) {
+		for (uint32_t i = 0; i < draw_list.state.set_count; i++) {
+			const DrawList::SetState &set = draw_list.state.sets[i];
+			if (set.pipeline_expected_format != 0) {
+				draw_graph.add_draw_list_uniform_set_prepare_for_use(draw_list.state.pipeline_shader_driver_id, set.uniform_set_driver_id, i);
 			}
 		}
 	}
 
+	for (uint32_t i = 0; i < draw_list.state.set_count; i++) {
+		DrawList::SetState &set = draw_list.state.sets[i];
+		if (set.pipeline_expected_format == 0 || set.bound) {
+			continue;
+		}
+
+		if (!descriptor_set_batching) {
+			draw_graph.add_draw_list_bind_uniform_set(draw_list.state.pipeline_shader_driver_id, set.uniform_set_driver_id, i);
+			continue;
+		}
+		// A gap ends the current range. The first changed set starts a range without emitting a bind.
+		if (valid_set_count > 0 && i != first_set_index + valid_set_count) {
+			draw_graph.add_draw_list_bind_uniform_sets(draw_list.state.pipeline_shader_driver_id, VectorView(valid_descriptor_ids, valid_set_count), first_set_index, valid_set_count);
+			valid_set_count = 0;
+		}
+		if (valid_set_count == 0) {
+			first_set_index = i;
+		}
+		valid_descriptor_ids[valid_set_count++] = set.uniform_set_driver_id;
+
+		UniformSet *uniform_set = uniform_set_owner.get_or_null(set.uniform_set);
+		ERR_FAIL_NULL(uniform_set);
+		_uniform_set_update_shared(uniform_set);
+		_uniform_set_update_clears(uniform_set);
+
+		draw_graph.add_draw_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
+		set.bound = true;
+	}
+
 	// Bind the remaining batch.
-	if (descriptor_set_batching && valid_set_count > 0) {
-		draw_graph.add_draw_list_bind_uniform_sets(draw_list.state.pipeline_shader_driver_id, valid_descriptor_ids, first_set_index, valid_set_count);
+	if (valid_set_count > 0) {
+		draw_graph.add_draw_list_bind_uniform_sets(draw_list.state.pipeline_shader_driver_id, VectorView(valid_descriptor_ids, valid_set_count), first_set_index, valid_set_count);
 	}
 
 	if (p_use_indices) {
@@ -7002,6 +6984,7 @@ void RenderingDevice::compute_list_dispatch(ComputeListID p_list, uint32_t p_x_g
 	valid_descriptor_ids.clear();
 	valid_descriptor_ids.resize(compute_list.state.set_count);
 
+	const bool prepare_descriptor_sets = !driver->api_trait_get(RDD::API_TRAIT_HONORS_PIPELINE_BARRIERS);
 	uint32_t valid_set_count = 0;
 	uint32_t first_set_index = 0;
 	uint32_t last_set_index = 0;
@@ -7018,7 +7001,7 @@ void RenderingDevice::compute_list_dispatch(ComputeListID p_list, uint32_t p_x_g
 			found_first_set = true;
 		}
 		// Prepare descriptor sets if the API doesn't use pipeline barriers.
-		if (!driver->api_trait_get(RDD::API_TRAIT_HONORS_PIPELINE_BARRIERS)) {
+		if (prepare_descriptor_sets) {
 			draw_graph.add_compute_list_uniform_set_prepare_for_use(compute_list.state.pipeline_shader_driver_id, compute_list.state.sets[i].uniform_set_driver_id, i);
 		}
 	}
@@ -7035,7 +7018,9 @@ void RenderingDevice::compute_list_dispatch(ComputeListID p_list, uint32_t p_x_g
 				// All good, see if this requires re-binding.
 				if (i - last_set_index > 1) {
 					// If the descriptor sets are not contiguous, bind the previous ones and start a new batch.
-					draw_graph.add_compute_list_bind_uniform_sets(compute_list.state.pipeline_shader_driver_id, valid_descriptor_ids, first_set_index, valid_set_count);
+					if (valid_set_count > 0) {
+						draw_graph.add_compute_list_bind_uniform_sets(compute_list.state.pipeline_shader_driver_id, valid_descriptor_ids, first_set_index, valid_set_count);
+					}
 
 					first_set_index = i;
 					valid_set_count = 1;
@@ -7142,6 +7127,7 @@ void RenderingDevice::compute_list_dispatch_indirect(ComputeListID p_list, RID p
 	valid_descriptor_ids.clear();
 	valid_descriptor_ids.resize(compute_list.state.set_count);
 
+	const bool prepare_descriptor_sets = !driver->api_trait_get(RDD::API_TRAIT_HONORS_PIPELINE_BARRIERS);
 	uint32_t valid_set_count = 0;
 	uint32_t first_set_index = 0;
 	uint32_t last_set_index = 0;
@@ -7159,7 +7145,7 @@ void RenderingDevice::compute_list_dispatch_indirect(ComputeListID p_list, RID p
 		}
 
 		// Prepare descriptor sets if the API doesn't use pipeline barriers.
-		if (!driver->api_trait_get(RDD::API_TRAIT_HONORS_PIPELINE_BARRIERS)) {
+		if (prepare_descriptor_sets) {
 			draw_graph.add_compute_list_uniform_set_prepare_for_use(compute_list.state.pipeline_shader_driver_id, compute_list.state.sets[i].uniform_set_driver_id, i);
 		}
 	}
@@ -7174,7 +7160,9 @@ void RenderingDevice::compute_list_dispatch_indirect(ComputeListID p_list, RID p
 			// All good, see if this requires re-binding.
 			if (i - last_set_index > 1) {
 				// If the descriptor sets are not contiguous, bind the previous ones and start a new batch.
-				draw_graph.add_compute_list_bind_uniform_sets(compute_list.state.pipeline_shader_driver_id, valid_descriptor_ids, first_set_index, valid_set_count);
+				if (valid_set_count > 0) {
+					draw_graph.add_compute_list_bind_uniform_sets(compute_list.state.pipeline_shader_driver_id, valid_descriptor_ids, first_set_index, valid_set_count);
+				}
 
 				first_set_index = i;
 				valid_set_count = 1;

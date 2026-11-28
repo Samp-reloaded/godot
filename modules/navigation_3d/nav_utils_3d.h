@@ -95,6 +95,14 @@ struct Connection {
 	Vector3 pathway_end;
 };
 
+struct PathSearchConnection {
+	const Polygon *polygon;
+	uint32_t polygon_id;
+	int edge;
+	Vector3 pathway_start;
+	Vector3 pathway_end;
+};
+
 struct Polygon {
 	uint32_t id = UINT32_MAX;
 

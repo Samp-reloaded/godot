@@ -56,6 +56,7 @@ struct NavMapIterationBuild3D {
 
 	HashMap<Nav3D::EdgeKey, Nav3D::EdgeConnectionPair, Nav3D::EdgeKey> iter_connection_pairs_map;
 	LocalVector<Nav3D::Connection> iter_free_edges;
+	HashMap<const NavBaseIteration3D *, LocalVector<LocalVector<Nav3D::Connection>>> iter_polygon_external_connections;
 
 	NavMapIteration3D *map_iteration = nullptr;
 
@@ -66,6 +67,7 @@ struct NavMapIterationBuild3D {
 
 		iter_connection_pairs_map.clear();
 		iter_free_edges.clear();
+		iter_polygon_external_connections.clear();
 		polygon_count = 0;
 		free_edge_count = 0;
 
@@ -92,10 +94,12 @@ struct NavMapIteration3D {
 
 	// The edge connections that the map builds on top with the edge connection margin.
 	HashMap<const NavBaseIteration3D *, LocalVector<Nav3D::Connection>> external_region_connections;
-	HashMap<const NavBaseIteration3D *, LocalVector<LocalVector<Nav3D::Connection>>> navbases_polygons_external_connections;
 
 	LocalVector<Nav3D::Polygon> navlink_polygons;
 	AHashMap<const Nav3D::Polygon *, uint32_t> polygon_ids;
+	// Connections in the original search order, with a terminal offset after the last polygon.
+	LocalVector<uint32_t> path_connection_offsets;
+	LocalVector<Nav3D::PathSearchConnection> path_connections;
 
 	HashMap<NavRegion3D *, Ref<NavRegionIteration3D>> region_ptr_to_region_iteration;
 
@@ -109,10 +113,11 @@ struct NavMapIteration3D {
 
 		polygon_index.clear();
 		polygon_ids.clear();
+		path_connection_offsets.clear();
+		path_connections.clear();
 		region_iterations.clear();
 		link_iterations.clear();
 		external_region_connections.clear();
-		navbases_polygons_external_connections.clear();
 		navlink_polygons.clear();
 		region_ptr_to_region_iteration.clear();
 	}

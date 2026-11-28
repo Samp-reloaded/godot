@@ -563,7 +563,7 @@ void JoltSoftBody3D::set_is_sleeping(bool p_enabled) {
 		return;
 	}
 
-	space->set_is_object_sleeping(jolt_body->GetID(), p_enabled);
+	space->set_is_object_sleeping(*jolt_body, p_enabled);
 }
 
 bool JoltSoftBody3D::is_sleep_allowed() const {

@@ -59,7 +59,7 @@ class JoltPhysicsDirectSpaceState3D final : public PhysicsDirectSpaceState3D {
 
 	static void _bind_methods() {}
 
-	bool _cast_ray(const PS3DT::RayParameters &p_parameters, const JPH::NarrowPhaseQuery &p_query, const JoltQueryFilter3D &p_filter, const JPH::RayCastSettings &p_settings, PS3DT::RayResult &r_result);
+	bool _cast_ray(const Vector3 &p_from, const Vector3 &p_to, const JPH::NarrowPhaseQuery &p_query, const JoltQueryFilter3D &p_filter, const JPH::RayCastSettings &p_settings, PS3DT::RayResult &r_result);
 	virtual void _intersect_ray_batch(PhysicsRayQueryParameters3D &p_ray_query, const Vector3 *p_endpoints, int p_ray_count, CompactRayBatchResult &r_result) override;
 
 	bool _cast_motion_impl(const JPH::Shape &p_jolt_shape, const Transform3D &p_transform_com, const Vector3 &p_scale, const Vector3 &p_motion, bool p_use_edge_removal, bool p_ignore_overlaps, const JPH::CollideShapeSettings &p_settings, const JPH::BroadPhaseLayerFilter &p_broad_phase_layer_filter, const JPH::ObjectLayerFilter &p_object_layer_filter, const JPH::BodyFilter &p_body_filter, const JPH::ShapeFilter &p_shape_filter, real_t &r_closest_safe, real_t &r_closest_unsafe) const;

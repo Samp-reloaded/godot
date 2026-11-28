@@ -444,18 +444,20 @@ JPH::Body *JoltSpace3D::add_object(const JoltObject3D &p_object, const JPH::Soft
 	return jolt_body;
 }
 
-void JoltSpace3D::remove_object(const JPH::BodyID &p_jolt_id) {
+void JoltSpace3D::remove_object(const JPH::Body &p_jolt_body) {
 	GodotProfileExecutionZone("godot_jolt_queries", "JoltSpace3D::remove_object");
 	JPH::BodyInterface &body_iface = get_body_iface();
+	const JPH::BodyID id = p_jolt_body.GetID();
 
-	if (!pending_objects_sleeping.erase_unordered(p_jolt_id) && !pending_objects_awake.erase_unordered(p_jolt_id)) {
+	// Published bodies cannot be candidates for pending removal.
+	if (p_jolt_body.IsInBroadPhase() || (!pending_objects_sleeping.erase_unordered(id) && !pending_objects_awake.erase_unordered(id))) {
 		GodotProfileExecutionZone("godot_jolt_queries", "Jolt broadphase/RemoveBody");
-		body_iface.RemoveBody(p_jolt_id);
+		body_iface.RemoveBody(id);
 	}
 
 	{
 		GodotProfileExecutionZone("godot_jolt_queries", "Jolt body/DestroyBody");
-		body_iface.DestroyBody(p_jolt_id);
+		body_iface.DestroyBody(id);
 	}
 
 	// If we're never going to step this space, like in the editor viewport, we need to manually clean up Jolt's broad phase instead, otherwise performance can degrade when doing things like switching scenes.
@@ -480,43 +482,48 @@ void JoltSpace3D::flush_pending_objects() {
 	if (!pending_objects_sleeping.is_empty()) {
 		JPH::BodyInterface::AddState add_state = body_iface.AddBodiesPrepare(pending_objects_sleeping.ptr(), pending_objects_sleeping.size());
 		body_iface.AddBodiesFinalize(pending_objects_sleeping.ptr(), pending_objects_sleeping.size(), add_state, JPH::EActivation::DontActivate);
-		pending_objects_sleeping.reset();
+		pending_objects_sleeping.clear();
 	}
 
 	if (!pending_objects_awake.is_empty()) {
 		JPH::BodyInterface::AddState add_state = body_iface.AddBodiesPrepare(pending_objects_awake.ptr(), pending_objects_awake.size());
 		body_iface.AddBodiesFinalize(pending_objects_awake.ptr(), pending_objects_awake.size(), add_state, JPH::EActivation::Activate);
-		pending_objects_awake.reset();
+		pending_objects_awake.clear();
 	}
 }
 
-void JoltSpace3D::set_is_object_sleeping(const JPH::BodyID &p_jolt_id, bool p_enable) {
+void JoltSpace3D::set_is_object_sleeping(const JPH::Body &p_jolt_body, bool p_enable) {
+	const JPH::BodyID &id = p_jolt_body.GetID();
+	if (!p_jolt_body.IsInBroadPhase()) {
+		LocalVector<JPH::BodyID> &previous = p_enable ? pending_objects_awake : pending_objects_sleeping;
+		LocalVector<JPH::BodyID> &target = p_enable ? pending_objects_sleeping : pending_objects_awake;
+		if (previous.erase_unordered(id)) {
+			target.push_back(id);
+			return;
+		}
+		if (target.has(id)) {
+			return;
+		}
+	}
+
 	if (p_enable) {
-		if (pending_objects_awake.erase_unordered(p_jolt_id)) {
-			pending_objects_sleeping.push_back(p_jolt_id);
-		} else if (pending_objects_sleeping.has(p_jolt_id)) {
-			// Do nothing.
-		} else {
-			get_body_iface().DeactivateBody(p_jolt_id);
-		}
+		get_body_iface().DeactivateBody(id);
 	} else {
-		if (pending_objects_sleeping.erase_unordered(p_jolt_id)) {
-			pending_objects_awake.push_back(p_jolt_id);
-		} else if (pending_objects_awake.has(p_jolt_id)) {
-			// Do nothing.
-		} else {
-			get_body_iface().ActivateBody(p_jolt_id);
-		}
+		// Activation also resets the sleep timer when a body is already awake.
+		get_body_iface().ActivateBody(id);
 	}
 }
 
 void JoltSpace3D::enqueue_call_queries(SelfList<JoltBody3D> *p_body) {
-	// This method will be called from the body activation listener on multiple threads during the simulation step.
-	MutexLock body_call_queries_lock(body_call_queries_mutex);
-
 	if (!p_body->in_list()) {
 		body_call_queries_list.add(p_body);
 	}
+}
+
+void JoltSpace3D::enqueue_call_queries_from_activation(SelfList<JoltBody3D> *p_body) {
+	// Only Jolt's activation listener can enqueue concurrently during Update.
+	MutexLock body_call_queries_lock(body_call_queries_mutex);
+	enqueue_call_queries(p_body);
 }
 
 void JoltSpace3D::enqueue_call_queries(SelfList<JoltArea3D> *p_area) {

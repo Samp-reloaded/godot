@@ -87,7 +87,7 @@ void NavMapBuilder3D::_build_step_gather_region_polygons(NavMapIterationBuild3D 
 	const LocalVector<Ref<NavRegionIteration3D>> &regions = map_iteration->region_iterations;
 	HashMap<const NavBaseIteration3D *, LocalVector<Connection>> &region_external_connections = map_iteration->external_region_connections;
 
-	map_iteration->navbases_polygons_external_connections.clear();
+	auto &polygon_external_connections = r_build.iter_polygon_external_connections;
 
 	// Remove regions connections.
 	region_external_connections.clear();
@@ -99,8 +99,7 @@ void NavMapBuilder3D::_build_step_gather_region_polygons(NavMapIterationBuild3D 
 		polygon_count += polygons_size;
 
 		region_external_connections[region.ptr()] = LocalVector<Connection>();
-		map_iteration->navbases_polygons_external_connections[region.ptr()] = LocalVector<LocalVector<Connection>>();
-		map_iteration->navbases_polygons_external_connections[region.ptr()].resize(polygons_size);
+		polygon_external_connections[region.ptr()].resize(polygons_size);
 	}
 
 	performance_data.pm_polygon_count = polygon_count;
@@ -173,9 +172,7 @@ void NavMapBuilder3D::_build_step_merge_edge_connection_pairs(NavMapIterationBui
 	free_edges.clear();
 	free_edges.reserve(free_edges_count);
 
-	NavMapIteration3D *map_iteration = r_build.map_iteration;
-
-	HashMap<const NavBaseIteration3D *, LocalVector<LocalVector<Nav3D::Connection>>> &navbases_polygons_external_connections = map_iteration->navbases_polygons_external_connections;
+	auto &polygon_external_connections = r_build.iter_polygon_external_connections;
 
 	for (const KeyValue<EdgeKey, EdgeConnectionPair> &pair_it : connection_pairs_map) {
 		const EdgeConnectionPair &pair = pair_it.value;
@@ -184,8 +181,8 @@ void NavMapBuilder3D::_build_step_merge_edge_connection_pairs(NavMapIterationBui
 			const Connection &c1 = pair.connections[0];
 			const Connection &c2 = pair.connections[1];
 
-			navbases_polygons_external_connections[c1.polygon->owner][c1.polygon->id].push_back(c2);
-			navbases_polygons_external_connections[c2.polygon->owner][c2.polygon->id].push_back(c1);
+			polygon_external_connections[c1.polygon->owner][c1.polygon->id].push_back(c2);
+			polygon_external_connections[c2.polygon->owner][c2.polygon->id].push_back(c1);
 			performance_data.pm_edge_connection_count += 1;
 
 		} else {
@@ -207,7 +204,7 @@ void NavMapBuilder3D::_build_step_edge_connection_margin_connections(NavMapItera
 	LocalVector<Connection> &free_edges = r_build.iter_free_edges;
 	HashMap<const NavBaseIteration3D *, LocalVector<Connection>> &region_external_connections = map_iteration->external_region_connections;
 
-	HashMap<const NavBaseIteration3D *, LocalVector<LocalVector<Nav3D::Connection>>> &navbases_polygons_external_connections = map_iteration->navbases_polygons_external_connections;
+	auto &polygon_external_connections = r_build.iter_polygon_external_connections;
 
 	// Find the compatible near edges.
 	//
@@ -273,7 +270,7 @@ void NavMapBuilder3D::_build_step_edge_connection_margin_connections(NavMapItera
 
 			// Add the connection to the region_connection map.
 			region_external_connections[free_edge.polygon->owner].push_back(new_connection);
-			navbases_polygons_external_connections[free_edge.polygon->owner][free_edge.polygon->id].push_back(new_connection);
+			polygon_external_connections[free_edge.polygon->owner][free_edge.polygon->id].push_back(new_connection);
 			performance_data.pm_edge_connection_count += 1;
 		}
 	}
@@ -290,7 +287,7 @@ void NavMapBuilder3D::_build_step_navlink_connections(NavMapIterationBuild3D &r_
 
 	real_t link_connection_radius_sqr = link_connection_radius * link_connection_radius;
 
-	HashMap<const NavBaseIteration3D *, LocalVector<LocalVector<Nav3D::Connection>>> &navbases_polygons_external_connections = map_iteration->navbases_polygons_external_connections;
+	auto &polygon_external_connections = r_build.iter_polygon_external_connections;
 	LocalVector<Nav3D::Polygon> &navlink_polygons = map_iteration->navlink_polygons;
 	navlink_polygons.clear();
 	navlink_polygons.resize(links.size());
@@ -362,6 +359,7 @@ void NavMapBuilder3D::_build_step_navlink_connections(NavMapIterationBuild3D &r_
 			new_polygon.vertices[2] = closest_end_point;
 			new_polygon.vertices[3] = closest_end_point;
 
+			polygon_external_connections[link.ptr()].resize(1);
 			// Setup connections to go forward in the link.
 			{
 				Connection entry_connection;
@@ -369,15 +367,14 @@ void NavMapBuilder3D::_build_step_navlink_connections(NavMapIterationBuild3D &r_
 				entry_connection.edge = -1;
 				entry_connection.pathway_start = new_polygon.vertices[0];
 				entry_connection.pathway_end = new_polygon.vertices[1];
-				navbases_polygons_external_connections[closest_start_polygon->owner][closest_start_polygon->id].push_back(entry_connection);
+				polygon_external_connections[closest_start_polygon->owner][closest_start_polygon->id].push_back(entry_connection);
 
 				Connection exit_connection;
 				exit_connection.polygon = closest_end_polygon;
 				exit_connection.edge = -1;
 				exit_connection.pathway_start = new_polygon.vertices[2];
 				exit_connection.pathway_end = new_polygon.vertices[3];
-				navbases_polygons_external_connections[link.ptr()].push_back(LocalVector<Nav3D::Connection>());
-				navbases_polygons_external_connections[link.ptr()][new_polygon.id].push_back(exit_connection);
+				polygon_external_connections[link.ptr()][new_polygon.id].push_back(exit_connection);
 			}
 
 			// If the link is bi-directional, create connections from the end to the start.
@@ -387,15 +384,14 @@ void NavMapBuilder3D::_build_step_navlink_connections(NavMapIterationBuild3D &r_
 				entry_connection.edge = -1;
 				entry_connection.pathway_start = new_polygon.vertices[2];
 				entry_connection.pathway_end = new_polygon.vertices[3];
-				navbases_polygons_external_connections[closest_end_polygon->owner][closest_end_polygon->id].push_back(entry_connection);
+				polygon_external_connections[closest_end_polygon->owner][closest_end_polygon->id].push_back(entry_connection);
 
 				Connection exit_connection;
 				exit_connection.polygon = closest_start_polygon;
 				exit_connection.edge = -1;
 				exit_connection.pathway_start = new_polygon.vertices[0];
 				exit_connection.pathway_end = new_polygon.vertices[1];
-				navbases_polygons_external_connections[link.ptr()].push_back(LocalVector<Nav3D::Connection>());
-				navbases_polygons_external_connections[link.ptr()][new_polygon.id].push_back(exit_connection);
+				polygon_external_connections[link.ptr()][new_polygon.id].push_back(exit_connection);
 			}
 		}
 	}
@@ -421,6 +417,45 @@ void NavMapBuilder3D::_build_update_map_iteration(NavMapIterationBuild3D &r_buil
 		polygon_ids[&polygon] = polygon_id++;
 	}
 	DEV_ASSERT(polygon_ids.size() == total_polygon_count);
+
+	{
+		GodotProfileExecutionZone("godot_navigation", "NavMapBuilder3D::build_path_adjacency");
+		auto &offsets = map_iteration->path_connection_offsets;
+		auto &connections = map_iteration->path_connections;
+		const auto &external_by_owner = r_build.iter_polygon_external_connections;
+		const auto &published_polygon_ids = polygon_ids;
+		offsets.resize(total_polygon_count + 1);
+		polygon_id = 0;
+		const auto append_connections = [&](const LocalVector<Connection> &p_connections) {
+			for (const Connection &connection : p_connections) {
+				connections.push_back({ connection.polygon, published_polygon_ids[connection.polygon], connection.edge,
+						connection.pathway_start, connection.pathway_end });
+			}
+		};
+		for (const Ref<NavRegionIteration3D> &region : map_iteration->region_iterations) {
+			const auto &internal_connections = region->get_internal_connections();
+			const auto &external_connections = external_by_owner[region.ptr()];
+			for (const Polygon &polygon : region->get_navmesh_polygons()) {
+				DEV_ASSERT(published_polygon_ids[&polygon] == polygon_id);
+				offsets[polygon_id++] = connections.size();
+				// Both the order within each list and the order of the two lists can break A* ties.
+				if (!internal_connections.is_empty()) {
+					append_connections(internal_connections[polygon.id]);
+				}
+				append_connections(external_connections[polygon.id]);
+			}
+		}
+		for (const Polygon &polygon : map_iteration->navlink_polygons) {
+			DEV_ASSERT(published_polygon_ids[&polygon] == polygon_id);
+			offsets[polygon_id++] = connections.size();
+			// Unattached links have an allocated polygon ID but no outgoing edge list.
+			if (const auto *external_connections = external_by_owner.getptr(polygon.owner)) {
+				append_connections((*external_connections)[polygon.id]);
+			}
+		}
+		offsets[total_polygon_count] = connections.size();
+		r_build.iter_polygon_external_connections.clear();
+	}
 
 	map_iteration->path_query_slots_mutex.lock();
 	for (NavMeshQueries3D::PathQuerySlot &p_path_query_slot : map_iteration->path_query_slots) {

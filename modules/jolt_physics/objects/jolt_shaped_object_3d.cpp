@@ -328,15 +328,28 @@ void JoltShapedObject3D::add_shape(JoltShape3D *p_shape, Transform3D p_transform
 	JoltMath::decompose(p_transform, shape_scale);
 
 	shapes.push_back(JoltShapeInstance3D(this, p_shape, p_transform, shape_scale, p_disabled));
+	if (shapes.size() == MIN_INDEXED_SHAPES) {
+		_rebuild_shape_indices();
+	} else if (shapes.size() > MIN_INDEXED_SHAPES) {
+		const int index = shapes.size() - 1;
+		const uint32_t id = shapes[index].get_id();
+		if (!shape_indices.has(id)) {
+			shape_indices.insert_new(id, index);
+		}
+	}
 
 	_shapes_changed();
 }
 
 void JoltShapedObject3D::remove_shape(const JoltShape3D *p_shape) {
+	const uint32_t previous_count = shapes.size();
 	for (int i = shapes.size() - 1; i >= 0; i--) {
 		if (shapes[i].get_shape() == p_shape) {
 			shapes.remove_at(i);
 		}
+	}
+	if (shapes.size() != previous_count && previous_count >= MIN_INDEXED_SHAPES) {
+		_rebuild_shape_indices();
 	}
 
 	_shapes_changed();
@@ -345,6 +358,9 @@ void JoltShapedObject3D::remove_shape(const JoltShape3D *p_shape) {
 void JoltShapedObject3D::remove_shape(int p_index) {
 	ERR_FAIL_INDEX(p_index, (int)shapes.size());
 	shapes.remove_at(p_index);
+	if (!shape_indices.is_empty()) {
+		_rebuild_shape_indices();
+	}
 
 	_shapes_changed();
 }
@@ -357,12 +373,16 @@ JoltShape3D *JoltShapedObject3D::get_shape(int p_index) const {
 void JoltShapedObject3D::set_shape(int p_index, JoltShape3D *p_shape) {
 	ERR_FAIL_INDEX(p_index, (int)shapes.size());
 	shapes[p_index] = JoltShapeInstance3D(this, p_shape);
+	if (!shape_indices.is_empty()) {
+		_rebuild_shape_indices();
+	}
 
 	_shapes_changed();
 }
 
 void JoltShapedObject3D::clear_shapes() {
 	shapes.clear();
+	shape_indices.reset();
 
 	_shapes_changed();
 }
@@ -371,7 +391,26 @@ void JoltShapedObject3D::clear_previous_shape() {
 	previous_jolt_shape = nullptr;
 }
 
+void JoltShapedObject3D::_rebuild_shape_indices() {
+	if (shapes.size() < MIN_INDEXED_SHAPES) {
+		shape_indices.reset();
+		return;
+	}
+
+	shape_indices.clear();
+	shape_indices.reserve(shapes.size());
+	// Reverse iteration preserves the first match even if an instance ID wraps.
+	for (int i = shapes.size() - 1; i >= 0; --i) {
+		shape_indices.insert(shapes[i].get_id(), i);
+	}
+}
+
 int JoltShapedObject3D::find_shape_index(uint32_t p_shape_instance_id) const {
+	if (!shape_indices.is_empty()) {
+		const int *index = shape_indices.getptr(p_shape_instance_id);
+		return index != nullptr ? *index : -1;
+	}
+
 	for (int i = 0; i < (int)shapes.size(); ++i) {
 		if (shapes[i].get_id() == p_shape_instance_id) {
 			return i;

@@ -143,12 +143,13 @@ public:
 
 	JPH::Body *add_object(const JoltObject3D &p_object, const JPH::BodyCreationSettings &p_settings, bool p_sleeping = false);
 	JPH::Body *add_object(const JoltObject3D &p_object, const JPH::SoftBodyCreationSettings &p_settings, bool p_sleeping = false);
-	void remove_object(const JPH::BodyID &p_jolt_id);
+	void remove_object(const JPH::Body &p_jolt_body);
 	void flush_pending_objects();
 
-	void set_is_object_sleeping(const JPH::BodyID &p_jolt_id, bool p_enable);
+	void set_is_object_sleeping(const JPH::Body &p_jolt_body, bool p_enable);
 
 	void enqueue_call_queries(SelfList<JoltBody3D> *p_body);
+	void enqueue_call_queries_from_activation(SelfList<JoltBody3D> *p_body);
 	void enqueue_call_queries(SelfList<JoltArea3D> *p_area);
 	void dequeue_call_queries(SelfList<JoltBody3D> *p_body);
 	void dequeue_call_queries(SelfList<JoltArea3D> *p_area);

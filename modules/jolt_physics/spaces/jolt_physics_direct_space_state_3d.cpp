@@ -471,9 +471,9 @@ JoltPhysicsDirectSpaceState3D::JoltPhysicsDirectSpaceState3D(JoltSpace3D *p_spac
 		space(p_space) {
 }
 
-bool JoltPhysicsDirectSpaceState3D::_cast_ray(const PS3DT::RayParameters &p_parameters, const JPH::NarrowPhaseQuery &p_query, const JoltQueryFilter3D &p_filter, const JPH::RayCastSettings &p_settings, PS3DT::RayResult &r_result) {
-	const JPH::RVec3 from = to_jolt_r(p_parameters.from);
-	const JPH::RVec3 to = to_jolt_r(p_parameters.to);
+bool JoltPhysicsDirectSpaceState3D::_cast_ray(const Vector3 &p_from, const Vector3 &p_to, const JPH::NarrowPhaseQuery &p_query, const JoltQueryFilter3D &p_filter, const JPH::RayCastSettings &p_settings, PS3DT::RayResult &r_result) {
+	const JPH::RVec3 from = to_jolt_r(p_from);
+	const JPH::RVec3 to = to_jolt_r(p_to);
 	const JPH::Vec3 vector = JPH::Vec3(to - from);
 	const JPH::RRayCast ray(from, vector);
 
@@ -496,15 +496,16 @@ bool JoltPhysicsDirectSpaceState3D::_cast_ray(const PS3DT::RayParameters &p_para
 	const JPH::BodyID &body_id = hit.mBodyID;
 	const JPH::SubShapeID &sub_shape_id = hit.mSubShapeID2;
 
-	const JoltObject3D *object = space->try_get_object(body_id);
+	const JPH::Body *body = space->try_get_jolt_body(body_id);
+	const JoltObject3D *object = body != nullptr ? reinterpret_cast<const JoltObject3D *>(body->GetUserData()) : nullptr;
 	ERR_FAIL_NULL_V(object, false);
 
 	const JPH::RVec3 position = ray.GetPointOnRay(hit.mFraction);
 
 	JPH::Vec3 normal = JPH::Vec3::sZero();
 
-	if (!p_parameters.hit_from_inside || hit.mFraction > 0.0f) {
-		normal = object->get_jolt_body()->GetWorldSpaceSurfaceNormal(sub_shape_id, position);
+	if (!p_settings.mTreatConvexAsSolid || hit.mFraction > 0.0f) {
+		normal = body->GetWorldSpaceSurfaceNormal(sub_shape_id, position);
 
 		// If we got a back-face normal we need to flip it.
 		if (normal.Dot(vector) > 0) {
@@ -522,7 +523,7 @@ bool JoltPhysicsDirectSpaceState3D::_cast_ray(const PS3DT::RayParameters &p_para
 		const int shape_index = shaped_object->find_shape_index(sub_shape_id);
 		ERR_FAIL_COND_V(shape_index == -1, false);
 		r_result.shape = shape_index;
-		r_result.face_index = _try_get_face_index(*object->get_jolt_body(), sub_shape_id);
+		r_result.face_index = _try_get_face_index(*body, sub_shape_id);
 	}
 
 	return true;
@@ -541,7 +542,7 @@ bool JoltPhysicsDirectSpaceState3D::intersect_ray(const PS3DT::RayParameters &p_
 
 	space->flush_pending_objects();
 	const JoltQueryFilter3D filter(*this, p_parameters.collision_mask, p_parameters.collide_with_bodies, p_parameters.collide_with_areas, p_parameters.exclude, p_parameters.pick_ray);
-	return _cast_ray(p_parameters, space->get_narrow_phase_query(), filter, get_ray_cast_settings(p_parameters), r_result);
+	return _cast_ray(p_parameters.from, p_parameters.to, space->get_narrow_phase_query(), filter, get_ray_cast_settings(p_parameters), r_result);
 }
 
 void JoltPhysicsDirectSpaceState3D::_intersect_ray_batch(PhysicsRayQueryParameters3D &p_ray_query, const Vector3 *p_endpoints, int p_ray_count, CompactRayBatchResult &r_result) {
@@ -558,13 +559,14 @@ void JoltPhysicsDirectSpaceState3D::_intersect_ray_batch(PhysicsRayQueryParamete
 	const JPH::RayCastSettings settings = get_ray_cast_settings(parameters);
 	for (int i = 0; i < p_ray_count; ++i) {
 		GodotProfileZone("Jolt/intersect_ray");
-		p_ray_query.set_from(p_endpoints[i * 2]);
-		p_ray_query.set_to(p_endpoints[i * 2 + 1]);
 		PS3DT::RayResult hit;
-		if (_cast_ray(parameters, query, filter, settings, hit)) {
+		if (_cast_ray(p_endpoints[i * 2], p_endpoints[i * 2 + 1], query, filter, settings, hit)) {
 			r_result.add_hit(i, hit);
 		}
 	}
+	// Match the base implementation's final endpoints without rewriting a shared query for every ray.
+	p_ray_query.set_from(p_endpoints[(p_ray_count - 1) * 2]);
+	p_ray_query.set_to(p_endpoints[p_ray_count * 2 - 1]);
 }
 
 int JoltPhysicsDirectSpaceState3D::intersect_point(const PS3DT::PointParameters &p_parameters, PS3DT::ShapeResult *r_results, int p_result_max) {

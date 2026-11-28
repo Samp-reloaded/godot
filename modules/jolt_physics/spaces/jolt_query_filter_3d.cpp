@@ -83,6 +83,10 @@ bool JoltQueryFilter3D::ShouldCollide(const JPH::BodyID &p_body_id) const {
 
 bool JoltQueryFilter3D::ShouldCollideLocked(const JPH::Body &p_body) const {
 	GodotProfileExecutionDetail(GodotExecutionDetailKind::QUERY, "JoltQueryFilter3D::BodyLocked", CharString());
-	JoltObject3D *object = reinterpret_cast<JoltObject3D *>(p_body.GetUserData());
+	if (!picking && excluded.is_empty()) {
+		return true;
+	}
+
+	const JoltObject3D *object = reinterpret_cast<const JoltObject3D *>(p_body.GetUserData());
 	return (!picking || object->is_pickable()) && !excluded.has(object->get_rid());
 }

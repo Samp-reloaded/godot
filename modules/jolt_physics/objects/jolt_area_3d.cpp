@@ -243,7 +243,7 @@ void JoltArea3D::_update_sleeping() {
 		return;
 	}
 
-	space->set_is_object_sleeping(jolt_body->GetID(), _should_sleep());
+	space->set_is_object_sleeping(*jolt_body, _should_sleep());
 }
 
 void JoltArea3D::_update_group_filter() {

@@ -32,6 +32,7 @@
 
 #include "jolt_object_3d.h"
 
+#include "core/templates/a_hash_map.h"
 #include "core/templates/local_vector.h"
 #include "core/templates/self_list.h"
 
@@ -42,6 +43,12 @@
 
 class JoltShapedObject3D : public JoltObject3D {
 	friend class JoltShape3D;
+
+	static constexpr uint32_t MIN_INDEXED_SHAPES = 16;
+
+	// IDs identify shape instances across edits. The values are their current Godot indices.
+	AHashMap<uint32_t, int> shape_indices;
+	void _rebuild_shape_indices();
 
 protected:
 	SelfList<JoltShapedObject3D> shapes_changed_element;

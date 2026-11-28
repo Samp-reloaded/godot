@@ -992,15 +992,32 @@ TEST_SUITE("[Navigation3D]") {
 		const RID link = navigation_server->link_create();
 		navigation_server->link_set_start_position(link, Vector3(4.5, 0, 0.5));
 		navigation_server->link_set_end_position(link, Vector3(8.5, 0, 0.5));
+		navigation_server->link_set_bidirectional(link, false);
 		navigation_server->link_set_map(link, map);
+		const RID unattached_link = navigation_server->link_create();
+		navigation_server->link_set_start_position(unattached_link, Vector3(20, 0, 0.5));
+		navigation_server->link_set_end_position(unattached_link, Vector3(22, 0, 0.5));
+		navigation_server->link_set_map(unattached_link, map);
 		navigation_server->physics_process(0.0);
 		parameters->set_path_postprocessing(NavigationPathQueryParameters3D::PATH_POSTPROCESSING_NONE);
 		check_endpoints(query(0.5, 8.5, 0), 0.5, 8.5);
 		CHECK(result->get_path_rids().has(link));
+		check_endpoints(query(8.5, 0.5, 0), 8.5, 8.0);
+		CHECK_FALSE(result->get_path_rids().has(link));
 		check_endpoints(query(2.5, 1.5, 0), 2.5, 1.5);
 		CHECK_FALSE(result->get_path_rids().has(link));
 
+		navigation_server->link_set_bidirectional(link, true);
+		navigation_server->physics_process(0.0);
+		check_endpoints(query(8.5, 0.5, 0), 8.5, 0.5);
+		CHECK(result->get_path_rids().has(link));
+
 		navigation_server->free_rid(link);
+		navigation_server->free_rid(unattached_link);
+		navigation_server->physics_process(0.0);
+		check_endpoints(query(0.5, 8.5, 0), 0.5, 5.0);
+		CHECK_FALSE(result->get_path_rids().has(link));
+
 		navigation_server->free_rid(region);
 		navigation_server->free_rid(map);
 		navigation_server->physics_process(0.0);

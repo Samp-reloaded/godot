@@ -39,7 +39,7 @@ void JoltObject3D::_remove_from_space() {
 		return;
 	}
 
-	space->remove_object(jolt_body->GetID());
+	space->remove_object(*jolt_body);
 	jolt_body = nullptr;
 }
 
