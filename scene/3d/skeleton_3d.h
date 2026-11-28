@@ -286,6 +286,10 @@ public:
 	void set_bone_pose_position(int p_bone, const Vector3 &p_position);
 	void set_bone_pose_rotation(int p_bone, const Quaternion &p_rotation);
 	void set_bone_pose_scale(int p_bone, const Vector3 &p_scale);
+#ifndef REAL_T_IS_DOUBLE
+	bool set_bone_poses_trs(const PackedFloat32Array &p_poses);
+	PackedFloat32Array get_bone_poses_trs() const;
+#endif
 
 	void set_bone_skin_scale(int p_bone, const Vector3 &p_skin_scale);
 	Vector3 get_bone_skin_scale(int p_bone) const;

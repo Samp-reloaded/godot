@@ -73,6 +73,22 @@ void write_compact_ray_hit(uint8_t *p_output, const PS3DT::RayResult &p_hit) {
 }
 } // namespace
 
+void PhysicsDirectSpaceState3D::CompactRayBatchResult::add_hit(int p_ray_index, const PS3DT::RayResult &p_hit) {
+	hits |= uint64_t(1) << p_ray_index;
+	write_compact_ray_hit(output + hit_count++ * COMPACT_RAY_HIT_BYTES, p_hit);
+}
+
+void PhysicsDirectSpaceState3D::_intersect_ray_batch(PhysicsRayQueryParameters3D &p_ray_query, const Vector3 *p_endpoints, int p_ray_count, CompactRayBatchResult &r_result) {
+	for (int i = 0; i < p_ray_count; ++i) {
+		p_ray_query.set_from(p_endpoints[i * 2]);
+		p_ray_query.set_to(p_endpoints[i * 2 + 1]);
+		PS3DT::RayResult hit;
+		if (intersect_ray(p_ray_query.get_parameters(), hit)) {
+			r_result.add_hit(i, hit);
+		}
+	}
+}
+
 PackedByteArray PhysicsDirectSpaceState3D::_intersect_ray_compact(RequiredParam<PhysicsRayQueryParameters3D> p_ray_query, const Vector3 &p_from, const Vector3 &p_to) {
 	EXTRACT_PARAM_OR_FAIL_V(ray_query, p_ray_query, PackedByteArray());
 	ray_query->set_from(p_from);
@@ -97,21 +113,11 @@ PackedByteArray PhysicsDirectSpaceState3D::_intersect_ray_batch_compact(Required
 #endif
 	PackedByteArray bytes;
 	ERR_FAIL_COND_V(bytes.resize_uninitialized(sizeof(uint64_t) + p_ray_count * COMPACT_RAY_HIT_BYTES) != OK, PackedByteArray());
-	uint8_t *output = bytes.ptrw() + sizeof(uint64_t);
-	const Vector3 *points = p_endpoints.ptr();
-	uint64_t hits = 0;
-	int hit_count = 0;
-	for (int i = 0; i < p_ray_count; i++) {
-		ray_query->set_from(points[i * 2]);
-		ray_query->set_to(points[i * 2 + 1]);
-		PS3DT::RayResult hit;
-		if (intersect_ray(ray_query->get_parameters(), hit)) {
-			hits |= uint64_t(1) << i;
-			write_compact_ray_hit(output + hit_count++ * COMPACT_RAY_HIT_BYTES, hit);
-		}
-	}
-	memcpy(bytes.ptrw(), &hits, sizeof(hits));
-	ERR_FAIL_COND_V(bytes.resize_uninitialized(sizeof(hits) + hit_count * COMPACT_RAY_HIT_BYTES) != OK, PackedByteArray());
+	uint8_t *output = bytes.ptrw();
+	CompactRayBatchResult result{ output + sizeof(uint64_t) };
+	_intersect_ray_batch(*ray_query.ptr(), p_endpoints.ptr(), p_ray_count, result);
+	memcpy(output, &result.hits, sizeof(result.hits));
+	ERR_FAIL_COND_V(bytes.resize_uninitialized(sizeof(result.hits) + result.hit_count * COMPACT_RAY_HIT_BYTES) != OK, PackedByteArray());
 	return bytes;
 }
 

@@ -952,6 +952,80 @@ void Skeleton3D::set_bone_pose_scale(int p_bone, const Vector3 &p_scale) {
 	}
 }
 
+#ifndef REAL_T_IS_DOUBLE
+static constexpr int BONE_POSE_TRS_COMPONENTS = 10;
+
+bool Skeleton3D::set_bone_poses_trs(const PackedFloat32Array &p_poses) {
+	const uint32_t bone_count = bones.size();
+	if (p_poses.size() != int64_t(bone_count) * BONE_POSE_TRS_COMPONENTS) {
+		return false;
+	}
+	if (bone_count == 0) {
+		return true;
+	}
+
+	const bool in_tree = is_inside_tree();
+#ifdef TOOLS_ENABLED
+	// Editor saves can synchronously notify the skeleton inside a setter.
+	const bool use_component_setters = saving && in_tree;
+#endif
+	const float *pose = p_poses.ptr();
+	for (uint32_t index = 0; index < bone_count; ++index, pose += BONE_POSE_TRS_COMPONENTS) {
+		const Vector3 position(pose[0], pose[1], pose[2]);
+		const Quaternion rotation(pose[3], pose[4], pose[5], pose[6]);
+		const Vector3 scale(pose[7], pose[8], pose[9]);
+#ifdef TOOLS_ENABLED
+		if (use_component_setters) {
+			set_bone_pose_position(index, position);
+			set_bone_pose_rotation(index, rotation);
+			set_bone_pose_scale(index, scale);
+			continue;
+		}
+#endif
+		Bone &bone = bones[index];
+		if (modifier_updating) {
+			bone.make_bone_modified();
+		}
+		bone.pose_position = position;
+		bone.pose_rotation = rotation;
+		bone.pose_scale = scale;
+		bone.pose_cache_dirty = true;
+	}
+#ifdef TOOLS_ENABLED
+	if (use_component_setters) {
+		return true;
+	}
+#endif
+	if (in_tree) {
+		_make_dirty();
+		if (!process_order_dirty) {
+			_make_bone_global_poses_dirty();
+		}
+	}
+	return true;
+}
+
+PackedFloat32Array Skeleton3D::get_bone_poses_trs() const {
+	PackedFloat32Array poses;
+	ERR_FAIL_COND_V(poses.resize_uninitialized(int64_t(bones.size()) * BONE_POSE_TRS_COMPONENTS) != OK, PackedFloat32Array());
+	float *pose = poses.ptrw();
+	for (const Bone &bone : bones) {
+		pose[0] = bone.pose_position.x;
+		pose[1] = bone.pose_position.y;
+		pose[2] = bone.pose_position.z;
+		pose[3] = bone.pose_rotation.x;
+		pose[4] = bone.pose_rotation.y;
+		pose[5] = bone.pose_rotation.z;
+		pose[6] = bone.pose_rotation.w;
+		pose[7] = bone.pose_scale.x;
+		pose[8] = bone.pose_scale.y;
+		pose[9] = bone.pose_scale.z;
+		pose += BONE_POSE_TRS_COMPONENTS;
+	}
+	return poses;
+}
+#endif
+
 Vector3 Skeleton3D::get_bone_pose_position(int p_bone) const {
 	const int bone_size = bones.size();
 	ERR_FAIL_INDEX_V(p_bone, bone_size, Vector3());
@@ -1349,6 +1423,10 @@ void Skeleton3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_bone_pose_position", "bone_idx", "position"), &Skeleton3D::set_bone_pose_position);
 	ClassDB::bind_method(D_METHOD("set_bone_pose_rotation", "bone_idx", "rotation"), &Skeleton3D::set_bone_pose_rotation);
 	ClassDB::bind_method(D_METHOD("set_bone_pose_scale", "bone_idx", "scale"), &Skeleton3D::set_bone_pose_scale);
+#ifndef REAL_T_IS_DOUBLE
+	ClassDB::bind_method(D_METHOD("set_bone_poses_trs", "poses"), &Skeleton3D::set_bone_poses_trs);
+	ClassDB::bind_method(D_METHOD("get_bone_poses_trs"), &Skeleton3D::get_bone_poses_trs);
+#endif
 
 	ClassDB::bind_method(D_METHOD("get_bone_pose_position", "bone_idx"), &Skeleton3D::get_bone_pose_position);
 	ClassDB::bind_method(D_METHOD("get_bone_pose_rotation", "bone_idx"), &Skeleton3D::get_bone_pose_rotation);

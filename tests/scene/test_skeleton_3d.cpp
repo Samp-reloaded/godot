@@ -35,6 +35,8 @@ TEST_FORCE_LINK(test_skeleton_3d)
 #ifndef _3D_DISABLED
 
 #include "scene/3d/skeleton_3d.h"
+#include "scene/main/scene_tree.h"
+#include "scene/main/window.h"
 
 namespace TestSkeleton3D {
 
@@ -74,6 +76,39 @@ TEST_CASE("[Skeleton3D] Test per-bone meta") {
 	skeleton->set_bone_meta(0, "non-existing-key", Variant());
 	memdelete(skeleton);
 }
+
+#ifndef REAL_T_IS_DOUBLE
+TEST_CASE("[SceneTree][Skeleton3D] Batch TRS preserves local poses and invalidates global poses") {
+	Skeleton3D *skeleton = memnew(Skeleton3D);
+	CHECK(skeleton->set_bone_poses_trs(PackedFloat32Array()));
+	CHECK(skeleton->get_bone_poses_trs().is_empty());
+
+	skeleton->add_bone("root");
+	skeleton->add_bone("child");
+	skeleton->set_bone_parent(1, 0);
+	skeleton->set_bone_rest(1, Transform3D(Basis(), Vector3(0, 2, 0)));
+	skeleton->set_bone_enabled(1, false);
+	SceneTree::get_singleton()->get_root()->add_child(skeleton);
+	CHECK(skeleton->get_bone_global_pose(1).origin == Vector3(0, 2, 0));
+
+	PackedFloat32Array pose = {
+		3, 4, 5, 0, 0, 0, 1, 1, 1, 1,
+		8, 9, 10, 0, 0, 0, 2, -2, 3, 4,
+	};
+	CHECK(skeleton->set_bone_poses_trs(pose));
+	CHECK(skeleton->get_bone_poses_trs() == pose);
+	CHECK_FALSE(skeleton->is_bone_enabled(1));
+	CHECK(skeleton->get_bone_global_pose(1).origin == Vector3(3, 6, 5));
+
+	PackedFloat32Array incomplete_pose = pose;
+	incomplete_pose.write[0] = 99;
+	incomplete_pose.resize(incomplete_pose.size() - 1);
+	CHECK_FALSE(skeleton->set_bone_poses_trs(incomplete_pose));
+	CHECK(skeleton->get_bone_poses_trs() == pose);
+
+	memdelete(skeleton);
+}
+#endif
 
 } // namespace TestSkeleton3D
 

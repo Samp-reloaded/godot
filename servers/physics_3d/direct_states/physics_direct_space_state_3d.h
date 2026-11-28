@@ -63,6 +63,15 @@ private:
 	bool _get_rest_info_into(RequiredParam<PhysicsShapeQueryParameters3D> p_shape_query, RequiredParam<PhysicsGetRestInfoResult3D> p_result);
 
 protected:
+	struct CompactRayBatchResult {
+		uint8_t *output;
+		uint64_t hits = 0;
+		int hit_count = 0;
+
+		void add_hit(int p_ray_index, const PS3DT::RayResult &p_hit);
+	};
+
+	virtual void _intersect_ray_batch(PhysicsRayQueryParameters3D &p_ray_query, const Vector3 *p_endpoints, int p_ray_count, CompactRayBatchResult &r_result);
 	static void _bind_methods();
 
 public:
