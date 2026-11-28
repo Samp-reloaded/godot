@@ -60,6 +60,11 @@ Dictionary PhysicsDirectSpaceState3D::_intersect_ray(RequiredParam<PhysicsRayQue
 
 namespace {
 static constexpr int COMPACT_RAY_HIT_BYTES = 2 * sizeof(Vector3) + 2 * sizeof(uint64_t) + 2 * sizeof(int32_t);
+static constexpr int COMPACT_RAY_BATCH_MAX = 64;
+
+static constexpr int compact_ray_batch_bytes(int p_hit_count) {
+	return sizeof(uint64_t) + p_hit_count * COMPACT_RAY_HIT_BYTES;
+}
 
 void write_compact_ray_hit(uint8_t *p_output, const PS3DT::RayResult &p_hit) {
 	// Same-process wire representation. Keep field sizes and ordering in sync with VehicleSuspensionRayHit.
@@ -89,6 +94,13 @@ void PhysicsDirectSpaceState3D::_intersect_ray_batch(PhysicsRayQueryParameters3D
 	}
 }
 
+int PhysicsDirectSpaceState3D::_write_compact_ray_batch(PhysicsRayQueryParameters3D &p_ray_query, const Vector3 *p_endpoints, int p_ray_count, uint8_t *r_output) {
+	CompactRayBatchResult result{ r_output + sizeof(uint64_t) };
+	_intersect_ray_batch(p_ray_query, p_endpoints, p_ray_count, result);
+	memcpy(r_output, &result.hits, sizeof(result.hits));
+	return compact_ray_batch_bytes(result.hit_count);
+}
+
 PackedByteArray PhysicsDirectSpaceState3D::_intersect_ray_compact(RequiredParam<PhysicsRayQueryParameters3D> p_ray_query, const Vector3 &p_from, const Vector3 &p_to) {
 	EXTRACT_PARAM_OR_FAIL_V(ray_query, p_ray_query, PackedByteArray());
 	ray_query->set_from(p_from);
@@ -107,18 +119,34 @@ PackedByteArray PhysicsDirectSpaceState3D::_intersect_ray_compact(RequiredParam<
 
 PackedByteArray PhysicsDirectSpaceState3D::_intersect_ray_batch_compact(RequiredParam<PhysicsRayQueryParameters3D> p_ray_query, const PackedVector3Array &p_endpoints, int p_ray_count) {
 	EXTRACT_PARAM_OR_FAIL_V(ray_query, p_ray_query, PackedByteArray());
-	ERR_FAIL_COND_V(p_ray_count <= 0 || p_ray_count > 64 || p_endpoints.size() < p_ray_count * 2, PackedByteArray());
+	ERR_FAIL_COND_V(p_ray_count <= 0 || p_ray_count > COMPACT_RAY_BATCH_MAX || p_endpoints.size() < p_ray_count * 2, PackedByteArray());
 #ifdef GODOT_USE_PERFETTO
 	TRACE_EVENT("godot_jolt_queries", "PhysicsDirectSpaceState3D::intersect_ray_batch_compact", "ray_count", p_ray_count);
 #endif
 	PackedByteArray bytes;
-	ERR_FAIL_COND_V(bytes.resize_uninitialized(sizeof(uint64_t) + p_ray_count * COMPACT_RAY_HIT_BYTES) != OK, PackedByteArray());
-	uint8_t *output = bytes.ptrw();
-	CompactRayBatchResult result{ output + sizeof(uint64_t) };
-	_intersect_ray_batch(*ray_query.ptr(), p_endpoints.ptr(), p_ray_count, result);
-	memcpy(output, &result.hits, sizeof(result.hits));
-	ERR_FAIL_COND_V(bytes.resize_uninitialized(sizeof(result.hits) + result.hit_count * COMPACT_RAY_HIT_BYTES) != OK, PackedByteArray());
+	ERR_FAIL_COND_V(bytes.resize_uninitialized(compact_ray_batch_bytes(p_ray_count)) != OK, PackedByteArray());
+	const int written = _write_compact_ray_batch(*ray_query.ptr(), p_endpoints.ptr(), p_ray_count, bytes.ptrw());
+	ERR_FAIL_COND_V(bytes.resize_uninitialized(written) != OK, PackedByteArray());
 	return bytes;
+}
+
+int PhysicsDirectSpaceState3D::intersect_ray_batch_compact_into(PhysicsRayQueryParameters3D &p_ray_query, const Vector3 *p_endpoints, int p_endpoint_count, int p_ray_count, uint8_t *r_output, int p_output_capacity) {
+	ERR_FAIL_COND_V(p_ray_count <= 0 || p_ray_count > COMPACT_RAY_BATCH_MAX || p_endpoint_count < p_ray_count * 2, 0);
+	const int required_output = compact_ray_batch_bytes(p_ray_count);
+	ERR_FAIL_COND_V(p_output_capacity < required_output, 0);
+	ERR_FAIL_NULL_V(p_endpoints, 0);
+	ERR_FAIL_NULL_V(r_output, 0);
+
+	const uintptr_t input_address = reinterpret_cast<uintptr_t>(p_endpoints);
+	const uintptr_t output_address = reinterpret_cast<uintptr_t>(r_output);
+	const bool overlaps = input_address <= output_address
+			? output_address - input_address < p_ray_count * 2 * sizeof(Vector3)
+			: input_address - output_address < static_cast<uintptr_t>(required_output);
+	ERR_FAIL_COND_V(overlaps, 0);
+#ifdef GODOT_USE_PERFETTO
+	TRACE_EVENT("godot_jolt_queries", "PhysicsDirectSpaceState3D::intersect_ray_batch_compact_into", "ray_count", p_ray_count);
+#endif
+	return _write_compact_ray_batch(p_ray_query, p_endpoints, p_ray_count, r_output);
 }
 
 TypedArray<Dictionary> PhysicsDirectSpaceState3D::_intersect_point(RequiredParam<PhysicsPointQueryParameters3D> p_point_query, int p_max_results) {

@@ -2389,6 +2389,13 @@ Error BindingsGenerator::_generate_cs_type(const TypeInterface &itype, const Str
 
 	// Methods
 
+	if (itype.cname == SNAME("PhysicsDirectSpaceState3D")) {
+		output << MEMBER_BEGIN "/// <summary>Writes the packed ray batch into the caller's buffer and returns the number of bytes written.</summary>\n"
+			   << INDENT1 "/// <remarks>The destination must fit the 8-byte hit mask and one record for each ray. The input and output ranges must not overlap.</remarks>\n"
+			   << INDENT1 "public int IntersectRayBatchCompactInto(PhysicsRayQueryParameters3D parameters, scoped ReadOnlySpan<Vector3> endpoints, int rayCount, scoped Span<byte> destination)\n"
+			   << INDENT2 "=> NativeFuncs.IntersectRayBatchCompactInto(this, parameters, endpoints, rayCount, destination);\n";
+	}
+
 	int method_bind_count = 0;
 	for (const MethodInterface &imethod : itype.methods) {
 		Error method_err = _generate_cs_method(itype, imethod, method_bind_count, output, false);

@@ -50,6 +50,10 @@
 #include "core/string/string_name.h"
 #include "core/variant/variant_parser.h"
 
+#ifndef PHYSICS_3D_DISABLED
+#include "servers/physics_3d/direct_states/physics_direct_space_state_3d.h"
+#endif
+
 #ifdef TOOLS_ENABLED
 #include "editor/file_system/editor_file_system.h"
 #endif
@@ -65,6 +69,16 @@ typedef Object *(*godotsharp_class_creation_func)(bool);
 
 bool godotsharp_dotnet_module_is_initialized() {
 	return GDMono::get_singleton()->is_initialized();
+}
+
+int32_t godotsharp_physics_intersect_ray_batch_compact_into(Object *p_state, Object *p_parameters, const Vector3 *p_endpoints, int32_t p_endpoint_count, int32_t p_ray_count, uint8_t *r_output, int32_t p_output_capacity) {
+#ifndef PHYSICS_3D_DISABLED
+	auto *state = static_cast<PhysicsDirectSpaceState3D *>(p_state);
+	auto *parameters = static_cast<PhysicsRayQueryParameters3D *>(p_parameters);
+	return state->intersect_ray_batch_compact_into(*parameters, p_endpoints, p_endpoint_count, p_ray_count, r_output, p_output_capacity);
+#else
+	return 0;
+#endif
 }
 
 const MethodBind *godotsharp_method_bind_get_method(const StringName *p_classname, const StringName *p_methodname) {
@@ -1810,6 +1824,7 @@ static const void *unmanaged_callbacks[]{
 	(void *)godotsharp_var_to_str,
 	(void *)godotsharp_err_print_error,
 	(void *)godotsharp_object_to_string,
+	(void *)godotsharp_physics_intersect_ray_batch_compact_into,
 };
 
 const void **godotsharp::get_runtime_interop_funcs(int32_t &r_size) {

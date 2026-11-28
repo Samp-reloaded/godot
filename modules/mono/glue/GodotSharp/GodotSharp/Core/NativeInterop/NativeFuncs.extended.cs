@@ -2,10 +2,48 @@
 #pragma warning disable IDE1006 // Naming rule violation
 // ReSharper disable InconsistentNaming
 
+using System;
+using System.Runtime.InteropServices;
+
 namespace Godot.NativeInterop
 {
     public static partial class NativeFuncs
     {
+        internal static unsafe int IntersectRayBatchCompactInto(GodotObject state, GodotObject parameters,
+            scoped ReadOnlySpan<Vector3> endpoints, int rayCount, scoped Span<byte> destination)
+        {
+            ArgumentNullException.ThrowIfNull(parameters);
+            if (rayCount is < 1 or > 64)
+                throw new ArgumentOutOfRangeException(nameof(rayCount));
+
+            // Matches the same-process packed ray result in PhysicsDirectSpaceState3D.
+            int hitBytes = 2 * sizeof(Vector3) + 2 * sizeof(ulong) + 2 * sizeof(int);
+            int endpointCount = rayCount * 2;
+            int requiredOutput = sizeof(ulong) + rayCount * hitBytes;
+            if (endpoints.Length < endpointCount)
+                throw new ArgumentException("Each ray requires two endpoints.", nameof(endpoints));
+            if (destination.Length < requiredOutput)
+                throw new ArgumentException("The destination must have room for all possible hits.", nameof(destination));
+
+            endpoints = endpoints[..endpointCount];
+            destination = destination[..requiredOutput];
+            if (MemoryMarshal.AsBytes(endpoints).Overlaps(destination))
+                throw new ArgumentException("The endpoint and output buffers must not overlap.", nameof(destination));
+
+            IntPtr statePtr = GodotObject.GetPtr(state);
+            IntPtr parametersPtr = GodotObject.GetPtr(parameters);
+            int written;
+            fixed (Vector3* input = endpoints)
+            fixed (byte* output = destination)
+            {
+                written = godotsharp_physics_intersect_ray_batch_compact_into(statePtr, parametersPtr,
+                    input, endpointCount, rayCount, output, requiredOutput);
+            }
+            GC.KeepAlive(parameters);
+            GC.KeepAlive(state);
+            return written;
+        }
+
         public static godot_variant godotsharp_variant_new_copy(scoped in godot_variant src)
         {
             switch (src.Type)

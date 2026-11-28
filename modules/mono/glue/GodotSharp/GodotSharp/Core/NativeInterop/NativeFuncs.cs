@@ -610,5 +610,8 @@ namespace Godot.NativeInterop
         // Object
 
         public static partial void godotsharp_object_to_string(IntPtr ptr, out godot_string r_str);
+
+        internal static partial int godotsharp_physics_intersect_ray_batch_compact_into(IntPtr p_state, IntPtr p_parameters,
+            Vector3* p_endpoints, int p_endpoint_count, int p_ray_count, byte* r_output, int p_output_capacity);
     }
 }

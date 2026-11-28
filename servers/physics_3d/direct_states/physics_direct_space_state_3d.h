@@ -49,6 +49,7 @@ private:
 	Dictionary _intersect_ray(RequiredParam<PhysicsRayQueryParameters3D> p_ray_query);
 	PackedByteArray _intersect_ray_compact(RequiredParam<PhysicsRayQueryParameters3D> p_ray_query, const Vector3 &p_from, const Vector3 &p_to);
 	PackedByteArray _intersect_ray_batch_compact(RequiredParam<PhysicsRayQueryParameters3D> p_ray_query, const PackedVector3Array &p_endpoints, int p_ray_count);
+	int _write_compact_ray_batch(PhysicsRayQueryParameters3D &p_ray_query, const Vector3 *p_endpoints, int p_ray_count, uint8_t *r_output);
 	TypedArray<Dictionary> _intersect_point(RequiredParam<PhysicsPointQueryParameters3D> p_point_query, int p_max_results = 32);
 	TypedArray<Dictionary> _intersect_shape(RequiredParam<PhysicsShapeQueryParameters3D> p_shape_query, int p_max_results = 32);
 	Vector<real_t> _cast_motion(RequiredParam<PhysicsShapeQueryParameters3D> p_shape_query);
@@ -77,6 +78,8 @@ protected:
 	static void _bind_methods();
 
 public:
+	int intersect_ray_batch_compact_into(PhysicsRayQueryParameters3D &p_ray_query, const Vector3 *p_endpoints, int p_endpoint_count, int p_ray_count, uint8_t *r_output, int p_output_capacity);
+
 	virtual bool intersect_ray(const PS3DT::RayParameters &p_parameters, PS3DT::RayResult &r_result) = 0;
 	virtual int intersect_point(const PS3DT::PointParameters &p_parameters, PS3DT::ShapeResult *r_results, int p_result_max) = 0;
 	virtual int intersect_shape(const PS3DT::ShapeParameters &p_parameters, PS3DT::ShapeResult *r_results, int p_result_max) = 0;
