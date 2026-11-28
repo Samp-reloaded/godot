@@ -189,6 +189,7 @@ private:
 
 	uint64_t version = 1;
 	mutable uint64_t bone_parent_version = 0;
+	uint64_t bone_rest_version = 0;
 
 	void _update_process_order() const;
 
@@ -245,6 +246,7 @@ public:
 	// Skeleton creation API
 	uint64_t get_version() const;
 	uint64_t get_bone_topology_version() const;
+	uint64_t get_bone_rig_version() const;
 	int add_bone(const String &p_name);
 	int find_bone(const String &p_name) const;
 	String get_bone_name(int p_bone) const;

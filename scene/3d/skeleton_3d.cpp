@@ -664,6 +664,10 @@ uint64_t Skeleton3D::get_bone_topology_version() const {
 	return version + bone_parent_version;
 }
 
+uint64_t Skeleton3D::get_bone_rig_version() const {
+	return get_bone_topology_version() + bone_rest_version;
+}
+
 int Skeleton3D::add_bone(const String &p_name) {
 	ERR_FAIL_COND_V_MSG(p_name.is_empty() || p_name.contains_char(':') || p_name.contains_char('/'), -1, vformat("Bone name cannot be empty or contain ':' or '/'.", p_name));
 	ERR_FAIL_COND_V_MSG(name_to_bone_index.has(p_name), -1, vformat("Skeleton3D \"%s\" already has a bone with name \"%s\".", to_string(), p_name));
@@ -840,7 +844,11 @@ void Skeleton3D::set_bone_rest(int p_bone, const Transform3D &p_rest) {
 	const int bone_size = bones.size();
 	ERR_FAIL_INDEX(p_bone, bone_size);
 
-	bones[p_bone].rest = p_rest;
+	Bone &bone = bones[p_bone];
+	if (bone.rest != p_rest) {
+		bone_rest_version++;
+	}
+	bone.rest = p_rest;
 	rest_dirty = true;
 	_make_dirty();
 	_make_bone_global_pose_subtree_dirty(p_bone);
@@ -1434,6 +1442,7 @@ void Skeleton3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_bone_count"), &Skeleton3D::get_bone_count);
 	ClassDB::bind_method(D_METHOD("get_version"), &Skeleton3D::get_version);
 	ClassDB::bind_method(D_METHOD("get_bone_topology_version"), &Skeleton3D::get_bone_topology_version);
+	ClassDB::bind_method(D_METHOD("get_bone_rig_version"), &Skeleton3D::get_bone_rig_version);
 
 	ClassDB::bind_method(D_METHOD("unparent_bone_and_rest", "bone_idx"), &Skeleton3D::unparent_bone_and_rest);
 

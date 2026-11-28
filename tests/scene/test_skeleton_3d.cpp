@@ -77,6 +77,46 @@ TEST_CASE("[Skeleton3D] Test per-bone meta") {
 	memdelete(skeleton);
 }
 
+TEST_CASE("[Skeleton3D] Rig version tracks local rests and topology") {
+	Skeleton3D *skeleton = memnew(Skeleton3D);
+	const uint64_t empty_version = skeleton->get_bone_rig_version();
+	skeleton->add_bone("root");
+	const uint64_t added_version = skeleton->get_bone_rig_version();
+	CHECK(added_version > empty_version);
+
+	skeleton->set_bone_pose_position(0, Vector3(1, 2, 3));
+	skeleton->set_bone_enabled(0, false);
+	CHECK(skeleton->get_bone_rig_version() == added_version);
+
+	const uint64_t original_topology = skeleton->get_bone_topology_version();
+	const Transform3D edited_rest(Basis(), Vector3(real_t(0.000001), 0, 0));
+	skeleton->set_bone_rest(0, edited_rest);
+	const uint64_t edited_version = skeleton->get_bone_rig_version();
+	CHECK(edited_version > added_version);
+	CHECK(skeleton->get_bone_topology_version() == original_topology);
+	skeleton->set_bone_rest(0, edited_rest);
+	CHECK(skeleton->get_bone_rig_version() == edited_version);
+
+	skeleton->add_bone("child");
+	const uint64_t child_version = skeleton->get_bone_rig_version();
+	skeleton->set_bone_parent(1, 0);
+	const uint64_t parented_version = skeleton->get_bone_rig_version();
+	CHECK(parented_version > child_version);
+	skeleton->set_bone_name(1, "renamed_child");
+	const uint64_t renamed_version = skeleton->get_bone_rig_version();
+	CHECK(renamed_version > parented_version);
+	skeleton->localize_rests();
+	const uint64_t localized_version = skeleton->get_bone_rig_version();
+	CHECK(localized_version > renamed_version);
+	skeleton->unparent_bone_and_rest(1);
+	const uint64_t unparented_version = skeleton->get_bone_rig_version();
+	CHECK(unparented_version > localized_version);
+	skeleton->clear_bones();
+	CHECK(skeleton->get_bone_rig_version() > unparented_version);
+
+	memdelete(skeleton);
+}
+
 #ifndef REAL_T_IS_DOUBLE
 TEST_CASE("[SceneTree][Skeleton3D] Batch TRS preserves local poses and invalidates global poses") {
 	Skeleton3D *skeleton = memnew(Skeleton3D);
