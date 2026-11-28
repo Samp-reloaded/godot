@@ -789,7 +789,6 @@ Ref<ResourceLoader::LoadToken> ResourceLoader::_load_start(const String &p_path,
 	bool ignoring_cache = p_cache_mode == CACHE_MODE_IGNORE || p_cache_mode == CACHE_MODE_IGNORE_DEEP;
 
 	Ref<LoadToken> load_token;
-	bool must_not_register = false;
 	ThreadLoadTask *load_task_ptr = nullptr;
 	{
 		MutexLock thread_load_lock(thread_load_mutex);
@@ -804,14 +803,14 @@ Ref<ResourceLoader::LoadToken> ResourceLoader::_load_start(const String &p_path,
 			}
 		}
 
-		if (!ignoring_cache && thread_load_tasks.has(local_path)) {
+		ThreadLoadTask *existing_task = thread_load_tasks.getptr(local_path);
+		if (!ignoring_cache && existing_task) {
 			GodotProfileExecutionZone("godot_resources", "ResourceLoader::inflight_cache_reuse");
-			load_token = Ref<LoadToken>(thread_load_tasks[local_path].load_token);
+			load_token = Ref<LoadToken>(existing_task->load_token);
 			if (load_token.is_valid()) {
 #ifdef GODOT_USE_PERFETTO
-				const ThreadLoadTask &source = thread_load_tasks[local_path];
 				TRACE_EVENT_INSTANT("godot_resources", "ResourceLoader::coalesced_request", "operation_id",
-						source.profiling_capture_generation == godot_perfetto_capture_generation() ? source.profiling_operation_id : 0,
+						existing_task->profiling_capture_generation == godot_perfetto_capture_generation() ? existing_task->profiling_operation_id : 0,
 						"parent_operation_id", curr_load_task && curr_load_task->profiling_capture_generation == godot_perfetto_capture_generation() ? curr_load_task->profiling_operation_id : 0);
 #endif
 				if (p_for_user) {
@@ -823,7 +822,7 @@ Ref<ResourceLoader::LoadToken> ResourceLoader::_load_start(const String &p_path,
 			} else {
 				// The token is dying (reached 0 on another thread).
 				// Ensure it's killed now so the path can be safely reused right away.
-				thread_load_tasks[local_path].load_token->clear();
+				existing_task->load_token->clear();
 			}
 		}
 
@@ -878,8 +877,7 @@ Ref<ResourceLoader::LoadToken> ResourceLoader::_load_start(const String &p_path,
 #endif
 
 			// If we want to ignore cache, but there's another task loading it, we can't add this one to the map.
-			must_not_register = ignoring_cache && thread_load_tasks.has(local_path);
-			if (must_not_register) {
+			if (ignoring_cache && existing_task) {
 				load_token->task_if_unregistered = memnew(ThreadLoadTask(load_task));
 				load_task_ptr = load_token->task_if_unregistered;
 			} else {
@@ -914,35 +912,33 @@ Ref<ResourceLoader::LoadToken> ResourceLoader::_load_start(const String &p_path,
 	return load_token;
 }
 
-float ResourceLoader::_dependency_get_progress(const String &p_path) {
-	if (ThreadLoadTask *task = thread_load_tasks.getptr(p_path)) {
-		ThreadLoadTask &load_task = *task;
-		if (load_task.in_progress_check) {
-			// Given the fact that any resource loaded when an outer stack frame is
-			// loading another one is considered a dependency of it, for progress
-			// tracking purposes, a cycle can happen if even if the original resource
-			// graphs involved have none. For instance, preload() can cause this.
-			return load_task.max_reported_progress;
-		}
-		load_task.in_progress_check = true;
-		float current_progress = 0.0;
-		int dep_count = load_task.sub_tasks.size();
-		if (dep_count > 0) {
-			for (const String &E : load_task.sub_tasks) {
-				current_progress += _dependency_get_progress(E);
-			}
-			current_progress /= float(dep_count);
-			current_progress *= 0.5;
-			current_progress += load_task.progress * 0.5;
-		} else {
-			current_progress = load_task.progress;
-		}
-		load_task.max_reported_progress = MAX(load_task.max_reported_progress, current_progress);
-		load_task.in_progress_check = false;
-		return load_task.max_reported_progress;
-	} else {
-		return 1.0; //assume finished loading it so it no longer exists
+float ResourceLoader::_dependency_get_progress(ThreadLoadTask &p_load_task) {
+	if (p_load_task.in_progress_check) {
+		// Given the fact that any resource loaded when an outer stack frame is
+		// loading another one is considered a dependency of it, for progress
+		// tracking purposes, a cycle can happen even if the original resource
+		// graphs involved have none. For instance, preload() can cause this.
+		return p_load_task.max_reported_progress;
 	}
+
+	p_load_task.in_progress_check = true;
+	float current_progress = 0.0f;
+	const int dependency_count = p_load_task.sub_tasks.size();
+	if (dependency_count > 0) {
+		for (const String &path : p_load_task.sub_tasks) {
+			ThreadLoadTask *dependency = thread_load_tasks.getptr(path);
+			// Treat an absent task as complete, as for an already collected dependency.
+			current_progress += dependency ? _dependency_get_progress(*dependency) : 1.0f;
+		}
+		current_progress /= float(dependency_count);
+		current_progress *= 0.5f;
+		current_progress += p_load_task.progress * 0.5f;
+	} else {
+		current_progress = p_load_task.progress;
+	}
+	p_load_task.max_reported_progress = MAX(p_load_task.max_reported_progress, current_progress);
+	p_load_task.in_progress_check = false;
+	return p_load_task.max_reported_progress;
 }
 
 ResourceLoader::ThreadLoadStatus ResourceLoader::load_threaded_get_status(const String &p_path, float *r_progress) {
@@ -969,7 +965,7 @@ ResourceLoader::ThreadLoadStatus ResourceLoader::load_threaded_get_status(const 
 
 		status = load_task_ptr->status;
 		if (r_progress) {
-			*r_progress = _dependency_get_progress(local_path);
+			*r_progress = _dependency_get_progress(*load_task_ptr);
 		}
 
 		// Support userland polling in a loop on the main thread.
@@ -1000,7 +996,8 @@ Ref<Resource> ResourceLoader::load_threaded_get(const String &p_path, Error *r_e
 	{
 		MutexLock thread_load_lock(thread_load_mutex);
 
-		if (!user_load_tokens.has(p_path)) {
+		LoadToken **entry = user_load_tokens.getptr(p_path);
+		if (!entry) {
 			print_verbose("load_threaded_get(): No threaded load for resource path '" + p_path + "' has been initiated or its result has already been collected.");
 			if (r_error) {
 				*r_error = ERR_INVALID_PARAMETER;
@@ -1008,7 +1005,7 @@ Ref<Resource> ResourceLoader::load_threaded_get(const String &p_path, Error *r_e
 			return Ref<Resource>();
 		}
 
-		LoadToken *load_token = user_load_tokens[p_path];
+		LoadToken *load_token = *entry;
 		DEV_ASSERT(load_token->user_rc >= 1);
 
 		// Support userland requesting on the main thread before the load is reported to be complete.
@@ -1018,15 +1015,14 @@ Ref<Resource> ResourceLoader::load_threaded_get(const String &p_path, Error *r_e
 			if (load_token->task_if_unregistered) {
 				load_task_ptr = load_token->task_if_unregistered;
 			} else {
-				if (!thread_load_tasks.has(load_token->local_path)) {
+				load_task_ptr = thread_load_tasks.getptr(load_token->local_path);
+				if (!load_task_ptr) {
 					print_error("Bug in ResourceLoader logic, please report.");
 					if (r_error) {
 						*r_error = ERR_BUG;
 					}
 					return Ref<Resource>();
 				}
-
-				load_task_ptr = &thread_load_tasks[load_token->local_path];
 			}
 
 			while (load_task_ptr->status == THREAD_LOAD_IN_PROGRESS) {
@@ -1102,14 +1098,15 @@ Ref<Resource> ResourceLoader::_load_complete_inner(LoadToken &p_load_token, Erro
 	if (p_load_token.task_if_unregistered) {
 		load_task_ptr = p_load_token.task_if_unregistered;
 	} else {
-		if (!thread_load_tasks.has(p_load_token.local_path)) {
+		load_task_ptr = thread_load_tasks.getptr(p_load_token.local_path);
+		if (!load_task_ptr) {
 			if (r_error) {
 				*r_error = ERR_BUG;
 			}
 			ERR_FAIL_V_MSG(Ref<Resource>(), "Bug in ResourceLoader logic, please report.");
 		}
 
-		ThreadLoadTask &load_task = thread_load_tasks[p_load_token.local_path];
+		ThreadLoadTask &load_task = *load_task_ptr;
 
 		if (load_task.status == THREAD_LOAD_IN_PROGRESS) {
 			DEV_ASSERT((load_task.task_id == 0) != (load_task.thread_id == 0));
@@ -1172,8 +1169,6 @@ Ref<Resource> ResourceLoader::_load_complete_inner(LoadToken &p_load_token, Erro
 			load_task.resource = Ref<Resource>();
 			load_task.error = FAILED;
 		}
-
-		load_task_ptr = &load_task;
 	}
 
 	Ref<Resource> resource = load_task_ptr->resource;

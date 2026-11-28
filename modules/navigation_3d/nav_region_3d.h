@@ -39,8 +39,6 @@
 #include "scene/resources/navigation_mesh.h"
 
 class NavRegion3D : public NavBase3D {
-	RWLock region_rwlock;
-
 	NavMap3D *map = nullptr;
 	Transform3D transform;
 	bool enabled = true;
@@ -77,6 +75,7 @@ public:
 	~NavRegion3D();
 
 	uint32_t get_iteration_id() const { return iteration_id; }
+	bool has_pending_iteration() const { return iteration_dirty || iteration_building || iteration_ready; }
 
 	void scratch_polygons();
 
@@ -99,7 +98,6 @@ public:
 	void set_navigation_mesh(Ref<NavigationMesh> p_navigation_mesh);
 	Ref<NavigationMesh> get_navigation_mesh() const { return navmesh; }
 
-	const LocalVector<Nav3D::Polygon> &get_polygons() const;
 
 	Vector3 get_closest_point_to_segment(const Vector3 &p_from, const Vector3 &p_to, bool p_use_collision) const;
 	Nav3D::ClosestPointQueryResult get_closest_point_info(const Vector3 &p_point) const;
@@ -122,7 +120,7 @@ public:
 	void request_async_thread_join();
 	void cancel_async_thread_join();
 
-	Ref<NavRegionIteration3D> get_iteration();
+	Ref<NavRegionIteration3D> get_iteration() const;
 
 	// Performance Monitor
 	int get_pm_polygon_count() const { return performance_data.pm_polygon_count; }

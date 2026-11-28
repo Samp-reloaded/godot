@@ -419,20 +419,12 @@ void Skeleton3D::_notification(int p_what) {
 						StringName bind_name = skin->get_bind_name(i);
 
 						if (bind_name != StringName()) {
-							// Bind name used, use this.
-							bool found = false;
-							for (int j = 0; j < len; j++) {
-								if (bonesptr[j].name == bind_name) {
-									E->skin_bone_indices_ptrs[i] = j;
-									found = true;
-									break;
-								}
-							}
-
-							if (!found) {
+							int bind_index = find_bone(bind_name);
+							if (bind_index < 0 || bind_index >= len) {
 								ERR_PRINT("Skin bind #" + itos(i) + " contains named bind '" + String(bind_name) + "' but Skeleton3D has no bone by that name.");
-								E->skin_bone_indices_ptrs[i] = 0;
+								bind_index = 0;
 							}
+							E->skin_bone_indices_ptrs[i] = bind_index;
 						} else if (skin->get_bind_bone(i) >= 0) {
 							int bind_index = skin->get_bind_bone(i);
 							if (bind_index >= len) {
@@ -1262,8 +1254,9 @@ void Skeleton3D::force_update_all_bone_transforms() {
 
 void Skeleton3D::_force_update_all_bone_transforms() const {
 	_update_process_order();
-	for (int i = 0; i < parentless_bones.size(); i++) {
-		_force_update_bone_children_transforms(parentless_bones[i]);
+	if (!parentless_bones.is_empty()) {
+		// The nested-set traversal already updates every root.
+		_force_update_bone_children_transforms(parentless_bones[0]);
 	}
 	if (rest_dirty) {
 		rest_dirty = false;

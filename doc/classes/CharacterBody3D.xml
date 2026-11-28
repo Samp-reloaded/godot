@@ -139,6 +139,12 @@
 				Returns [code]true[/code] if the body collided, otherwise, returns [code]false[/code].
 			</description>
 		</method>
+		<method name="reset_motion_contacts">
+			<return type="void" />
+			<description>
+				Clears the stored floor, wall, ceiling, platform, and slide collision data. Call this when teleporting the body so the next [method move_and_slide] starts without contact or platform motion from the previous location. This preserves the transform, [member velocity], and movement settings.
+			</description>
+		</method>
 	</methods>
 	<members>
 		<member name="floor_block_on_wall" type="bool" setter="set_floor_block_on_wall_enabled" getter="is_floor_block_on_wall_enabled" default="true">

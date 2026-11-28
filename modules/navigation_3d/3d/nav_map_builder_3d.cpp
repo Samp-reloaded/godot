@@ -215,28 +215,42 @@ void NavMapBuilder3D::_build_step_edge_connection_margin_connections(NavMapItera
 	// connection, integration and path finding.
 	performance_data.pm_edge_free_count = free_edges.size();
 
+	// Keep the order of the runs so connections keep their pathfinding tie breaks.
+	struct EdgeRun {
+		const NavBaseIteration3D *owner;
+		uint32_t begin;
+		uint32_t end;
+	};
+	LocalVector<EdgeRun> edge_runs;
+	for (uint32_t begin = 0; begin < free_edges.size();) {
+		const NavBaseIteration3D *owner = free_edges[begin].polygon->owner;
+		uint32_t end = begin + 1;
+		while (end < free_edges.size() && free_edges[end].polygon->owner == owner) {
+			++end;
+		}
+		edge_runs.push_back({ owner, begin, end });
+		begin = end;
+	}
+	if (edge_runs.size() < 2) {
+		return;
+	}
+
 	const real_t edge_connection_margin_squared = edge_connection_margin * edge_connection_margin;
 
-	for (uint32_t i = 0; i < free_edges.size(); i++) {
-		const Connection &free_edge = free_edges[i];
+	for (const Connection &free_edge : free_edges) {
+		const NavBaseIteration3D *owner = free_edge.polygon->owner;
 		const Vector3 &edge_p1 = free_edge.pathway_start;
-		const Vector3 &edge_p2 = free_edge.pathway_end;
-
-		for (uint32_t j = 0; j < free_edges.size(); j++) {
-			const Connection &other_edge = free_edges[j];
-			if (i == j || free_edge.polygon->owner == other_edge.polygon->owner) {
-				continue;
-			}
-
+		const Vector3 edge_vector = free_edge.pathway_end - edge_p1;
+		const real_t edge_length_squared = edge_vector.length_squared();
+		const auto connect_edge = [&](const Connection &other_edge) {
 			const Vector3 &other_edge_p1 = other_edge.pathway_start;
 			const Vector3 &other_edge_p2 = other_edge.pathway_end;
 
 			// Compute the projection of the opposite edge on the current one
-			Vector3 edge_vector = edge_p2 - edge_p1;
-			real_t projected_p1_ratio = edge_vector.dot(other_edge_p1 - edge_p1) / (edge_vector.length_squared());
-			real_t projected_p2_ratio = edge_vector.dot(other_edge_p2 - edge_p1) / (edge_vector.length_squared());
+			real_t projected_p1_ratio = edge_vector.dot(other_edge_p1 - edge_p1) / edge_length_squared;
+			real_t projected_p2_ratio = edge_vector.dot(other_edge_p2 - edge_p1) / edge_length_squared;
 			if ((projected_p1_ratio < 0.0 && projected_p2_ratio < 0.0) || (projected_p1_ratio > 1.0 && projected_p2_ratio > 1.0)) {
-				continue;
+				return;
 			}
 
 			// Check if the two edges are close to each other enough and compute a pathway between the two regions.
@@ -248,7 +262,7 @@ void NavMapBuilder3D::_build_step_edge_connection_margin_connections(NavMapItera
 				other1 = other_edge_p1.lerp(other_edge_p2, (1.0 - projected_p1_ratio) / (projected_p2_ratio - projected_p1_ratio));
 			}
 			if (other1.distance_squared_to(self1) > edge_connection_margin_squared) {
-				continue;
+				return;
 			}
 
 			Vector3 self2 = edge_vector * CLAMP(projected_p2_ratio, 0.0, 1.0) + edge_p1;
@@ -259,19 +273,26 @@ void NavMapBuilder3D::_build_step_edge_connection_margin_connections(NavMapItera
 				other2 = other_edge_p1.lerp(other_edge_p2, (0.0 - projected_p1_ratio) / (projected_p2_ratio - projected_p1_ratio));
 			}
 			if (other2.distance_squared_to(self2) > edge_connection_margin_squared) {
-				continue;
+				return;
 			}
 
 			// The edges can now be connected.
 			Connection new_connection = other_edge;
 			new_connection.pathway_start = (self1 + other1) / 2.0;
 			new_connection.pathway_end = (self2 + other2) / 2.0;
-			//free_edge.polygon->connections.push_back(new_connection);
 
 			// Add the connection to the region_connection map.
-			region_external_connections[free_edge.polygon->owner].push_back(new_connection);
-			polygon_external_connections[free_edge.polygon->owner][free_edge.polygon->id].push_back(new_connection);
+			region_external_connections[owner].push_back(new_connection);
+			polygon_external_connections[owner][free_edge.polygon->id].push_back(new_connection);
 			performance_data.pm_edge_connection_count += 1;
+		};
+		for (const EdgeRun &run : edge_runs) {
+			if (run.owner == owner) {
+				continue;
+			}
+			for (uint32_t j = run.begin; j < run.end; ++j) {
+				connect_edge(free_edges[j]);
+			}
 		}
 	}
 }

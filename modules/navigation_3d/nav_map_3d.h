@@ -151,6 +151,7 @@ class NavMap3D : public NavRid3D {
 	bool iteration_dirty = true;
 	bool iteration_building = false;
 	bool iteration_ready = false;
+	bool region_monitors_dirty = false;
 
 	void _build_iteration();
 	void _sync_iteration();
@@ -251,6 +252,7 @@ public:
 	int get_pm_edge_free_count() const { return performance_data.pm_edge_free_count; }
 	int get_pm_obstacle_count() const { return performance_data.pm_obstacle_count; }
 
+	bool is_region_synchronized(NavRegion3D *p_region) const;
 	int get_region_connections_count(NavRegion3D *p_region) const;
 	Vector3 get_region_connection_pathway_start(NavRegion3D *p_region, int p_connection_id) const;
 	Vector3 get_region_connection_pathway_end(NavRegion3D *p_region, int p_connection_id) const;

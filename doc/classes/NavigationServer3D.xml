@@ -670,6 +670,15 @@
 				Returns [code]true[/code] if the map is active.
 			</description>
 		</method>
+		<method name="map_is_region_synchronized" qualifiers="const">
+			<return type="bool" />
+			<param index="0" name="map" type="RID" />
+			<param index="1" name="region" type="RID" />
+			<description>
+				Returns [code]true[/code] when the active iteration of [param map] contains the current completed iteration of the enabled [param region].
+				Call this method on the main thread. It observes the published map without forcing a synchronization or waiting for a background build.
+			</description>
+		</method>
 		<method name="map_set_active">
 			<return type="void" />
 			<param index="0" name="map" type="RID" />

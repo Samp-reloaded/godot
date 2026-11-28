@@ -30,6 +30,7 @@
 
 #pragma once
 
+#include "core/templates/local_vector.h"
 #include "scene/3d/physics/kinematic_collision_3d.h"
 #include "scene/3d/physics/physics_body_3d.h"
 
@@ -48,6 +49,7 @@ public:
 	};
 	bool move_and_slide();
 	void apply_floor_snap();
+	void reset_motion_contacts();
 
 	const Vector3 &get_velocity() const;
 	void set_velocity(const Vector3 &p_velocity);
@@ -161,7 +163,7 @@ private:
 	Vector3 previous_position;
 	Vector3 real_velocity;
 
-	Vector<PS3DT::MotionResult> motion_results;
+	TightLocalVector<PS3DT::MotionResult, int> motion_results;
 	Vector<Ref<KinematicCollision3D>> slide_colliders;
 
 	void _move_and_slide_floating(double p_delta);

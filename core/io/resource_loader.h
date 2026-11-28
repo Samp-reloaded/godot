@@ -243,7 +243,7 @@ private:
 
 	static HashMap<String, LoadToken *> user_load_tokens;
 
-	static float _dependency_get_progress(const String &p_path);
+	static float _dependency_get_progress(ThreadLoadTask &p_load_task);
 
 	static bool _ensure_load_progress();
 

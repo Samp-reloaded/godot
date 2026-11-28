@@ -33,6 +33,7 @@
 #include "nav_mesh_generator_3d.h"
 
 #include "core/os/mutex.h"
+#include "core/os/thread.h"
 #include "core/profiling/execution_detail_profile.h"
 #include "scene/main/node.h"
 #include "scene/resources/3d/navigation_mesh_source_geometry_data_3d.h"
@@ -1380,6 +1381,14 @@ uint32_t GodotNavigationServer3D::map_get_iteration_id(RID p_map) const {
 	ERR_FAIL_NULL_V(map, 0);
 
 	return map->get_iteration_id();
+}
+
+bool GodotNavigationServer3D::map_is_region_synchronized(RID p_map, RID p_region) const {
+	// Membership and region build state are maintained by the navigation owner thread.
+	ERR_FAIL_COND_V_MSG(!Thread::is_main_thread(), false, "Region synchronization must be queried on the main thread.");
+	NavMap3D *map = map_owner.get_or_null(p_map);
+	NavRegion3D *region = region_owner.get_or_null(p_region);
+	return map && region && region->get_map() == map && active_maps.has(map) && map->is_region_synchronized(region);
 }
 
 void GodotNavigationServer3D::sync() {

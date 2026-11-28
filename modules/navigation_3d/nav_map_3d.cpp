@@ -247,11 +247,13 @@ void NavMap3D::add_region(NavRegion3D *p_region) {
 
 	regions.push_back(p_region);
 	iteration_dirty = true;
+	region_monitors_dirty = true;
 }
 
 void NavMap3D::remove_region(NavRegion3D *p_region) {
 	if (regions.erase_unordered(p_region)) {
 		iteration_dirty = true;
+		region_monitors_dirty = true;
 	}
 }
 
@@ -493,7 +495,8 @@ void NavMap3D::sync() {
 	if (iteration_dirty && !iteration_building && !iteration_ready) {
 		_build_iteration();
 	}
-	if (use_async_iterations && iteration_build_thread_task_id != WorkerThreadPool::INVALID_TASK_ID) {
+	// A mode change affects the next build. The current worker still needs to be collected.
+	if (iteration_build_thread_task_id != WorkerThreadPool::INVALID_TASK_ID) {
 		if (WorkerThreadPool::get_singleton()->is_task_completed(iteration_build_thread_task_id)) {
 			{
 #ifdef GODOT_USE_PERFETTO
@@ -522,14 +525,18 @@ void NavMap3D::sync() {
 
 	_sync_avoidance();
 
-	performance_data.pm_polygon_count = 0;
-	performance_data.pm_edge_count = 0;
-	performance_data.pm_edge_merge_count = 0;
+	if (region_monitors_dirty) {
+		GodotProfileExecutionZone("godot_navigation", "NavMap3D::update_region_monitors");
+		performance_data.pm_polygon_count = 0;
+		performance_data.pm_edge_count = 0;
+		performance_data.pm_edge_merge_count = 0;
 
-	for (NavRegion3D *region : regions) {
-		performance_data.pm_polygon_count += region->get_pm_polygon_count();
-		performance_data.pm_edge_count += region->get_pm_edge_count();
-		performance_data.pm_edge_merge_count += region->get_pm_edge_merge_count();
+		for (NavRegion3D *region : regions) {
+			performance_data.pm_polygon_count += region->get_pm_polygon_count();
+			performance_data.pm_edge_count += region->get_pm_edge_count();
+			performance_data.pm_edge_merge_count += region->get_pm_edge_merge_count();
+		}
+		region_monitors_dirty = false;
 	}
 }
 
@@ -720,6 +727,19 @@ void NavMap3D::_update_merge_rasterizer_cell_dimensions() {
 	merge_rasterizer_cell_size.z = cell_size * merge_rasterizer_cell_scale;
 }
 
+bool NavMap3D::is_region_synchronized(NavRegion3D *p_region) const {
+	if (!p_region->get_enabled() || p_region->has_pending_iteration()) {
+		return false;
+	}
+
+	const Ref<NavRegionIteration3D> region_iteration = p_region->get_iteration();
+	GET_MAP_ITERATION_CONST();
+	const auto found = map_iteration.region_ptr_to_region_iteration.find(p_region);
+	// Async map builds retain the region iteration they captured, even after the region advances.
+	return found && region_iteration.is_valid() && found->value.ptr() == region_iteration.ptr()
+			&& region_iteration->get_enabled() && region_iteration->get_self() == p_region->get_self();
+}
+
 int NavMap3D::get_region_connections_count(NavRegion3D *p_region) const {
 	ERR_FAIL_NULL_V(p_region, 0);
 
@@ -850,6 +870,7 @@ void NavMap3D::_sync_dirty_map_update_requests() {
 					"map_iteration", iteration_id, "region_rid", region.get_self().get_id());
 #endif
 			iteration_dirty = true;
+			region_monitors_dirty = true;
 		}
 	}
 	sync_dirty_requests.regions.list.clear();

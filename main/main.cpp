@@ -5151,8 +5151,9 @@ bool Main::iteration() {
 		NavigationServer3D::get_singleton()->physics_process(physics_step * time_scale);
 #endif // NAVIGATION_3D_DISABLED
 
-		navigation_process_ticks = MAX(navigation_process_ticks, OS::get_singleton()->get_ticks_usec() - navigation_begin); // keep the largest one for reference
-		navigation_process_max = MAX(OS::get_singleton()->get_ticks_usec() - navigation_begin, navigation_process_max);
+		const uint64_t navigation_elapsed = OS::get_singleton()->get_ticks_usec() - navigation_begin;
+		navigation_process_ticks = MAX(navigation_process_ticks, navigation_elapsed);
+		navigation_process_max = MAX(navigation_process_max, navigation_elapsed);
 
 		message_queue->flush();
 #endif // !defined(NAVIGATION_2D_DISABLED) || !defined(NAVIGATION_3D_DISABLED)
@@ -5177,8 +5178,9 @@ bool Main::iteration() {
 		profiled_frame.physics_steps_executed++;
 #endif
 
-		physics_process_ticks = MAX(physics_process_ticks, OS::get_singleton()->get_ticks_usec() - physics_begin); // keep the largest one for reference
-		physics_process_max = MAX(OS::get_singleton()->get_ticks_usec() - physics_begin, physics_process_max);
+		const uint64_t physics_elapsed = OS::get_singleton()->get_ticks_usec() - physics_begin;
+		physics_process_ticks = MAX(physics_process_ticks, physics_elapsed);
+		physics_process_max = MAX(physics_process_max, physics_elapsed);
 
 		Engine::get_singleton()->_in_physics = false;
 	}
@@ -5255,9 +5257,10 @@ bool Main::iteration() {
 		}
 	}
 
-	process_ticks = OS::get_singleton()->get_ticks_usec() - process_begin;
+	const uint64_t process_end = OS::get_singleton()->get_ticks_usec();
+	process_ticks = process_end - process_begin;
 	process_max = MAX(process_ticks, process_max);
-	uint64_t frame_time = OS::get_singleton()->get_ticks_usec() - ticks;
+	const uint64_t frame_time = process_end - ticks;
 
 	GodotProfileZoneGrouped(_profile_zone, "GDExtensionManager::frame");
 	GDExtensionManager::get_singleton()->frame();

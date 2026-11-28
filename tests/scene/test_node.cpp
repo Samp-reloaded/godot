@@ -448,6 +448,20 @@ TEST_CASE("[SceneTree][Node] Testing node operations with a more complex simple 
 		CHECK_EQ(E, node1_1);
 	}
 
+	SUBCASE("Group calls keep their snapshot when members leave the group") {
+		SceneTree *tree = SceneTree::get_singleton();
+		const StringName group = SNAME("leaving_group");
+		node1->add_to_group(group);
+		node1_1->add_to_group(group);
+		node2->add_to_group(group);
+
+		tree->call_group(group, SNAME("remove_from_group"), group);
+		CHECK_FALSE(node1->is_in_group(group));
+		CHECK_FALSE(node1_1->is_in_group(group));
+		CHECK_FALSE(node2->is_in_group(group));
+		CHECK_EQ(tree->get_node_count_in_group(group), 0);
+	}
+
 	SUBCASE("Nodes added as siblings of another node should be right next to it") {
 		node1->remove_child(node1_1);
 

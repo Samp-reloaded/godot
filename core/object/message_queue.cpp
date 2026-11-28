@@ -351,6 +351,13 @@ void CallQueue::clear() {
 
 void CallQueue::statistics() {
 	LOCK_MUTEX;
+	if (flushing) {
+		// The flush cursor has already released entries still included in page_bytes.
+		fprintf(stdout, "Detailed message queue statistics are unavailable during a flush.\n");
+		UNLOCK_MUTEX;
+		return;
+	}
+
 	HashMap<StringName, int> set_count;
 	HashMap<int, int> notify_count;
 	HashMap<Callable, int> call_count;
@@ -359,11 +366,8 @@ void CallQueue::statistics() {
 	for (uint32_t i = 0; i < pages_used; i++) {
 		uint32_t offset = 0;
 		while (offset < page_bytes[i]) {
-			Page *page = pages[i];
-
-			//lock on each iteration, so a call can re-add itself to the message queue
-
-			Message *message = (Message *)&page->data[offset];
+			const Page *page = pages[i];
+			const Message *message = reinterpret_cast<const Message *>(&page->data[offset]);
 
 			uint32_t advance = sizeof(Message);
 			if ((message->type & FLAG_MASK) != TYPE_NOTIFICATION) {
@@ -414,15 +418,6 @@ void CallQueue::statistics() {
 			}
 
 			offset += advance;
-
-			if ((message->type & FLAG_MASK) != TYPE_NOTIFICATION) {
-				Variant *args = (Variant *)(message + 1);
-				for (int k = 0; k < message->args; k++) {
-					args[k].~Variant();
-				}
-			}
-
-			message->~Message();
 		}
 	}
 

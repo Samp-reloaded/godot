@@ -90,6 +90,7 @@ bool CharacterBody3D::move_and_slide() {
 		}
 	}
 
+	// Keep the collision buffer for the next step without keeping the previous results.
 	motion_results.clear();
 
 	bool was_on_floor = collision_state.floor;
@@ -852,16 +853,25 @@ void CharacterBody3D::set_up_direction(const Vector3 &p_up_direction) {
 	up_direction = p_up_direction.normalized();
 }
 
+void CharacterBody3D::reset_motion_contacts() {
+	collision_state.state = 0;
+	floor_normal = Vector3();
+	wall_normal = Vector3();
+	ceiling_normal = Vector3();
+	platform_rid = RID();
+	platform_object_id = ObjectID();
+	platform_layer = 0;
+	platform_velocity = Vector3();
+	platform_angular_velocity = Vector3();
+	platform_ceiling_velocity = Vector3();
+	motion_results.clear();
+}
+
 void CharacterBody3D::_notification(int p_what) {
 	switch (p_what) {
 		case NOTIFICATION_ENTER_TREE: {
-			// Reset move_and_slide() data.
-			collision_state.state = 0;
-			platform_rid = RID();
-			platform_object_id = ObjectID();
-			motion_results.clear();
-			platform_velocity = Vector3();
-			platform_angular_velocity = Vector3();
+			reset_motion_contacts();
+			motion_results.reset();
 		} break;
 	}
 }
@@ -869,6 +879,7 @@ void CharacterBody3D::_notification(int p_what) {
 void CharacterBody3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("move_and_slide"), &CharacterBody3D::move_and_slide);
 	ClassDB::bind_method(D_METHOD("apply_floor_snap"), &CharacterBody3D::apply_floor_snap);
+	ClassDB::bind_method(D_METHOD("reset_motion_contacts"), &CharacterBody3D::reset_motion_contacts);
 
 	ClassDB::bind_method(D_METHOD("set_velocity", "velocity"), &CharacterBody3D::set_velocity);
 	ClassDB::bind_method(D_METHOD("get_velocity"), &CharacterBody3D::get_velocity);

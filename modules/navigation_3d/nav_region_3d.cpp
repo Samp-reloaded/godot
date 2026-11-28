@@ -123,26 +123,23 @@ void NavRegion3D::set_navigation_mesh(Ref<NavigationMesh> p_navigation_mesh) {
 }
 
 Vector3 NavRegion3D::get_closest_point_to_segment(const Vector3 &p_from, const Vector3 &p_to, bool p_use_collision) const {
-	RWLockRead read_lock(region_rwlock);
-
+	const Ref<NavRegionIteration3D> query_iteration = get_iteration();
 	return NavMeshQueries3D::polygons_get_closest_point_to_segment(
-			get_polygons(), p_from, p_to, p_use_collision);
+			query_iteration->get_navmesh_polygons(), p_from, p_to, p_use_collision);
 }
 
 ClosestPointQueryResult NavRegion3D::get_closest_point_info(const Vector3 &p_point) const {
-	RWLockRead read_lock(region_rwlock);
-
-	return NavMeshQueries3D::polygons_get_closest_point_info(get_polygons(), p_point);
+	const Ref<NavRegionIteration3D> query_iteration = get_iteration();
+	return NavMeshQueries3D::polygons_get_closest_point_info(query_iteration->get_navmesh_polygons(), p_point);
 }
 
 Vector3 NavRegion3D::get_random_point(uint32_t p_navigation_layers, bool p_uniformly) const {
-	RWLockRead read_lock(region_rwlock);
-
 	if (!get_enabled()) {
 		return Vector3();
 	}
 
-	return NavMeshQueries3D::polygons_get_random_point(get_polygons(), p_navigation_layers, p_uniformly);
+	const Ref<NavRegionIteration3D> query_iteration = get_iteration();
+	return NavMeshQueries3D::polygons_get_random_point(query_iteration->get_navmesh_polygons(), p_navigation_layers, p_uniformly);
 }
 
 void NavRegion3D::set_navigation_layers(uint32_t p_navigation_layers) {
@@ -203,24 +200,25 @@ AABB NavRegion3D::get_bounds() const {
 	return iteration->get_bounds();
 }
 
-const LocalVector<Nav3D::Polygon> &NavRegion3D::get_polygons() const {
-	RWLockRead read_lock(iteration_rwlock);
-	return iteration->get_navmesh_polygons();
-}
-
 bool NavRegion3D::sync() {
 	bool requires_map_update = false;
 	if (!map) {
 		return requires_map_update;
 	}
 
-	if (iteration_dirty && !iteration_building && !iteration_ready) {
-		_build_iteration();
-	}
-
+	// Publish completed work even when a moving region has already changed again.
 	if (iteration_ready) {
 		_sync_iteration();
 		requires_map_update = true;
+	}
+
+	if (iteration_dirty && !iteration_building) {
+		// This sync request also owns changes that arrived during the completed build.
+		_build_iteration();
+		if (iteration_ready) {
+			_sync_iteration();
+			requires_map_update = true;
+		}
 	}
 
 	return requires_map_update;
@@ -311,7 +309,7 @@ void NavRegion3D::_sync_iteration() {
 	cancel_async_thread_join();
 }
 
-Ref<NavRegionIteration3D> NavRegion3D::get_iteration() {
+Ref<NavRegionIteration3D> NavRegion3D::get_iteration() const {
 	RWLockRead read_lock(iteration_rwlock);
 	return iteration;
 }

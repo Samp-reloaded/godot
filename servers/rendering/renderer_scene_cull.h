@@ -188,11 +188,12 @@ public:
 		}
 		_ALWAYS_INLINE_ Frustum(const Vector<Plane> &p_planes) {
 			planes = p_planes;
-			planes_ptr = planes.ptrw();
+			planes_ptr = planes.ptr();
 			plane_count = planes.size();
-			for (int i = 0; i < planes.size(); i++) {
-				PlaneSign ps(p_planes[i]);
-				plane_signs.push_back(ps);
+			plane_signs.resize(plane_count);
+			PlaneSign *signs = plane_signs.ptrw();
+			for (uint32_t i = 0; i < plane_count; i++) {
+				signs[i] = PlaneSign(planes_ptr[i]);
 			}
 
 			plane_signs_ptr = plane_signs.ptr();
@@ -1150,6 +1151,9 @@ public:
 		Instance *render_reflection_probe = nullptr;
 		const RendererSceneOcclusionCull::HZBuffer *occlusion_buffer;
 		const Projection *camera_matrix;
+		Transform3D inverse_camera_transform;
+		float occlusion_z_near = 0.0f;
+		bool occlusion_is_orthogonal = false;
 		uint64_t visibility_viewport_mask;
 	};
 
