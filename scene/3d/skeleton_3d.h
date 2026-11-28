@@ -210,6 +210,10 @@ private:
 	void _make_bone_global_poses_dirty() const;
 	void _make_bone_global_pose_subtree_dirty(int p_bone) const;
 	void _update_bone_global_pose(int p_bone) const;
+#ifndef REAL_T_IS_DOUBLE
+	template <bool p_blend>
+	bool _apply_bone_poses_trs(const PackedFloat32Array &p_poses, float p_weight);
+#endif
 
 #ifndef DISABLE_DEPRECATED
 	void _add_bone_bind_compat_88791(const String &p_name);
@@ -291,6 +295,7 @@ public:
 #ifndef REAL_T_IS_DOUBLE
 	bool set_bone_poses_trs(const PackedFloat32Array &p_poses);
 	PackedFloat32Array get_bone_poses_trs() const;
+	bool blend_bone_poses_trs(const PackedFloat32Array &p_from_poses, float p_weight);
 #endif
 
 	void set_bone_skin_scale(int p_bone, const Vector3 &p_skin_scale);

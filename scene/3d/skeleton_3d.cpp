@@ -963,7 +963,8 @@ void Skeleton3D::set_bone_pose_scale(int p_bone, const Vector3 &p_scale) {
 #ifndef REAL_T_IS_DOUBLE
 static constexpr int BONE_POSE_TRS_COMPONENTS = 10;
 
-bool Skeleton3D::set_bone_poses_trs(const PackedFloat32Array &p_poses) {
+template <bool p_blend>
+bool Skeleton3D::_apply_bone_poses_trs(const PackedFloat32Array &p_poses, float p_weight) {
 	const uint32_t bone_count = bones.size();
 	if (p_poses.size() != int64_t(bone_count) * BONE_POSE_TRS_COMPONENTS) {
 		return false;
@@ -976,6 +977,12 @@ bool Skeleton3D::set_bone_poses_trs(const PackedFloat32Array &p_poses) {
 #ifdef TOOLS_ENABLED
 	// Editor saves can synchronously notify the skeleton inside a setter.
 	const bool use_component_setters = saving && in_tree;
+	if constexpr (p_blend) {
+		// A synchronous update can change the sampled pose while writing it.
+		if (use_component_setters) {
+			return false;
+		}
+	}
 #endif
 	const float *pose = p_poses.ptr();
 	for (uint32_t index = 0; index < bone_count; ++index, pose += BONE_POSE_TRS_COMPONENTS) {
@@ -994,9 +1001,16 @@ bool Skeleton3D::set_bone_poses_trs(const PackedFloat32Array &p_poses) {
 		if (modifier_updating) {
 			bone.make_bone_modified();
 		}
-		bone.pose_position = position;
-		bone.pose_rotation = rotation;
-		bone.pose_scale = scale;
+		if constexpr (p_blend) {
+			const float signed_weight = rotation.dot(bone.pose_rotation) < 0 ? -p_weight : p_weight;
+			bone.pose_position = position.lerp(bone.pose_position, p_weight);
+			bone.pose_rotation = (rotation * (1.0f - p_weight) + bone.pose_rotation * signed_weight).normalized();
+			bone.pose_scale = scale.lerp(bone.pose_scale, p_weight);
+		} else {
+			bone.pose_position = position;
+			bone.pose_rotation = rotation;
+			bone.pose_scale = scale;
+		}
 		bone.pose_cache_dirty = true;
 	}
 #ifdef TOOLS_ENABLED
@@ -1011,6 +1025,17 @@ bool Skeleton3D::set_bone_poses_trs(const PackedFloat32Array &p_poses) {
 		}
 	}
 	return true;
+}
+
+bool Skeleton3D::set_bone_poses_trs(const PackedFloat32Array &p_poses) {
+	return _apply_bone_poses_trs<false>(p_poses, 0.0f);
+}
+
+bool Skeleton3D::blend_bone_poses_trs(const PackedFloat32Array &p_from_poses, float p_weight) {
+	if (!Math::is_finite(p_weight) || p_weight < 0 || p_weight > 1) {
+		return false;
+	}
+	return _apply_bone_poses_trs<true>(p_from_poses, p_weight);
 }
 
 PackedFloat32Array Skeleton3D::get_bone_poses_trs() const {
@@ -1435,6 +1460,7 @@ void Skeleton3D::_bind_methods() {
 #ifndef REAL_T_IS_DOUBLE
 	ClassDB::bind_method(D_METHOD("set_bone_poses_trs", "poses"), &Skeleton3D::set_bone_poses_trs);
 	ClassDB::bind_method(D_METHOD("get_bone_poses_trs"), &Skeleton3D::get_bone_poses_trs);
+	ClassDB::bind_method(D_METHOD("blend_bone_poses_trs", "from_poses", "weight"), &Skeleton3D::blend_bone_poses_trs);
 #endif
 
 	ClassDB::bind_method(D_METHOD("get_bone_pose_position", "bone_idx"), &Skeleton3D::get_bone_pose_position);

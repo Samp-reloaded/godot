@@ -106,6 +106,20 @@ TEST_CASE("[SceneTree][Skeleton3D] Batch TRS preserves local poses and invalidat
 	CHECK_FALSE(skeleton->set_bone_poses_trs(incomplete_pose));
 	CHECK(skeleton->get_bone_poses_trs() == pose);
 
+	const PackedFloat32Array incoming = {
+		0, 0, 0, 0, 0, 0, -1, 1, 1, 1,
+		2, 3, 4, 0, 0, 0, -1, 2, 1, 2,
+	};
+	CHECK_FALSE(skeleton->blend_bone_poses_trs(incomplete_pose, 0.5f));
+	CHECK_FALSE(skeleton->blend_bone_poses_trs(incoming, 1.01f));
+	CHECK(skeleton->get_bone_poses_trs() == pose);
+	CHECK(skeleton->blend_bone_poses_trs(incoming, 0.5f));
+	CHECK(skeleton->get_bone_pose_position(0) == Vector3(1.5f, 2.0f, 2.5f));
+	CHECK(skeleton->get_bone_pose_rotation(0) == Quaternion(0, 0, 0, -1));
+	CHECK(skeleton->get_bone_pose_scale(1) == Vector3(0, 2, 3));
+	CHECK_FALSE(skeleton->is_bone_enabled(1));
+	CHECK(skeleton->get_bone_global_pose(1).origin == Vector3(1.5f, 4.0f, 2.5f));
+
 	memdelete(skeleton);
 }
 #endif
