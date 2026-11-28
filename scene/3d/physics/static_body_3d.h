@@ -37,6 +37,7 @@ class PhysicsMaterial;
 #ifndef NAVIGATION_3D_DISABLED
 class NavigationMesh;
 class NavigationMeshSourceGeometryData3D;
+class Shape3D;
 #endif // NAVIGATION_3D_DISABLED
 
 class StaticBody3D : public PhysicsBody3D {
@@ -71,6 +72,35 @@ private:
 	static RID _navmesh_source_geometry_parser;
 
 public:
+	// Read shape resources on the owner thread. The captured values can then be appended on a worker.
+	struct NavigationShape {
+	private:
+		enum class Kind {
+			NONE,
+			BOX,
+			CAPSULE,
+			CYLINDER,
+			SPHERE,
+			CONCAVE,
+			CONVEX,
+			HEIGHT_MAP,
+		};
+
+		Kind kind = Kind::NONE;
+		Transform3D transform;
+		Vector3 size;
+		float radius = 0.0;
+		float height = 0.0;
+		PackedVector3Array points;
+		Vector<real_t> heights;
+		int width = 0;
+		int depth = 0;
+
+	public:
+		bool capture(const Ref<Shape3D> &p_shape, const Transform3D &p_transform);
+		void append(NavigationMeshSourceGeometryData3D &r_geometry) const;
+	};
+
 	static void navmesh_parse_init();
 	static void navmesh_parse_source_geometry(const Ref<NavigationMesh> &p_navigation_mesh, Ref<NavigationMeshSourceGeometryData3D> p_source_geometry_data, Node *p_node);
 #endif // NAVIGATION_3D_DISABLED

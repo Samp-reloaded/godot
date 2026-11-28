@@ -180,25 +180,24 @@ bool JoltPhysicsDirectSpaceState3D::_cast_motion_impl(const JPH::Shape &p_jolt_s
 	const JPH::RVec3 base_offset = transform_com.GetTranslation();
 
 	JoltCustomMotionShape motion_shape(static_cast<const JPH::ConvexShape &>(p_jolt_shape));
+	JPH::CollideShapeSettings settings = p_settings;
+	if (p_use_edge_removal) {
+		settings.mActiveEdgeMode = JPH::EActiveEdgeMode::CollideWithAll;
+		settings.mCollectFacesMode = JPH::ECollectFacesMode::CollectFaces;
+	}
 
-	auto collides = [&](const JPH::Body &p_other_body, float p_fraction) {
+	auto collides = [&](const JPH::TransformedShape &p_other_shape, float p_fraction) {
 		GodotProfileExecutionDetail(GodotExecutionDetailKind::QUERY, "Jolt sweep candidate narrowphase", CharString());
 		motion_shape.set_motion(motion_local * p_fraction);
-
-		const JPH::TransformedShape other_shape = p_other_body.GetTransformedShape();
 
 		JoltQueryCollectorAny<JPH::CollideShapeCollector> collector;
 
 		if (p_use_edge_removal) {
-			JPH::CollideShapeSettings eier_settings = p_settings;
-			eier_settings.mActiveEdgeMode = JPH::EActiveEdgeMode::CollideWithAll;
-			eier_settings.mCollectFacesMode = JPH::ECollectFacesMode::CollectFaces;
-
 			JPH::InternalEdgeRemovingCollector eier_collector(collector, JPH::cDefaultInternalEdgeRemovalVertexToleranceSq);
-			other_shape.CollideShape(&motion_shape, scale, transform_com, eier_settings, base_offset, eier_collector, p_shape_filter);
+			p_other_shape.CollideShape(&motion_shape, scale, transform_com, settings, base_offset, eier_collector, p_shape_filter);
 			eier_collector.Flush();
 		} else {
-			other_shape.CollideShape(&motion_shape, scale, transform_com, p_settings, base_offset, collector, p_shape_filter);
+			p_other_shape.CollideShape(&motion_shape, scale, transform_com, settings, base_offset, collector, p_shape_filter);
 		}
 
 		return collector.had_hit();
@@ -220,11 +219,12 @@ bool JoltPhysicsDirectSpaceState3D::_cast_motion_impl(const JPH::Shape &p_jolt_s
 			continue;
 		}
 
-		if (!collides(*other_jolt_body, 1.0f)) {
+		const JPH::TransformedShape other_shape = other_jolt_body->GetTransformedShape();
+		if (!collides(other_shape, 1.0f)) {
 			continue;
 		}
 
-		if (p_ignore_overlaps && collides(*other_jolt_body, 0.0f)) {
+		if (p_ignore_overlaps && collides(other_shape, 0.0f)) {
 			continue;
 		}
 
@@ -235,7 +235,7 @@ bool JoltPhysicsDirectSpaceState3D::_cast_motion_impl(const JPH::Shape &p_jolt_s
 		for (int j = 0; j < step_count; ++j) {
 			const float fraction = lo + (hi - lo) * coeff;
 
-			if (collides(*other_jolt_body, fraction)) {
+			if (collides(other_shape, fraction)) {
 				collided = true;
 
 				hi = fraction;

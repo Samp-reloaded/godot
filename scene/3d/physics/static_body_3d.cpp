@@ -110,13 +110,121 @@ void StaticBody3D::navmesh_parse_init() {
 	}
 }
 
+bool StaticBody3D::NavigationShape::capture(const Ref<Shape3D> &p_shape, const Transform3D &p_transform) {
+	kind = Kind::NONE;
+	points.clear();
+	heights.clear();
+	transform = p_transform;
+
+	if (const BoxShape3D *box = Object::cast_to<BoxShape3D>(p_shape.ptr())) {
+		kind = Kind::BOX;
+		size = box->get_size();
+	} else if (const CapsuleShape3D *capsule = Object::cast_to<CapsuleShape3D>(p_shape.ptr())) {
+		kind = Kind::CAPSULE;
+		radius = capsule->get_radius();
+		height = capsule->get_height();
+	} else if (const CylinderShape3D *cylinder = Object::cast_to<CylinderShape3D>(p_shape.ptr())) {
+		kind = Kind::CYLINDER;
+		radius = cylinder->get_radius();
+		height = cylinder->get_height();
+	} else if (const SphereShape3D *sphere = Object::cast_to<SphereShape3D>(p_shape.ptr())) {
+		kind = Kind::SPHERE;
+		radius = sphere->get_radius();
+	} else if (const ConcavePolygonShape3D *concave = Object::cast_to<ConcavePolygonShape3D>(p_shape.ptr())) {
+		kind = Kind::CONCAVE;
+		points = concave->get_faces();
+	} else if (const ConvexPolygonShape3D *convex = Object::cast_to<ConvexPolygonShape3D>(p_shape.ptr())) {
+		kind = Kind::CONVEX;
+		points = convex->get_points();
+	} else if (const HeightMapShape3D *height_map = Object::cast_to<HeightMapShape3D>(p_shape.ptr())) {
+		kind = Kind::HEIGHT_MAP;
+		width = height_map->get_map_width();
+		depth = height_map->get_map_depth();
+		if (width >= 2 && depth >= 2) {
+			heights = height_map->get_map_data();
+		}
+	}
+	return kind != Kind::NONE;
+}
+
+void StaticBody3D::NavigationShape::append(NavigationMeshSourceGeometryData3D &r_geometry) const {
+	switch (kind) {
+		case Kind::BOX:
+		case Kind::CAPSULE:
+		case Kind::CYLINDER:
+		case Kind::SPHERE: {
+			Array mesh;
+			mesh.resize(RSE::ARRAY_MAX);
+			if (kind == Kind::BOX) {
+				BoxMesh::create_mesh_array(mesh, size);
+			} else if (kind == Kind::CAPSULE) {
+				CapsuleMesh::create_mesh_array(mesh, radius, height);
+			} else if (kind == Kind::CYLINDER) {
+				CylinderMesh::create_mesh_array(mesh, radius, radius, height);
+			} else {
+				SphereMesh::create_mesh_array(mesh, radius, radius * 2.0);
+			}
+			r_geometry.add_mesh_array(mesh, transform);
+			break;
+		}
+		case Kind::CONCAVE: {
+			r_geometry.add_faces(points, transform);
+			break;
+		}
+		case Kind::CONVEX: {
+			Geometry3D::MeshData hull;
+			if (ConvexHullComputer::convex_hull(points, hull) != OK) {
+				return;
+			}
+			PackedVector3Array faces;
+			for (const Geometry3D::MeshData::Face &face : hull.faces) {
+				for (uint32_t k = 2; k < face.indices.size(); ++k) {
+					faces.push_back(hull.vertices[face.indices[0]]);
+					faces.push_back(hull.vertices[face.indices[k - 1]]);
+					faces.push_back(hull.vertices[face.indices[k]]);
+				}
+			}
+			r_geometry.add_faces(faces, transform);
+			break;
+		}
+		case Kind::HEIGHT_MAP: {
+			if (width < 2 || depth < 2) {
+				return;
+			}
+			const Vector3 start = Vector3(width - 1, 0, depth - 1) * -0.5;
+			PackedVector3Array faces;
+			ERR_FAIL_COND(faces.resize(int64_t(depth - 1) * (width - 1) * 6) != OK);
+			Vector3 *triangles = faces.ptrw();
+			const real_t *samples = heights.ptr();
+			for (int d = 0; d < depth - 1; d++) {
+				for (int w = 0; w < width - 1; w++) {
+					const int64_t sample = int64_t(width) * d + w;
+					const Vector3 v00 = start + Vector3(w, samples[sample], d);
+					const Vector3 v10 = start + Vector3(w + 1, samples[sample + 1], d);
+					const Vector3 v01 = start + Vector3(w, samples[sample + width], d + 1);
+					const Vector3 v11 = start + Vector3(w + 1, samples[sample + width + 1], d + 1);
+					*triangles++ = v00;
+					*triangles++ = v10;
+					*triangles++ = v01;
+					*triangles++ = v10;
+					*triangles++ = v11;
+					*triangles++ = v01;
+				}
+			}
+			r_geometry.add_faces(faces, transform);
+			break;
+		}
+		case Kind::NONE:
+			break;
+	}
+}
+
 void StaticBody3D::navmesh_parse_source_geometry(const Ref<NavigationMesh> &p_navigation_mesh, Ref<NavigationMeshSourceGeometryData3D> p_source_geometry_data, Node *p_node) {
 	StaticBody3D *static_body = Object::cast_to<StaticBody3D>(p_node);
 
 	if (static_body == nullptr) {
 		return;
 	}
-
 	NavigationMesh::ParsedGeometryType parsed_geometry_type = p_navigation_mesh->get_parsed_geometry_type();
 	uint32_t parsed_collision_mask = p_navigation_mesh->get_collision_mask();
 
@@ -129,104 +237,15 @@ void StaticBody3D::navmesh_parse_source_geometry(const Ref<NavigationMesh> &p_na
 			}
 			const int shape_count = static_body->shape_owner_get_shape_count(shape_owner);
 			for (int shape_index = 0; shape_index < shape_count; shape_index++) {
-				Ref<Shape3D> s = static_body->shape_owner_get_shape(shape_owner, shape_index);
-				if (s.is_null()) {
+				const Ref<Shape3D> shape = static_body->shape_owner_get_shape(shape_owner, shape_index);
+				if (shape.is_null()) {
 					continue;
 				}
 
 				const Transform3D transform = static_body->get_global_transform() * static_body->shape_owner_get_transform(shape_owner);
-
-				BoxShape3D *box = Object::cast_to<BoxShape3D>(*s);
-				if (box) {
-					Array arr;
-					arr.resize(RSE::ARRAY_MAX);
-					BoxMesh::create_mesh_array(arr, box->get_size());
-					p_source_geometry_data->add_mesh_array(arr, transform);
-				}
-
-				CapsuleShape3D *capsule = Object::cast_to<CapsuleShape3D>(*s);
-				if (capsule) {
-					Array arr;
-					arr.resize(RSE::ARRAY_MAX);
-					CapsuleMesh::create_mesh_array(arr, capsule->get_radius(), capsule->get_height());
-					p_source_geometry_data->add_mesh_array(arr, transform);
-				}
-
-				CylinderShape3D *cylinder = Object::cast_to<CylinderShape3D>(*s);
-				if (cylinder) {
-					Array arr;
-					arr.resize(RSE::ARRAY_MAX);
-					CylinderMesh::create_mesh_array(arr, cylinder->get_radius(), cylinder->get_radius(), cylinder->get_height());
-					p_source_geometry_data->add_mesh_array(arr, transform);
-				}
-
-				SphereShape3D *sphere = Object::cast_to<SphereShape3D>(*s);
-				if (sphere) {
-					Array arr;
-					arr.resize(RSE::ARRAY_MAX);
-					SphereMesh::create_mesh_array(arr, sphere->get_radius(), sphere->get_radius() * 2.0);
-					p_source_geometry_data->add_mesh_array(arr, transform);
-				}
-
-				ConcavePolygonShape3D *concave_polygon = Object::cast_to<ConcavePolygonShape3D>(*s);
-				if (concave_polygon) {
-					p_source_geometry_data->add_faces(concave_polygon->get_faces(), transform);
-				}
-
-				ConvexPolygonShape3D *convex_polygon = Object::cast_to<ConvexPolygonShape3D>(*s);
-				if (convex_polygon) {
-					Vector<Vector3> varr = Variant(convex_polygon->get_points());
-					Geometry3D::MeshData md;
-
-					Error err = ConvexHullComputer::convex_hull(varr, md);
-
-					if (err == OK) {
-						PackedVector3Array faces;
-
-						for (const Geometry3D::MeshData::Face &face : md.faces) {
-							for (uint32_t k = 2; k < face.indices.size(); ++k) {
-								faces.push_back(md.vertices[face.indices[0]]);
-								faces.push_back(md.vertices[face.indices[k - 1]]);
-								faces.push_back(md.vertices[face.indices[k]]);
-							}
-						}
-
-						p_source_geometry_data->add_faces(faces, transform);
-					}
-				}
-
-				HeightMapShape3D *heightmap_shape = Object::cast_to<HeightMapShape3D>(*s);
-				if (heightmap_shape) {
-					int heightmap_depth = heightmap_shape->get_map_depth();
-					int heightmap_width = heightmap_shape->get_map_width();
-
-					if (heightmap_depth >= 2 && heightmap_width >= 2) {
-						const Vector<real_t> &map_data = heightmap_shape->get_map_data();
-
-						Vector2 heightmap_gridsize(heightmap_width - 1, heightmap_depth - 1);
-						Vector3 start = Vector3(heightmap_gridsize.x, 0, heightmap_gridsize.y) * -0.5;
-
-						Vector<Vector3> vertex_array;
-						vertex_array.resize((heightmap_depth - 1) * (heightmap_width - 1) * 6);
-						Vector3 *vertex_array_ptrw = vertex_array.ptrw();
-						const real_t *map_data_ptr = map_data.ptr();
-						int vertex_index = 0;
-
-						for (int d = 0; d < heightmap_depth - 1; d++) {
-							for (int w = 0; w < heightmap_width - 1; w++) {
-								vertex_array_ptrw[vertex_index] = start + Vector3(w, map_data_ptr[(heightmap_width * d) + w], d);
-								vertex_array_ptrw[vertex_index + 1] = start + Vector3(w + 1, map_data_ptr[(heightmap_width * d) + w + 1], d);
-								vertex_array_ptrw[vertex_index + 2] = start + Vector3(w, map_data_ptr[(heightmap_width * d) + heightmap_width + w], d + 1);
-								vertex_array_ptrw[vertex_index + 3] = start + Vector3(w + 1, map_data_ptr[(heightmap_width * d) + w + 1], d);
-								vertex_array_ptrw[vertex_index + 4] = start + Vector3(w + 1, map_data_ptr[(heightmap_width * d) + heightmap_width + w + 1], d + 1);
-								vertex_array_ptrw[vertex_index + 5] = start + Vector3(w, map_data_ptr[(heightmap_width * d) + heightmap_width + w], d + 1);
-								vertex_index += 6;
-							}
-						}
-						if (vertex_array.size() > 0) {
-							p_source_geometry_data->add_faces(vertex_array, transform);
-						}
-					}
+				NavigationShape snapshot;
+				if (snapshot.capture(shape, transform)) {
+					snapshot.append(*p_source_geometry_data.ptr());
 				}
 			}
 		}

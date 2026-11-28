@@ -36,6 +36,9 @@
 #include "core/object/class_db.h"
 
 void register_samp_model_save_view();
+#if !defined(NAVIGATION_3D_DISABLED) && !defined(PHYSICS_3D_DISABLED)
+void register_samp_static_navigation_geometry();
+#endif
 
 namespace {
 SampProfiler *samp_profiler = nullptr;
@@ -49,6 +52,9 @@ void initialize_samp_profiler_module(ModuleInitializationLevel p_level) {
 	// SampProfiler wrapper in the stock GodotSharp assembly. Mono resolves an
 	// internal class to its nearest exposed base for the managed instance binding.
 	register_samp_model_save_view();
+#if !defined(NAVIGATION_3D_DISABLED) && !defined(PHYSICS_3D_DISABLED)
+	register_samp_static_navigation_geometry();
+#endif
 	GDREGISTER_INTERNAL_CLASS(SampProfiler);
 	samp_profiler = memnew(SampProfiler);
 	Engine::get_singleton()->add_singleton(Engine::Singleton("SampProfiler", samp_profiler));

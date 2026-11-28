@@ -164,6 +164,10 @@ void SampProfiler::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("serialize_binary_model", "meshes", "manifest", "path", "maximum_bytes"), &SampProfiler::serialize_binary_model);
 	ClassDB::bind_method(D_METHOD("capture_binary_model_save_view", "graph"), &SampProfiler::capture_binary_model_save_view);
 	ClassDB::bind_method(D_METHOD("serialize_binary_model_save_view", "view", "path", "maximum_bytes"), &SampProfiler::serialize_binary_model_save_view);
+#if !defined(NAVIGATION_3D_DISABLED) && !defined(PHYSICS_3D_DISABLED)
+	ClassDB::bind_method(D_METHOD("capture_static_navigation_geometry", "target", "source_group", "collision_mask"), &SampProfiler::capture_static_navigation_geometry);
+	ClassDB::bind_method(D_METHOD("fill_static_navigation_geometry", "capture", "geometry"), &SampProfiler::fill_static_navigation_geometry);
+#endif
 	ClassDB::bind_method(D_METHOD("register_marker", "name", "source_file", "line"), &SampProfiler::register_marker, DEFVAL(""), DEFVAL(0));
 	ClassDB::bind_method(D_METHOD("begin_zone", "marker_id"), &SampProfiler::begin_zone);
 	ClassDB::bind_method(D_METHOD("end_zone", "token"), &SampProfiler::end_zone);

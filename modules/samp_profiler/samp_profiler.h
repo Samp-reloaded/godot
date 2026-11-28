@@ -90,6 +90,10 @@ public:
 			const String &p_path, int64_t p_maximum_bytes) const;
 	Dictionary capture_binary_model_save_view(const Ref<Resource> &p_graph) const;
 	Dictionary serialize_binary_model_save_view(const Ref<RefCounted> &p_view, const String &p_path, int64_t p_maximum_bytes) const;
+#if !defined(NAVIGATION_3D_DISABLED) && !defined(PHYSICS_3D_DISABLED)
+	Ref<RefCounted> capture_static_navigation_geometry(Node *p_target, const StringName &p_source_group, uint32_t p_collision_mask) const;
+	Error fill_static_navigation_geometry(const Ref<RefCounted> &p_capture, const Ref<Resource> &p_geometry) const;
+#endif
 	int64_t register_marker(const String &p_name, const String &p_source_file = "", int64_t p_line = 0);
 	int64_t begin_zone(int64_t p_marker_id);
 	bool end_zone(int64_t p_token);
