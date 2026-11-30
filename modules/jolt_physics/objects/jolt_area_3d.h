@@ -122,6 +122,8 @@ private:
 
 	bool monitorable = false;
 	bool point_gravity = false;
+	bool body_overlaps_dirty = false;
+	bool area_overlaps_dirty = false;
 
 	virtual JPH::BroadPhaseLayer _get_broad_phase_layer() const override;
 	virtual JPH::ObjectLayer _get_object_layer() const override;

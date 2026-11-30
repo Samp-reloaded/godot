@@ -137,6 +137,10 @@ bool JoltArea3D::_remove_shape_pair(Overlap &p_overlap, const JPH::SubShapeID &p
 void JoltArea3D::_flush_events(OverlapsById &p_objects, Callable &p_callback) {
 	for (OverlapsById::Iterator E = p_objects.begin(); E;) {
 		Overlap &overlap = E->value;
+		if (overlap.pending_added.is_empty() && overlap.pending_removed.is_empty() && !overlap.shape_pairs.is_empty()) {
+			++E;
+			continue;
+		}
 
 		if (!p_callback.is_null()) {
 			for (const ShapeIndexPair &shape_indices : overlap.pending_added) {
@@ -236,6 +240,8 @@ void JoltArea3D::_remove_all_overlaps() {
 
 	bodies_by_id.clear();
 	areas_by_id.clear();
+	body_overlaps_dirty = false;
+	area_overlaps_dirty = false;
 }
 
 void JoltArea3D::_update_sleeping() {
@@ -585,6 +591,7 @@ Vector3 JoltArea3D::compute_gravity(const Vector3 &p_position) const {
 
 void JoltArea3D::body_shape_entered(const JPH::BodyID &p_body_id, const JPH::SubShapeID &p_other_shape_id, const JPH::SubShapeID &p_self_shape_id) {
 	Overlap &overlap = bodies_by_id[p_body_id];
+	body_overlaps_dirty = true;
 
 	if (overlap.shape_pairs.is_empty()) {
 		_notify_body_entered(p_body_id);
@@ -602,6 +609,7 @@ bool JoltArea3D::body_shape_exited(const JPH::BodyID &p_body_id, const JPH::SubS
 	if (!_remove_shape_pair(*overlap, p_other_shape_id, p_self_shape_id)) {
 		return false;
 	}
+	body_overlaps_dirty = true;
 
 	if (overlap->shape_pairs.is_empty()) {
 		_notify_body_exited(p_body_id);
@@ -611,16 +619,18 @@ bool JoltArea3D::body_shape_exited(const JPH::BodyID &p_body_id, const JPH::SubS
 }
 
 void JoltArea3D::area_shape_entered(const JPH::BodyID &p_body_id, const JPH::SubShapeID &p_other_shape_id, const JPH::SubShapeID &p_self_shape_id) {
+	area_overlaps_dirty = true;
 	_add_shape_pair(areas_by_id[p_body_id], p_body_id, p_other_shape_id, p_self_shape_id);
 }
 
 bool JoltArea3D::area_shape_exited(const JPH::BodyID &p_body_id, const JPH::SubShapeID &p_other_shape_id, const JPH::SubShapeID &p_self_shape_id) {
 	Overlap *overlap = areas_by_id.getptr(p_body_id);
-	if (overlap == nullptr) {
+	if (overlap == nullptr || !_remove_shape_pair(*overlap, p_other_shape_id, p_self_shape_id)) {
 		return false;
 	}
 
-	return _remove_shape_pair(*overlap, p_other_shape_id, p_self_shape_id);
+	area_overlaps_dirty = true;
+	return true;
 }
 
 bool JoltArea3D::shape_exited(const JPH::BodyID &p_body_id, const JPH::SubShapeID &p_other_shape_id, const JPH::SubShapeID &p_self_shape_id) {
@@ -628,6 +638,12 @@ bool JoltArea3D::shape_exited(const JPH::BodyID &p_body_id, const JPH::SubShapeI
 }
 
 void JoltArea3D::call_queries() {
-	_flush_events(bodies_by_id, body_monitor_callback);
-	_flush_events(areas_by_id, area_monitor_callback);
+	if (body_overlaps_dirty) {
+		body_overlaps_dirty = false;
+		_flush_events(bodies_by_id, body_monitor_callback);
+	}
+	if (area_overlaps_dirty) {
+		area_overlaps_dirty = false;
+		_flush_events(areas_by_id, area_monitor_callback);
+	}
 }
