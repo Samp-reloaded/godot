@@ -161,18 +161,23 @@ void AnimationPlayer::_notification(int p_what) {
 }
 
 void AnimationPlayer::_process_playback_data(PlaybackData &cd, double p_delta, float p_blend, bool p_seeked, bool p_internal_seeked, bool p_started, bool p_is_current) {
+	const AnimationData *from = animation_set.getptr(cd.animation_name);
+	if (!from || from->animation.is_null()) {
+		return;
+	}
+
 	double speed = speed_scale * cd.speed_scale;
 	bool backwards = std::signbit(speed); // Negative zero means playing backwards too.
 	double delta = p_started ? 0 : p_delta * speed;
 	double next_pos = cd.pos + delta;
 
+	cd.animation_length = from->animation->get_length();
 	double start = cd.get_start_time();
 	double end = cd.get_end_time();
-	AnimationData *p_from = &animation_set[cd.animation_name];
 
 	Animation::LoopedFlag looped_flag = Animation::LOOPED_FLAG_NONE;
 
-	switch (p_from->animation->get_loop_mode()) {
+	switch (from->animation->get_loop_mode()) {
 		case Animation::LOOP_NONE: {
 			if (Animation::is_less_approx(next_pos, start)) {
 				next_pos = start;
@@ -212,7 +217,7 @@ void AnimationPlayer::_process_playback_data(PlaybackData &cd, double p_delta, f
 
 	// End detection.
 	if (p_is_current) {
-		if (p_from->animation->get_loop_mode() == Animation::LOOP_NONE) {
+		if (from->animation->get_loop_mode() == Animation::LOOP_NONE) {
 			if (!backwards && Animation::is_less_or_equal_approx(prev_pos, end) && Math::is_equal_approx(next_pos, end)) {
 				// Playback finished.
 				next_pos = end; // Snap to the edge.
@@ -259,8 +264,16 @@ void AnimationPlayer::_process_playback_data(PlaybackData &cd, double p_delta, f
 float AnimationPlayer::get_current_blend_amount() {
 	Playback &c = playback;
 	float blend = 1.0;
-	for (const Blend &b : c.blend) {
+	for (uint32_t i = 0; i < c.blend.size();) {
+		const Blend &b = c.blend[i];
+		const AnimationData *from = animation_set.getptr(b.data.animation_name);
+		if (!from || from->animation.is_null() || from->animation->get_instance_id() != b.animation_id) {
+			// A removed or replaced outgoing clip no longer reserves blend weight.
+			c.blend.remove_at(i);
+			continue;
+		}
 		blend = blend - b.blend_left;
+		i++;
 	}
 	return MAX(0, blend);
 }
@@ -310,7 +323,11 @@ bool AnimationPlayer::_blend_pre_process(double p_delta, int p_track_count, cons
 		return false;
 	}
 
-	AnimationData *p_from = &animation_set[playback.current.animation_name];
+	const AnimationData *p_from = animation_set.getptr(playback.current.animation_name);
+	if (!p_from || p_from->animation.is_null()) {
+		stop(true);
+		return false;
+	}
 	tmp_from = p_from->animation->get_instance_id();
 	end_reached = false;
 	end_notify = false;
@@ -339,7 +356,8 @@ void AnimationPlayer::_blend_capture(double p_delta) {
 void AnimationPlayer::_blend_post_process() {
 	if (end_reached) {
 		// If the method track changes current animation, the animation is not finished.
-		if (tmp_from == animation_set[playback.current.animation_name].animation->get_instance_id()) {
+		const AnimationData *current = playback.current.is_enabled ? animation_set.getptr(playback.current.animation_name) : nullptr;
+		if (current && current->animation.is_valid() && tmp_from == current->animation->get_instance_id()) {
 			if (!playback_queue.is_empty()) {
 				if (!finished_anim.is_empty()) {
 					emit_signal(SceneStringName(animation_finished), finished_anim);
@@ -497,9 +515,11 @@ void AnimationPlayer::play_section(const StringName &p_name, double p_start_time
 		if (Animation::is_less_approx(p_custom_blend, 0) && Math::is_zero_approx(blend_time) && default_blend_time) {
 			blend_time = default_blend_time;
 		}
-		if (Animation::is_greater_approx(blend_time, 0)) {
+		const AnimationData *from = animation_set.getptr(c.current.animation_name);
+		if (Animation::is_greater_approx(blend_time, 0) && from && from->animation.is_valid()) {
 			Blend b;
 			b.data = c.current;
+			b.animation_id = from->animation->get_instance_id();
 			b.blend_left = get_current_blend_amount();
 			b.blend_time = blend_time;
 			c.blend.push_back(b);
@@ -967,6 +987,18 @@ void AnimationPlayer::_animation_removed(const StringName &p_name, const StringN
 
 void AnimationPlayer::_rename_animation(const StringName &p_from_name, const StringName &p_to_name) {
 	AnimationMixer::_rename_animation(p_from_name, p_to_name);
+
+	if (playback.current.animation_name == p_from_name) {
+		playback.current.animation_name = p_to_name;
+	}
+	if (playback.assigned == p_from_name) {
+		playback.assigned = p_to_name;
+	}
+	for (Blend &blend : playback.blend) {
+		if (blend.data.animation_name == p_from_name) {
+			blend.data.animation_name = p_to_name;
+		}
+	}
 
 	// Rename autoplay or blends if needed.
 	LocalVector<BlendKey> to_erase;

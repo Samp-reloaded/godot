@@ -33,6 +33,8 @@
 TEST_FORCE_LINK(test_animation_player)
 
 #include "scene/animation/animation_player.h"
+#include "scene/main/scene_tree.h"
+#include "scene/main/window.h"
 #include "scene/resources/animation.h"
 
 namespace TestAnimationPlayer {
@@ -60,6 +62,65 @@ TEST_CASE("[AnimationPlayer] get & set blend_time") {
 	animation_player->set_blend_time(anim1, anim2, 4.0);
 	CHECK(animation_player->get_blend_time(anim1, anim2) == doctest::Approx(4.0f));
 	memdelete(animation_player);
+}
+
+TEST_CASE("[SceneTree][AnimationPlayer] Changes to clips during playback blending") {
+	Node *target = memnew(Node);
+	AnimationPlayer *player = memnew(AnimationPlayer);
+	target->add_child(player);
+	SceneTree::get_singleton()->get_root()->add_child(target);
+	player->set_deterministic(true);
+	player->set_callback_mode_process(AnimationMixer::ANIMATION_CALLBACK_MODE_PROCESS_MANUAL);
+
+	const auto make_animation = [](int p_priority) {
+		const Ref<Animation> animation = memnew(Animation);
+		const int track = animation->add_track(Animation::TYPE_VALUE);
+		animation->track_set_path(track, NodePath(".:process_priority"));
+		animation->track_insert_key(track, 0.0, p_priority);
+		return animation;
+	};
+	const Ref<AnimationLibrary> library = memnew(AnimationLibrary);
+	library->add_animation("outgoing", make_animation(0));
+	library->add_animation("incoming", make_animation(100));
+	player->add_animation_library("", library);
+	player->play("outgoing");
+	player->advance(0.0);
+	player->play("incoming", 0.5);
+	player->advance(0.1);
+	SIGNAL_WATCH(player, "animation_finished");
+
+	SUBCASE("Removing the outgoing clip restores the full incoming weight") {
+		library->remove_animation("outgoing");
+		player->advance(0.1);
+		CHECK(target->get_process_priority() == 100);
+		CHECK(player->get_current_animation() == StringName("incoming"));
+		CHECK_FALSE(player->has_animation("outgoing"));
+	}
+
+	SUBCASE("Replacing an outgoing clip does not blend the unrelated new resource") {
+		library->add_animation("outgoing", make_animation(200));
+		player->advance(0.1);
+		CHECK(target->get_process_priority() == 100);
+		CHECK(player->get_current_animation() == StringName("incoming"));
+	}
+
+	SUBCASE("Renaming keeps the outgoing resource and current playback") {
+		library->rename_animation("outgoing", "renamed_outgoing");
+		library->rename_animation("incoming", "renamed_incoming");
+		player->advance(0.1);
+		CHECK(target->get_process_priority() < 100);
+		CHECK(player->get_current_animation() == StringName("renamed_incoming"));
+	}
+
+	SUBCASE("Removing the current clip stops playback without completing it") {
+		library->remove_animation("incoming");
+		player->advance(0.1);
+		CHECK_FALSE(player->is_playing());
+		CHECK_FALSE(player->has_animation("incoming"));
+	}
+
+	SIGNAL_CHECK_FALSE("animation_finished");
+	memdelete(target);
 }
 
 } // namespace TestAnimationPlayer

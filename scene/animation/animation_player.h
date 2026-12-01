@@ -86,6 +86,7 @@ private:
 
 	struct Blend {
 		PlaybackData data;
+		ObjectID animation_id;
 		double blend_time = 0.0;
 		double blend_left = 0.0;
 	};
